@@ -12,15 +12,20 @@
     "packages/*"
   ],
   "scripts": {
+    "omega": "omega",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run",
     "coverage": "vitest run --coverage"
   },
   "dependencies": {
+    "@future-agi/omega-core": "1.4.2",
+    "@future-agi/omega-memory": "1.4.2",
+    "@future-agi/omega-sdk": "1.4.2",
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@future-agi/omega": "1.4.2",
     "@eslint/js": "^10.0.1",
     "@types/node": "^22.20.8",
     "@vitest/coverage-v8": "5.1.2",
