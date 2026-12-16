@@ -17,4 +17,4 @@ TypeScript strict mode, Node.js 22.18+, npm workspaces, Omega, SQLite, Vitest, S
 8. Every completed change, including small fixes and documentation updates, requires its own meaningful conventional commit after verification. Preserve separate test and source commits. The operator controls Git operations.
 9. Never fabricate test results, logs, benchmarks or successful integrations.
 10. Follow BUILD_SPEC.md when available. Inspect existing work before continuing and preserve unrelated changes.
-11. Keep instructions under 500 words. Do not invent commands, implemented features or dependencies that have not been verified.
+11. Keep AGENTS.md under 500 words (this limit does not apply to BUILD_SPEC.md). Do not invent commands, implemented features or dependencies that have not been verified.
