@@ -152,7 +152,7 @@ describe("orchestration package", () => {
     const dbPath = path.join(tmpDir, "workflow.db");
     const logPath = path.join(tmpDir, "worker.log");
     const threadId = "thread-sigkill-1";
-    const workerScript = path.resolve(process.cwd(), "packages/orchestration/src/crash-worker.ts");
+    const workerScript = path.resolve(process.cwd(), "tests/fixtures/crash-worker.ts");
 
     async function listRuns() {
       const store = await SqliteWorkflowRunStore.open(dbPath);

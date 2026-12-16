@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { startDurableCaseRun, resumeDurableCaseRun } from "./durable-case-workflow.js";
+import { startDurableCaseRun, resumeDurableCaseRun } from "../../packages/orchestration/src/durable-case-workflow.js";
 
 async function main() {
   const mode = process.argv[2];
