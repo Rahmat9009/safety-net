@@ -5,8 +5,95 @@ import os from "node:os";
 import { spawn } from "node:child_process";
 import { executeIdempotentEffect, type ExternalEffectAdapter, type ExternalEffectReceipt, type LocalEffectStore } from "./external-effects.js";
 import { SqliteWorkflowRunStore } from "@future-agi/omega-core";
+import { startDurableCaseRun, resumeDurableCaseRun, type DurableStepHandlers } from "./durable-case-workflow.js";
 
 describe("orchestration package", () => {
+  it("runs a fresh durable case workflow to completion in-process", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "safety-net-test-"));
+    const dbPath = path.join(tmpDir, "workflow.db");
+    const threadId = "thread-inprocess-1";
+    const handlers: DurableStepHandlers = {
+      runBaseline: async (input) => ({
+        caseId: input.caseId,
+        baselineSha: input.baselineSha,
+        baselineDigest: "digest-123",
+      }),
+      verifyCandidate: async (input) => ({
+        caseId: input.caseId,
+        baselineDigest: input.baselineDigest,
+        verdict: "pass",
+      }),
+    };
+    try {
+      const result = await startDurableCaseRun({
+        dbPath,
+        threadId,
+        caseId: "case-999",
+        baselineSha: "sha-999",
+        handlers,
+      });
+      expect(result.status).toBe("succeeded");
+      expect(result.output).toEqual({
+        caseId: "case-999",
+        baselineDigest: "digest-123",
+        verdict: "pass",
+      });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects resume when thread has no record or is already succeeded", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "safety-net-test-"));
+    const dbPath = path.join(tmpDir, "workflow.db");
+    const threadId = "thread-resume-edge-1";
+    const handlers: DurableStepHandlers = {
+      runBaseline: async (input) => ({
+        caseId: input.caseId,
+        baselineSha: input.baselineSha,
+        baselineDigest: "digest-123",
+      }),
+      verifyCandidate: async (input) => ({
+        caseId: input.caseId,
+        baselineDigest: input.baselineDigest,
+        verdict: "pass",
+      }),
+    };
+    try {
+      // 1. Empty DB resume should fail
+      await expect(
+        resumeDurableCaseRun({
+          dbPath,
+          threadId,
+          caseId: "case-123",
+          baselineSha: "sha-abc",
+          handlers,
+        })
+      ).rejects.toThrow("Invalid or missing record for resume");
+
+      // 2. Run to completion
+      await startDurableCaseRun({
+        dbPath,
+        threadId,
+        caseId: "case-123",
+        baselineSha: "sha-abc",
+        handlers,
+      });
+
+      // 3. Resume on already-succeeded thread should fail
+      await expect(
+        resumeDurableCaseRun({
+          dbPath,
+          threadId,
+          caseId: "case-123",
+          baselineSha: "sha-abc",
+          handlers,
+        })
+      ).rejects.toThrow("Invalid or missing record for resume");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
   it("executes idempotent effect correctly", async () => {
     let createCount = 0;
     const storeMap = new Map<string, ExternalEffectReceipt>();
@@ -134,6 +221,22 @@ describe("orchestration package", () => {
       const lastCheckpoint = recordsBeforeResume[0]?.run.checkpoints.at(-1);
       expect(lastCheckpoint?.completedNodeIds).toContain("baseline");
       expect(lastCheckpoint?.nextNodeIds).toContain("verify");
+
+      const dummyHandlers: DurableStepHandlers = {
+        runBaseline: async (input) => ({
+          caseId: input.caseId,
+          baselineSha: input.baselineSha,
+          baselineDigest: "digest-xyz",
+        }),
+        verifyCandidate: async (input) => ({
+          caseId: input.caseId,
+          baselineDigest: input.baselineDigest,
+          verdict: "pass",
+        }),
+      };
+
+      await expect(resumeDurableCaseRun({ dbPath, threadId, caseId: "wrong-case", baselineSha: "sha-abc", handlers: dummyHandlers })).rejects.toThrow("Mismatched caseId or baselineSha on resume");
+      await expect(resumeDurableCaseRun({ dbPath, threadId, caseId: "case-123", baselineSha: "wrong-sha", handlers: dummyHandlers })).rejects.toThrow("Mismatched caseId or baselineSha on resume");
 
       // 2. Run resume mode
       const resumeOutput = await new Promise<string>((resolve, reject) => {
