@@ -15,12 +15,12 @@ export type AgentRole = (typeof AGENT_ROLES)[number];
 
 export const AGENT_CREWS: Record<AgentRole, "Night Desk" | "Net Builders" | "Debt Surgeons"> = {
   Scout: "Night Desk",
-  Historian: "Night Desk",
+  Historian: "Net Builders",
   Prover: "Net Builders",
   "Net Builder": "Net Builders",
   Fixer: "Debt Surgeons",
   Challenger: "Debt Surgeons",
-  Gatekeeper: "Debt Surgeons",
+  Gatekeeper: "Night Desk",
   Reporter: "Night Desk",
 };
 
