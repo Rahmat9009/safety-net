@@ -1,0 +1,231 @@
+import { createHash } from 'crypto';
+import * as fc from 'fast-check';
+
+export function canonicalSerialize(value: unknown): string {
+  if (value === undefined) {
+    return 'undefined';
+  }
+  if (value === null) {
+    return 'null';
+  }
+  if (typeof value === 'number') {
+    if (Object.is(value, -0)) {
+      return '-0';
+    }
+    if (Number.isNaN(value)) {
+      return 'NaN';
+    }
+    return JSON.stringify(value);
+  }
+  if (typeof value === 'string' || typeof value === 'boolean') {
+    return JSON.stringify(value);
+  }
+  if (value instanceof Date) {
+    const time = value.getTime();
+    if (Number.isNaN(time)) {
+      return 'Date:Invalid';
+    }
+    return `Date:${time}`;
+  }
+  if (value instanceof Error) {
+    return `Error:${value.constructor.name}:${value.message}`;
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalSerialize).join(',')}]`;
+  }
+  if (typeof value === 'object') {
+    const keys = Object.keys(value as Record<string, unknown>).sort();
+    const parts = keys.map(
+      (k) => `${JSON.stringify(k)}:${canonicalSerialize((value as Record<string, unknown>)[k])}`
+    );
+    return `{${parts.join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+export function sha256Hex(text: string): string {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+export interface ChallengePlanInput {
+  caseId: string;
+  revision: string;
+  historyDigest: string;
+  generatorVersion: string;
+  comparatorVersion: string;
+  seed: number;
+  targetCount?: number;
+  reserveCount?: number;
+  publicExclusions?: string[];
+  arbitrary: fc.Arbitrary<unknown>;
+}
+
+export interface ChallengePlan {
+  caseId: string;
+  revision: string;
+  historyDigest: string;
+  generatorVersion: string;
+  comparatorVersion: string;
+  seed: number;
+  targetCount: number;
+  reserveCount: number;
+  publicExclusions: string[];
+  privateInputs: unknown[];
+  privateHashes: string[];
+  reserveInputs: unknown[];
+  reserveHashes: string[];
+  publicInputs: unknown[];
+  publicHashes: string[];
+  status: 'READY' | 'INSUFFICIENT';
+  finiteDomainExhausted: boolean;
+  planDigest: string;
+  selectionDigest: string;
+}
+
+export async function buildChallengePlan(input: ChallengePlanInput): Promise<ChallengePlan> {
+  const targetCount = input.targetCount ?? 32;
+  const reserveCount = input.reserveCount ?? 16;
+  const publicExclusions = input.publicExclusions ?? [];
+  const exclusionSet = new Set(publicExclusions);
+
+  const privateInputs: unknown[] = [];
+  const privateHashes: string[] = [];
+  const reserveInputs: unknown[] = [];
+  const reserveHashes: string[] = [];
+  const seenHashes = new Set<string>(publicExclusions);
+
+  let finiteDomainExhausted = false;
+  const numRuns = Math.max((targetCount + reserveCount) * 8, 300);
+  let samples: unknown[] = [];
+
+  try {
+    samples = await fc.sample(input.arbitrary, { seed: input.seed, numRuns });
+  } catch {
+    finiteDomainExhausted = true;
+  }
+
+  const uniqueSamples: unknown[] = [];
+  for (const s of samples) {
+    const serialized = canonicalSerialize(s);
+    if (!seenHashes.has(serialized) && !exclusionSet.has(serialized)) {
+      seenHashes.add(serialized);
+      uniqueSamples.push(s);
+    }
+  }
+
+  if (uniqueSamples.length < targetCount + reserveCount) {
+    finiteDomainExhausted = true;
+  }
+
+  for (const s of uniqueSamples) {
+    const h = sha256Hex(canonicalSerialize(s));
+    if (privateInputs.length < targetCount) {
+      privateInputs.push(s);
+      privateHashes.push(h);
+    } else if (reserveInputs.length < reserveCount) {
+      reserveInputs.push(s);
+      reserveHashes.push(h);
+    } else {
+      break;
+    }
+  }
+
+  const finalStatus: 'READY' | 'INSUFFICIENT' =
+    privateInputs.length >= targetCount || finiteDomainExhausted ? 'READY' : 'INSUFFICIENT';
+
+  const planDigestInput = [
+    input.caseId,
+    input.revision,
+    input.historyDigest,
+    input.generatorVersion,
+    input.comparatorVersion,
+    String(input.seed),
+    String(targetCount),
+    JSON.stringify([...publicExclusions].sort()),
+    privateHashes.join(','),
+    reserveHashes.join(','),
+  ].join('|');
+  const planDigest = sha256Hex(planDigestInput);
+
+  const selectionDigestInput = [planDigest, publicExclusions.join(','), privateHashes.join(',')].join('|');
+  const selectionDigest = sha256Hex(selectionDigestInput);
+
+  return {
+    caseId: input.caseId,
+    revision: input.revision,
+    historyDigest: input.historyDigest,
+    generatorVersion: input.generatorVersion,
+    comparatorVersion: input.comparatorVersion,
+    seed: input.seed,
+    targetCount,
+    reserveCount,
+    publicExclusions,
+    privateInputs,
+    privateHashes,
+    reserveInputs,
+    reserveHashes,
+    publicInputs: [],
+    publicHashes: [],
+    status: finalStatus,
+    finiteDomainExhausted,
+    planDigest,
+    selectionDigest,
+  };
+}
+
+export function redactPlanForWriter(plan: ChallengePlan) {
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  const { privateInputs: _p, reserveInputs: _r, seed: _s, ...redacted } = plan;
+  return redacted;
+}
+
+export function promoteReserve(
+  plan: ChallengePlan,
+  exposedInputHashes: string[]
+): { plan: ChallengePlan; promotedCount: number; insufficientReserves: boolean } {
+  const exposedSet = new Set(exposedInputHashes);
+  const newPrivateInputs = [...plan.privateInputs];
+  const newPrivateHashes = [...plan.privateHashes];
+  const newReserveInputs = [...plan.reserveInputs];
+  const newReserveHashes = [...plan.reserveHashes];
+  const newPublicExclusions = [...plan.publicExclusions];
+
+  let promotedCount = 0;
+  let insufficientReserves = false;
+
+  for (let i = 0; i < newPrivateHashes.length; i++) {
+    const hash = newPrivateHashes[i];
+    if (hash !== undefined && exposedSet.has(hash)) {
+      newPublicExclusions.push(canonicalSerialize(newPrivateInputs[i]));
+      if (newReserveInputs.length > 0) {
+        const promotedInput = newReserveInputs.shift()!;
+        const promotedHash = newReserveHashes.shift()!;
+        newPrivateInputs[i] = promotedInput;
+        newPrivateHashes[i] = promotedHash;
+        promotedCount++;
+      } else {
+        insufficientReserves = true;
+      }
+    }
+  }
+
+  const selectionDigestInput = [plan.planDigest, newPublicExclusions.sort().join(','), newPrivateHashes.join(',')].join('|');
+  const selectionDigest = sha256Hex(selectionDigestInput);
+
+  const updatedPlan: ChallengePlan = {
+    ...plan,
+    privateInputs: newPrivateInputs,
+    privateHashes: newPrivateHashes,
+    reserveInputs: newReserveInputs,
+    reserveHashes: newReserveHashes,
+    publicExclusions: newPublicExclusions,
+    selectionDigest,
+    status: insufficientReserves && !plan.finiteDomainExhausted ? 'INSUFFICIENT' : plan.status,
+  };
+
+  return {
+    plan: updatedPlan,
+    promotedCount,
+    insufficientReserves,
+  };
+}
