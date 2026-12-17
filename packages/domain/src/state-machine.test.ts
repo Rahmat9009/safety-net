@@ -19,6 +19,19 @@ describe("state-machine", () => {
     }
   });
 
+  it("asserts the exact AGENT_CREWS mapping for all 8 roles per BUILD_SPEC.md Section 6", () => {
+    expect(AGENT_CREWS).toEqual({
+      Scout: "Night Desk",
+      Historian: "Net Builders",
+      Prover: "Net Builders",
+      "Net Builder": "Net Builders",
+      Fixer: "Debt Surgeons",
+      Challenger: "Debt Surgeons",
+      Gatekeeper: "Night Desk",
+      Reporter: "Night Desk",
+    });
+  });
+
   it("defines exact section 7 case states", () => {
     expect(CASE_STATES).toContain("DISCOVERED");
     expect(CASE_STATES).toContain("CONFIRMED_FIXED");
