@@ -47,7 +47,7 @@ export function sha256Hex(text: string): string {
   return createHash('sha256').update(text).digest('hex');
 }
 
-export interface ChallengePlanInput {
+interface ChallengePlanOptions {
   caseId: string;
   revision: string;
   historyDigest: string;
@@ -57,8 +57,13 @@ export interface ChallengePlanInput {
   targetCount?: number;
   reserveCount?: number;
   publicExclusions?: string[];
-  arbitrary: fc.Arbitrary<unknown>;
 }
+
+export type ChallengePlanInput = ChallengePlanOptions & (
+  | { arbitrary: fc.Arbitrary<unknown>; exhaustiveDomain?: never }
+  // A trusted contract adapter supplies the complete domain by construction, never a sample.
+  | { exhaustiveDomain: readonly unknown[]; arbitrary?: never }
+);
 
 export interface ChallengePlan {
   caseId: string;
@@ -86,52 +91,37 @@ export async function buildChallengePlan(input: ChallengePlanInput): Promise<Cha
   const targetCount = input.targetCount ?? 32;
   const reserveCount = input.reserveCount ?? 16;
   const publicExclusions = input.publicExclusions ?? [];
-  const exclusionSet = new Set(publicExclusions);
 
   const privateInputs: unknown[] = [];
   const privateHashes: string[] = [];
   const reserveInputs: unknown[] = [];
   const reserveHashes: string[] = [];
-  const seenHashes = new Set<string>(publicExclusions);
-
-  let finiteDomainExhausted = false;
+  const seen = new Set(publicExclusions);
   const numRuns = Math.max((targetCount + reserveCount) * 8, 300);
-  let samples: unknown[] = [];
-
+  let generationFailed = false;
   try {
-    samples = await fc.sample(input.arbitrary, { seed: input.seed, numRuns });
+    const samples = input.exhaustiveDomain ?? await fc.sample(input.arbitrary, { seed: input.seed, numRuns });
+    for (const sample of samples) {
+      const serialized = canonicalSerialize(sample);
+      if (seen.has(serialized)) continue;
+      const hash = sha256Hex(serialized);
+      seen.add(serialized);
+      if (privateInputs.length < targetCount) {
+        privateInputs.push(sample);
+        privateHashes.push(hash);
+      } else if (reserveInputs.length < reserveCount) {
+        reserveInputs.push(sample);
+        reserveHashes.push(hash);
+      }
+    }
   } catch {
-    finiteDomainExhausted = true;
+    generationFailed = true;
   }
 
-  const uniqueSamples: unknown[] = [];
-  for (const s of samples) {
-    const serialized = canonicalSerialize(s);
-    if (!seenHashes.has(serialized) && !exclusionSet.has(serialized)) {
-      seenHashes.add(serialized);
-      uniqueSamples.push(s);
-    }
-  }
-
-  if (uniqueSamples.length < targetCount + reserveCount) {
-    finiteDomainExhausted = true;
-  }
-
-  for (const s of uniqueSamples) {
-    const h = sha256Hex(canonicalSerialize(s));
-    if (privateInputs.length < targetCount) {
-      privateInputs.push(s);
-      privateHashes.push(h);
-    } else if (reserveInputs.length < reserveCount) {
-      reserveInputs.push(s);
-      reserveHashes.push(h);
-    } else {
-      break;
-    }
-  }
-
-  const finalStatus: 'READY' | 'INSUFFICIENT' =
-    privateInputs.length >= targetCount || finiteDomainExhausted ? 'READY' : 'INSUFFICIENT';
+  const finiteDomainExhausted = !generationFailed && input.exhaustiveDomain !== undefined &&
+    privateInputs.length + reserveInputs.length === seen.size - new Set(publicExclusions).size;
+  const finalStatus = !generationFailed && (privateInputs.length >= targetCount || finiteDomainExhausted)
+    ? 'READY' : 'INSUFFICIENT';
 
   const planDigestInput = [
     input.caseId,
@@ -141,6 +131,9 @@ export async function buildChallengePlan(input: ChallengePlanInput): Promise<Cha
     input.comparatorVersion,
     String(input.seed),
     String(targetCount),
+    String(reserveCount),
+    finalStatus,
+    String(finiteDomainExhausted),
     JSON.stringify([...publicExclusions].sort()),
     privateHashes.join(','),
     reserveHashes.join(','),

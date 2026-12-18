@@ -84,7 +84,8 @@ export async function searchHistory(input: SearchHistoryInput): Promise<HistoryR
   }
 
   const limitations: Set<string> = new Set();
-  const commitsMap = new Map<string, HistoryCommit>();
+  const maxCommits = parsed.maxCommits ?? 40;
+  const candidates = new Map<string, { commit: HistoryCommit; timestamp: number }>();
 
   // 1. Check if repo is shallow
   try {
@@ -104,8 +105,8 @@ export async function searchHistory(input: SearchHistoryInput): Promise<HistoryR
       const args = [
         'log',
         '--follow',
-        `--max-count=${parsed.maxCommits ?? 40}`,
-        '--format=%H%x09%aI%x09%s',
+        `--max-count=${maxCommits}`,
+        '--format=%H%x09%ct%x09%aI%x09%s',
         parsed.baselineSha,
         '--',
         filePath,
@@ -114,14 +115,9 @@ export async function searchHistory(input: SearchHistoryInput): Promise<HistoryR
       const lines = stdout.split('\n');
       for (const line of lines) {
         if (!line.trim()) continue;
-        const parts = line.split('\t');
-        if (parts.length >= 3) {
-          const sha = parts[0]!;
-          const authorDate = parts[1]!;
-          const subject = parts.slice(2).join('\t');
-          if (!commitsMap.has(sha)) {
-            commitsMap.set(sha, { sha, authorDate, subject });
-          }
+        const [sha, timestamp, authorDate, ...subject] = line.split('\t');
+        if (sha && timestamp && authorDate && !candidates.has(sha)) {
+          candidates.set(sha, { timestamp: Number(timestamp), commit: { sha, authorDate, subject: subject.join('\t') } });
         }
       }
     } catch {
@@ -134,12 +130,11 @@ export async function searchHistory(input: SearchHistoryInput): Promise<HistoryR
     await fetchLogForPath(parsed.testPath);
   }
 
-  // Strictly filter out any commits after baselineSha or ensure order / validation if needed.
-  // git log <baselineSha> -- <path> already lists commits reachable from baselineSha.
-  // But let's verify commit reachability or ensure no commits newer than baselineSha crept in (git log <baselineSha> lists ancestors of baselineSha including baselineSha).
-  // Sometimes git log starts at baselineSha and goes backwards.
-  // Let's collect commits and sort/deduplicate (preserving newest-first order as returned by git log).
-  const commits: HistoryCommit[] = Array.from(commitsMap.values());
+  // --follow needs one path at a time. Merge reachable candidates before applying the shared budget.
+  const commits = [...candidates.values()]
+    .sort((a, b) => b.timestamp - a.timestamp)
+    .slice(0, maxCommits)
+    .map(({ commit }) => commit);
 
   // Determine status & scenario disposition
   let status: HistoryStatus;
