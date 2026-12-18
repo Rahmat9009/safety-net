@@ -2,6 +2,7 @@ import { caseKey, parseScannerReport, pollSonar, RemoteError, SONAR_POLL_LIMIT_M
   type GitHubPort, type PullRequest, type ReviewBody, type SonarPort } from '@safety-net/integrations';
 import { checkFor, checkPassed, controllerProvider, explicitlyFixed, failureRoutes, gatePassed, GatekeeperStop, matchingPull,
   nearbyFinding, validateRun, validateScan, verificationId } from './gatekeeper-policy.js';
+import { assertMainCi, assertMergeAttempt, onlyMatchingMain } from './gatekeeper-merge.js';
 import { admit, closed, publishPull, type PullContext } from './gatekeeper-pr.js';
 import { GatekeeperConflict, GatekeeperStore, type StoredReview } from './gatekeeper-store.js';
 import { gatekeeperPolicy, scanBinding, verifiedCandidate, type GatekeeperPolicy, type GatekeeperResult,
@@ -108,6 +109,7 @@ export class Gatekeeper {
     const run = await this.ctx.github.latestCi(this.policy.workflowId, record.candidate.headSha, record.branch);
     if (!run) throw new GatekeeperStop('CI_MISSING', 'WAIT');
     validateRun(run, record);
+    if (run.conclusion === 'action_required' || ['waiting', 'requested'].includes(run.status ?? '')) throw new GatekeeperStop('CI_AWAITING_APPROVAL');
     return run;
   }
 
@@ -229,18 +231,29 @@ export class Gatekeeper {
   }
 
   private async confirmMain(prior: StoredReview, pr: PullRequest) {
+    const { github, store } = this.ctx;
     const { candidate, invalidatedAt, state, scan, gate, sonarCheckId, verificationCheckId } = prior.value;
     const sha = pr.merge_commit_sha;
-    if (!sha || invalidatedAt !== undefined || pr.head.sha !== candidate.headSha || pr.merged_by?.id !== this.policy.ownerId ||
-        !scan || gate?.status !== 'OK' || !sonarCheckId || !verificationCheckId) throw new GatekeeperStop('UNVERIFIED_MERGE');
+    const mergedAt = pr.merged_at;
+    if (!sha || !mergedAt || invalidatedAt !== undefined || pr.head.sha !== candidate.headSha || pr.merged_by?.id !== this.policy.ownerId ||
+        !scan || !gate || !gatePassed(gate) || !sonarCheckId || !verificationCheckId) throw new GatekeeperStop('UNVERIFIED_MERGE');
     if (state === 'READY_FOR_REVIEW') {
-      if (!await this.ctx.github.hasOwnerApproval(pr.number, candidate.headSha, this.policy.ownerId)) throw new GatekeeperStop('OWNER_APPROVAL_MISSING');
-      prior = this.ctx.store.save(prior, { state: 'MERGED_PENDING_MAIN', mergeSha: sha }, 'OWNER_MERGED_EXACT_HEAD', this.clock.now());
+      const ownerReview = await github.ownerApprovalAt(pr.number, candidate.headSha, this.policy.ownerId, mergedAt);
+      if (!ownerReview) throw new GatekeeperStop('OWNER_APPROVAL_MISSING');
+      await assertMergeAttempt(github, prior.value, scan, mergedAt);
+      if (await github.commitTree(sha) !== candidate.testedTree) throw new GatekeeperStop('MERGE_TREE_MISMATCH');
+      const { headSha, baseSha, testedTree, runId, attempt } = scan;
+      prior = store.recordApproval(prior, sha, { headSha, baseSha, testedTree, runId, attempt,
+        sonarCheckId, verificationCheckId, analysisId: gate.analysisId, ownerReview, mergedAt }, this.clock.now());
+    } else {
+      const { approval, mergeSha } = prior.value;
+      if (state !== 'MERGED_PENDING_MAIN' || mergeSha !== sha || approval?.mergedAt !== mergedAt) {
+        throw new GatekeeperStop('UNVERIFIED_MERGE');
+      }
+      // Recheck remote CI history on resume: previously delayed data may now be visible.
+      await assertMergeAttempt(github, prior.value, approval, mergedAt);
     }
-    if (prior.value.state !== 'MERGED_PENDING_MAIN' || prior.value.mergeSha !== sha) throw new GatekeeperStop('UNVERIFIED_MERGE');
-    const analysis = await this.sonar.findMainAnalysis(sha);
-    if (!analysis || analysis.revision !== sha) throw new GatekeeperStop('MAIN_ANALYSIS_MISSING', 'WAIT');
-    if ((await this.sonar.latestMainAnalysis())?.key !== analysis.key) throw new GatekeeperStop('MAIN_ISSUES_NOT_BOUND_TO_MERGE');
+    const analysis = await onlyMatchingMain(github, this.sonar, sha);
     if (!gatePassed(await this.sonar.qualityGate(analysis.key))) throw new GatekeeperStop('MAIN_GATE_NOT_GREEN');
     const original = await this.sonar.searchIssues({ issueKey: candidate.issueKey, active: false });
     if (original.length !== 1 || original[0]?.key !== candidate.issueKey || original[0].project !== candidate.project ||
@@ -251,9 +264,9 @@ export class Gatekeeper {
     if (equivalents.some(issue => issue.project !== candidate.project || nearbyFinding(issue, candidate))) {
       throw new GatekeeperStop('POSSIBLE_EQUIVALENT_FINDING');
     }
-    const current = await this.sonar.latestMainAnalysis();
-    if (current?.key !== analysis.key || current.revision !== sha) throw new GatekeeperStop('MAIN_ANALYSIS_CHANGED');
-    this.ctx.store.save(prior, { state: 'CONFIRMED_FIXED', mainAnalysisId: analysis.key, confirmedIssueStatus: 'FIXED' },
+    await assertMainCi(github, this.policy, sha);
+    await onlyMatchingMain(github, this.sonar, sha, analysis.key);
+    store.save(prior, { state: 'CONFIRMED_FIXED', mainAnalysisId: analysis.key, confirmedIssueStatus: 'FIXED' },
       'MAIN_EXPLICITLY_FIXED', this.clock.now());
     return this.outcome(candidate.caseId, 'ADVANCED', 'MAIN_EXPLICITLY_FIXED');
   }

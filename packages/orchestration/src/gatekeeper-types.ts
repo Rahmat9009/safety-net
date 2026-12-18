@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { caseBranch, caseKey, gitSha, opaqueId, positiveInt, projectKeySchema, repository, scannerTaskSchema, sonarGateSchema, workflowPath } from '@safety-net/integrations';
+import { caseBranch, caseKey, gitSha, opaqueId, ownerApproval, positiveInt, projectKeySchema, repository, scannerTaskSchema, sonarGateSchema, workflowPath } from '@safety-net/integrations';
 import { artifactDigestSchema } from './handoff.js';
 
 const checkProvider = z.strictObject({ name: z.string().min(1).max(160), appId: positiveInt, slug: opaqueId });
@@ -21,11 +21,15 @@ export const scanBinding = z.strictObject({ repo: repository, project: projectKe
 export type ScanBinding = z.infer<typeof scanBinding>;
 
 const gateEvidence = sonarGateSchema.strict().extend({ analysisId: opaqueId });
+const approvalReceipt = z.strictObject({ headSha: gitSha, baseSha: gitSha, testedTree: gitSha, runId: positiveInt, attempt: positiveInt,
+  sonarCheckId: positiveInt, verificationCheckId: positiveInt, analysisId: opaqueId, ownerReview: ownerApproval,
+  mergedAt: z.iso.datetime() });
+export type ApprovalReceipt = z.infer<typeof approvalReceipt>;
 export const reviewRecord = z.strictObject({ schemaVersion: z.literal(1), candidate: verifiedCandidate, policy: gatekeeperPolicy,
   branch: caseBranch, previousHead: gitSha.optional(), pr: positiveInt.optional(), prUrl: z.url().optional(),
   state: z.enum(['PR_PENDING', 'READY_FOR_REVIEW', 'MERGED_PENDING_MAIN', 'CONFIRMED_FIXED', 'CLOSED_UNMERGED']),
   invalidatedAt: z.number().int().nonnegative().optional(), scan: scanBinding.optional(), gate: gateEvidence.optional(),
-  sonarCheckId: positiveInt.optional(), verificationCheckId: positiveInt.optional(), mergeSha: gitSha.optional(),
+  sonarCheckId: positiveInt.optional(), verificationCheckId: positiveInt.optional(), mergeSha: gitSha.optional(), approval: approvalReceipt.optional(),
   mainAnalysisId: opaqueId.optional(), confirmedIssueStatus: z.literal('FIXED').optional(),
 });
 export type ReviewRecord = z.infer<typeof reviewRecord>;

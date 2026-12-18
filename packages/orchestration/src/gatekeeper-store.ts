@@ -2,7 +2,7 @@ import { constants, closeSync, fchmodSync, fstatSync, openSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { assertTransition } from '@safety-net/domain';
 import { hashIdentity, RemoteError } from '@safety-net/integrations';
-import { reviewRecord, type ReviewRecord } from './gatekeeper-types.js';
+import { reviewRecord, type ApprovalReceipt, type ReviewRecord } from './gatekeeper-types.js';
 
 export interface StoredReview { version: number; value: ReviewRecord }
 export type EffectKind = 'PUSH' | 'CREATE_PR' | 'PUBLISH_CHECK';
@@ -82,6 +82,10 @@ export class GatekeeperStore {
       this.assertCurrent(prior);
       return this.update(prior, { ...prior.value, ...patch }, reason, now);
     });
+  }
+
+  recordApproval(prior: StoredReview, mergeSha: string, approval: ApprovalReceipt, now: number) {
+    return this.save(prior, { state: 'MERGED_PENDING_MAIN', mergeSha, approval }, 'OWNER_MERGED_EXACT_HEAD', now);
   }
 
   resetScan(prior: StoredReview, now: number) {

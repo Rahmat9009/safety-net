@@ -116,10 +116,32 @@ export class GitHubClient implements GitHubPort {
   }
 
   async latestCi(workflowId: number, head: string, branch: string) {
-    const { workflow_runs: runs } = await this.api.read(z.object({ workflow_runs: z.array(ciRun) }),
-      `${this.path}/actions/workflows/${positiveInt.parse(workflowId)}/runs`,
-      { event: 'pull_request', head_sha: gitSha.parse(head), branch: caseBranch.parse(branch), per_page: '100' });
+    const runs = await this.ciRuns(workflowId, head, branch, 'pull_request');
     return runs.reduce<CiRun | undefined>((latest, run) => !latest || run.run_number > latest.run_number ? run : latest, undefined);
+  }
+
+  async ciRuns(workflowId: number, head: string, branch: string, event: CiRun['event']) {
+    const path = `${this.path}/actions/workflows/${positiveInt.parse(workflowId)}/runs`;
+    const params = { event, head_sha: gitSha.parse(head), branch: event === 'push' && branch === 'main' ? branch : caseBranch.parse(branch), per_page: '100' };
+    const schema = z.object({ total_count: z.number().int().nonnegative().max(1000), workflow_runs: z.array(ciRun) });
+    const runs: CiRun[] = [];
+    let total: number | undefined;
+    for (let page = 1; total === undefined || runs.length < total; page++) {
+      const data = await this.api.read(schema, path, { ...params, page: String(page) });
+      total ??= data.total_count;
+      if (data.total_count !== total || data.workflow_runs.length !== Math.min(100, total - runs.length)) {
+        throw new RemoteError('INVALID_RESPONSE');
+      }
+      runs.push(...data.workflow_runs);
+    }
+    if (new Set(runs.map(run => run.id)).size !== runs.length || new Set(runs.map(run => run.run_number)).size !== runs.length) {
+      throw new RemoteError('INVALID_RESPONSE');
+    }
+    return runs;
+  }
+
+  ciAttempt(runId: number, attempt: number) {
+    return this.api.read(ciRun, `${this.path}/actions/runs/${positiveInt.parse(runId)}/attempts/${positiveInt.parse(attempt)}`);
   }
 
   ciJobs(run: CiRun) {
@@ -161,12 +183,24 @@ export class GitHubClient implements GitHubPort {
       output: { title: verificationCheckName, summary: 'Controller verified the exact revision and required evidence.' } });
   }
 
-  async hasOwnerApproval(pr: number, head: string, ownerId: number) {
-    const review = z.object({ id: positiveInt, user: z.object({ id: positiveInt }).nullable(), state: z.string(), commit_id: gitSha.nullable() });
+  async ownerApprovalAt(pr: number, head: string, ownerId: number, mergedAt: string) {
+    const review = z.object({ id: positiveInt, user: z.object({ id: positiveInt }).nullable(), state: z.string(),
+      commit_id: gitSha.nullable(), submitted_at: z.iso.datetime().nullish() });
     const rows = await allPages(page => this.api.read(z.array(review), `${this.path}/pulls/${positiveInt.parse(pr)}/reviews`,
       { per_page: '100', page: String(page) }));
-    const latest = rows.filter(row => row.user?.id === ownerId && ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(row.state)).at(-1);
-    return latest?.state === 'APPROVED' && latest.commit_id === head;
+    const mergeTime = Math.floor(Date.parse(mergedAt) / 1000);
+    if (!Number.isFinite(mergeTime)) return undefined;
+    let latest: { row: typeof rows[number]; time: number; tied: boolean } | undefined;
+    for (const row of rows) {
+      if (row.user?.id !== ownerId || !['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(row.state)) continue;
+      const time = Math.floor(Date.parse(row.submitted_at ?? '') / 1000);
+      if (!Number.isFinite(time) || time === mergeTime) return undefined;
+      if (time > mergeTime) continue;
+      if (!latest || time > latest.time) latest = { row, time, tied: false };
+      else if (time === latest.time) latest.tied = true;
+    }
+    if (!latest || latest.tied || latest.row.state !== 'APPROVED' || latest.row.commit_id !== head || !latest.row.submitted_at) return undefined;
+    return { id: latest.row.id, ownerId, headSha: head, submittedAt: latest.row.submitted_at };
   }
 
   async requiredChecks(expected: readonly { name: string; appId: number }[]) {

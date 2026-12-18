@@ -20,7 +20,6 @@ export function validateRun(run: CiRun, record: ReviewRecord) {
   if (run.workflow_id !== policy.workflowId || run.path !== policy.workflowPath || run.event !== 'pull_request') throw new GatekeeperStop('CI_WORKFLOW_MISMATCH');
   if (run.head_sha !== candidate.headSha) throw new GatekeeperStop('CI_HEAD_MISMATCH');
   if (!run.pull_requests.some(item => item.number === pr)) throw new GatekeeperStop('CI_PR_MISMATCH');
-  if (run.conclusion === 'action_required' || ['waiting', 'requested'].includes(run.status ?? '')) throw new GatekeeperStop('CI_AWAITING_APPROVAL');
 }
 
 export function validateScan(artifact: ScanArtifact, run: CiRun, record: ReviewRecord) {

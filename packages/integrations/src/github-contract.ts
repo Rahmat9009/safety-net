@@ -12,7 +12,7 @@ const repoRef = z.object({ sha: gitSha, ref: z.string().min(1), repo: checkedRep
 export const pullSummary = z.object({ number: positiveInt, state: z.enum(['open', 'closed']),
   body: z.string().nullable(), head: repoRef, base: repoRef, html_url: z.url() });
 export const pullRequest = pullSummary.extend({ merged: z.boolean(), merge_commit_sha: gitSha.nullable(),
-  merged_by: z.object({ id: positiveInt }).nullable() });
+  merged_at: z.iso.datetime().nullish(), merged_by: z.object({ id: positiveInt }).nullable() });
 const review = z.string().trim().min(1).max(8000).refine(value => !value.includes('<!-- safety-net:case:'));
 export const reviewBody = z.strictObject({ assertion: review, testDiff: review, repairDiff: review, history: review,
   challenger: review, outcomes: review, limitations: review, replay: review });
@@ -44,9 +44,13 @@ export type CheckRun = z.infer<typeof checkRun>;
 export const workflowPath = z.string().regex(/^\.github\/workflows\/[a-zA-Z0-9_-]+\.ya?ml$/);
 export const ciRun = z.object({ id: positiveInt, workflow_id: positiveInt, path: z.string().transform(value => (value.split('@', 1)[0] ?? '')).pipe(workflowPath),
   run_number: positiveInt, run_attempt: positiveInt, head_sha: gitSha,
-  event: z.literal('pull_request'), status: z.string().nullable(), conclusion: z.string().nullable(),
+  event: z.enum(['pull_request', 'push']), status: z.string().nullable(), conclusion: z.string().nullable(),
+  created_at: z.iso.datetime().nullish(), run_started_at: z.iso.datetime().nullish(),
   repository: checkedRepo, head_repository: checkedRepo.nullable(), pull_requests: z.array(z.object({ number: positiveInt })) });
 export type CiRun = z.infer<typeof ciRun>;
+
+export const ownerApproval = z.strictObject({ id: positiveInt, ownerId: positiveInt, headSha: gitSha, submittedAt: z.iso.datetime() });
+export type OwnerApproval = z.infer<typeof ownerApproval>;
 export const ciJob = z.object({ id: positiveInt, name: z.string(), run_id: positiveInt,
   run_attempt: positiveInt.optional(), status: z.string(), conclusion: z.string().nullable() });
 export type CiJob = z.infer<typeof ciJob> & { run_attempt: number };
@@ -73,11 +77,13 @@ export interface GitHubPort {
   createPullRequest(input: { caseId: string; branch: string; baseSha: string; headSha: string; title: string; review: ReviewBody }): Promise<PullRequest>;
   readPullRequest(number: number): Promise<PullRequest>;
   latestCi(workflowId: number, head: string, branch: string): Promise<CiRun | undefined>;
+  ciRuns(workflowId: number, head: string, branch: string, event: CiRun['event']): Promise<CiRun[]>;
+  ciAttempt(runId: number, attempt: number): Promise<CiRun>;
   ciJobs(run: CiRun): Promise<CiJob[]>;
   readScanArtifact(run: CiRun): Promise<ScanArtifact | undefined>;
   listChecks(sha: string): Promise<CheckRun[]>;
   publishVerification(sha: string, externalId: string): Promise<CheckRun>;
-  hasOwnerApproval(pr: number, head: string, ownerId: number): Promise<boolean>;
+  ownerApprovalAt(pr: number, head: string, ownerId: number, mergedAt: string): Promise<OwnerApproval | undefined>;
   requiredChecks(expected: readonly { name: string; appId: number }[]): Promise<boolean>;
 }
 
