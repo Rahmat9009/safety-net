@@ -1,11 +1,17 @@
 {
-  "scope": "M3, M4 and PR #2 reliability fixes, local verification",
-  "baseRevision": "a9213c60393a",
-  "testedRevision": "Uncommitted M4 and PR #2 reliability fixes on baseRevision",
+  "scope": "M5 integration and regression suite, local verification",
+  "baseRevision": "84ad7a00ed38",
+  "testedRevision": "Uncommitted M5 worktree on baseRevision",
   "checks": {
     "npm run typecheck": "PASS",
     "npm run lint": "PASS",
-    "npm test": { "result": "PASS", "passed": 173, "files": 19 },
+    "npm test": { "result": "PASS", "passed": 244, "files": 24 },
+    "npm run coverage and nonempty LCOV": "PASS",
+    "split CI workflow YAML, Bash syntax and credential-scope checks": "PASS",
+    "PR #3 GitHub Actions run": "NOT_RUN",
+    "PR #3 live SonarQube Cloud analysis, check and quality gate": "NOT_RUN",
+    "live Gatekeeper branch, PR, check and post-merge main confirmation": "NOT_RUN",
+    "Neon design recommendations": { "result": "NOT_RUN", "scope": "One review call was made and timed out; no recommendations were returned." },
     "local-fixture Debt Surgeons": { "result": "PASS", "file": "packages/orchestration/src/debt-surgeons.test.ts" },
     "PR #2 SonarQube Cloud reanalysis and quality gate": "NOT_RUN",
     "local-fixture Omega proof": { "result": "PASS", "file": "packages/orchestration/src/net-builders.test.ts" },
@@ -42,6 +48,16 @@
     "B12": { "file": "packages/workers/src/worker.test.ts", "result": "PASS" },
     "C01-contract": { "file": "packages/orchestration/src/handoff.test.ts", "result": "PASS" },
     "C01": { "result": "NOT_RUN", "scope": "Real-model Scout and Challenger calibration" },
+    "C07": { "file": "packages/orchestration/src/gatekeeper.test.ts", "result": "PASS", "scope": "Local permission, approval and rate-limit outcomes; verified write rejection retries only after backoff and remote lookup" },
+    "C08": { "file": "packages/orchestration/src/gatekeeper.test.ts", "result": "PASS", "scope": "Local independent stale/mismatch assertions and H1 finishing green after H2 with H1 invalidation" },
+    "C09": { "file": "packages/orchestration/src/gatekeeper.test.ts", "result": "PASS", "scope": "Local non-green states, exact-head required checks, and trusted workflow/provider binding" },
+    "C10": { "file": "packages/orchestration/src/gatekeeper.test.ts", "result": "PASS", "scope": "Local sanitized rework routing and superseded certificate invalidation" },
+    "C11": { "file": "packages/orchestration/src/gatekeeper-main.test.ts", "result": "PASS", "scope": "Local green PR, owner-approved exact-head merge, exact main analysis and explicit fix are distinct" },
+    "C12": { "file": "packages/orchestration/src/gatekeeper-main.test.ts", "result": "PASS", "scope": "Local non-fix states, absent issue, equivalent finding and changing main analysis are rejected" },
+    "C13": { "file": "packages/orchestration/src/gatekeeper-main.test.ts", "result": "PASS", "scope": "Local closed unmerged PR preserved; ambiguous matches held" },
+    "D04": { "file": "packages/orchestration/src/gatekeeper-recovery.test.ts", "result": "PASS", "scope": "Real SIGKILL and SQLite restart with offline GitHub double; remote push count one" },
+    "D05": { "file": "packages/orchestration/src/gatekeeper-recovery.test.ts", "result": "PASS", "scope": "Real SIGKILL and SQLite restart with offline GitHub double; remote create count one including closed-before-restart" },
+    "D06": { "file": "packages/orchestration/src/gatekeeper-recovery.test.ts", "result": "PASS", "scope": "Real SIGKILL and SQLite restart with offline Sonar double; same CE task while pending and completed offline" },
     "E01": { "file": "packages/history/src/history-bound.test.ts", "result": "PASS", "scope": "Combined commit bound" },
     "E05": { "file": "packages/challenger/src/challenger.test.ts", "result": "PASS", "scope": "Generation, exhaustion and reserve controls" },
     "E06": { "file": "packages/orchestration/src/debt-surgeons.test.ts", "result": "PASS", "scope": "Local Fixer payload, workspace projection and plan binding; no real-model calibration" },
@@ -56,6 +72,8 @@
     "Package A Prover unit tests exercise local evidence evaluation. Package B runs real Omega and fresh Vitest processes with a synthetic fault, normalized inventory and an offline writer double.",
     "M4 uses actual local Omega, Node child processes, Vitest and LCOV with an offline writer double and the synthetic boundary fixture. The production kernel sandbox and real Tirion/model execution were not calibrated.",
     "The local handoff contract is not C01 real-model calibration.",
-    "Both saved Stryker reports were parsed read-only; this verifies report compatibility, not a new mutation run."
+    "Both saved Stryker reports were parsed read-only; this verifies report compatibility, not a new mutation run.",
+    "M5 verification used offline HTTP fixtures and local process-kill drills. It did not exercise GitHub Actions, the deployed SonarQube scanner or quality gate, live branch protection, or an owner merge.",
+    "Main confirmation holds if the merge analysis is no longer the latest main snapshot; the Sonar issue search endpoint does not accept an analysis ID."
   ]
 }

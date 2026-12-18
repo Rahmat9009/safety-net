@@ -1,0 +1,169 @@
+import { constants, closeSync, fchmodSync, fstatSync, openSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { assertTransition } from '@safety-net/domain';
+import { hashIdentity, RemoteError } from '@safety-net/integrations';
+import { reviewRecord, type ReviewRecord } from './gatekeeper-types.js';
+
+export interface StoredReview { version: number; value: ReviewRecord }
+export type EffectKind = 'PUSH' | 'CREATE_PR' | 'PUBLISH_CHECK';
+
+/** Private controller database: immutable head records, optimistic version checks, effect claims and auditable changes. */
+export class GatekeeperStore {
+  private readonly db: DatabaseSync;
+  constructor(path: string) {
+    const fd = openSync(path, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+    try {
+      const info = fstatSync(fd);
+      if (!info.isFile() || info.nlink !== 1) throw new Error('UNSAFE_CONTROLLER_STORE');
+      fchmodSync(fd, 0o600);
+    } finally { closeSync(fd); }
+    this.db = new DatabaseSync(path);
+    this.db.exec(`PRAGMA busy_timeout = 5000; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;
+      BEGIN IMMEDIATE;
+      CREATE TABLE IF NOT EXISTS m5_review (case_id TEXT NOT NULL, head TEXT NOT NULL,
+        version INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(case_id, head));
+      CREATE TABLE IF NOT EXISTS m5_current (case_id TEXT PRIMARY KEY, head TEXT NOT NULL,
+        FOREIGN KEY(case_id, head) REFERENCES m5_review(case_id, head));
+      CREATE TABLE IF NOT EXISTS m5_audit (seq INTEGER PRIMARY KEY, case_id TEXT NOT NULL, head TEXT NOT NULL,
+        at INTEGER NOT NULL, actor TEXT NOT NULL DEFAULT 'Gatekeeper', reason TEXT NOT NULL, prior TEXT, next TEXT NOT NULL,
+        FOREIGN KEY(case_id, head) REFERENCES m5_review(case_id, head));
+      CREATE TABLE IF NOT EXISTS m5_effect (id TEXT PRIMARY KEY, kind TEXT NOT NULL, digest TEXT NOT NULL,
+        intent_at INTEGER NOT NULL, attempt INTEGER NOT NULL DEFAULT 1, remote_id TEXT, resolved_at INTEGER, reconciled INTEGER,
+        retry_at INTEGER);
+      CREATE TABLE IF NOT EXISTS m4_revocations (id TEXT PRIMARY KEY, at INTEGER NOT NULL);
+      COMMIT;`);
+  }
+
+  close() { this.db.close(); }
+
+  private decode(row: Record<string, unknown> | undefined): StoredReview | undefined {
+    if (!row) return undefined;
+    if (typeof row['version'] !== 'number' || typeof row['payload'] !== 'string') throw new Error('INVALID_REVIEW_RECORD');
+    return { version: row['version'], value: reviewRecord.parse(JSON.parse(row['payload'])) };
+  }
+
+  read(caseId: string, head: string): StoredReview | undefined {
+    return this.decode(this.db.prepare('SELECT version, payload FROM m5_review WHERE case_id = ? AND head = ?').get(caseId, head));
+  }
+
+  current(caseId: string): StoredReview | undefined {
+    return this.decode(this.db.prepare(`SELECT version, payload FROM m5_review JOIN m5_current USING (case_id, head)
+      WHERE case_id = ?`).get(caseId));
+  }
+
+  private transaction<T>(action: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = action();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+
+  private audit(value: ReviewRecord, prior: ReviewRecord | undefined, reason: string, now: number) {
+    this.db.prepare('INSERT INTO m5_audit (case_id, head, at, reason, prior, next) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(value.candidate.caseId, value.candidate.headSha, now, reason, prior ? JSON.stringify(prior) : null, JSON.stringify(value));
+  }
+
+  private update(prior: StoredReview, next: ReviewRecord, reason: string, now: number): StoredReview {
+    const { candidate } = prior.value;
+    if (prior.value.state !== next.state) assertTransition(prior.value.state, next.state);
+    const value = reviewRecord.parse(next);
+    const result = this.db.prepare('UPDATE m5_review SET version = version + 1, payload = ? WHERE case_id = ? AND head = ? AND version = ?')
+      .run(JSON.stringify(value), candidate.caseId, candidate.headSha, prior.version);
+    if (result.changes !== 1) throw new GatekeeperConflict();
+    this.audit(value, prior.value, reason, now);
+    return { version: prior.version + 1, value };
+  }
+
+  save(prior: StoredReview, patch: Partial<Omit<ReviewRecord, 'candidate' | 'policy' | 'schemaVersion' | 'branch'>>,
+    reason: string, now: number) {
+    return this.transaction(() => {
+      this.assertCurrent(prior);
+      return this.update(prior, { ...prior.value, ...patch }, reason, now);
+    });
+  }
+
+  resetScan(prior: StoredReview, now: number) {
+    const next = { ...prior.value, state: 'PR_PENDING' as const };
+    delete next.scan;
+    delete next.gate;
+    delete next.sonarCheckId;
+    delete next.verificationCheckId;
+    return this.transaction(() => {
+      this.assertCurrent(prior);
+      return this.update(prior, next, 'CI_ATTEMPT_SUPERSEDED', now);
+    });
+  }
+
+  assertCurrent(prior: StoredReview) {
+    const current = this.current(prior.value.candidate.caseId);
+    if (current?.version !== prior.version || current.value.candidate.headSha !== prior.value.candidate.headSha) throw new GatekeeperConflict();
+  }
+
+  private revoke(prior: StoredReview, reason: string, now: number) {
+    if (prior.value.invalidatedAt !== undefined) return prior;
+    this.db.prepare('INSERT OR IGNORE INTO m4_revocations (id, at) VALUES (?, ?)').run(prior.value.candidate.permissionId, now);
+    const state = prior.value.state === 'READY_FOR_REVIEW' ? 'PR_PENDING' : prior.value.state;
+    return this.update(prior, { ...prior.value, state, invalidatedAt: now }, reason, now);
+  }
+
+  invalidate(prior: StoredReview, reason: string, now: number) {
+    return this.transaction(() => { this.assertCurrent(prior); return this.revoke(prior, reason, now); });
+  }
+
+  start(prior: StoredReview | undefined, next: ReviewRecord, now: number): StoredReview {
+    return this.transaction(() => {
+      const { caseId, headSha } = next.candidate;
+      if (prior) this.assertCurrent(prior);
+      else if (this.current(caseId)) throw new GatekeeperConflict();
+      if (this.read(caseId, headSha)) throw new GatekeeperConflict();
+      if (prior) this.revoke(prior, 'SUPERSEDED_HEAD', now);
+      const value = reviewRecord.parse(next);
+      this.db.prepare('INSERT INTO m5_review VALUES (?, ?, 1, ?)').run(caseId, headSha, JSON.stringify(value));
+      this.db.prepare(`INSERT INTO m5_current VALUES (?, ?) ON CONFLICT(case_id) DO UPDATE SET head = excluded.head`).run(caseId, headSha);
+      this.audit(value, undefined, 'CANDIDATE_ADMITTED', now);
+      return { version: 1, value };
+    });
+  }
+
+  claim(prior: StoredReview, id: string, kind: EffectKind, input: readonly unknown[], now: number) {
+    const digest = hashIdentity(input);
+    return this.transaction(() => {
+      this.assertCurrent(prior);
+      const created = this.db.prepare('INSERT OR IGNORE INTO m5_effect (id, kind, digest, intent_at) VALUES (?, ?, ?, ?)')
+        .run(id, kind, digest, now).changes === 1;
+      const row = this.db.prepare('SELECT digest, remote_id, retry_at FROM m5_effect WHERE id = ?').get(id);
+      if (row?.['digest'] !== digest) throw new GatekeeperConflict();
+      const retryAt = row['retry_at'];
+      const retry = typeof retryAt === 'number' && retryAt <= now && this.db.prepare(`UPDATE m5_effect
+        SET attempt = attempt + 1, intent_at = ?, retry_at = NULL WHERE id = ? AND remote_id IS NULL AND retry_at <= ?`)
+        .run(now, id, now).changes === 1;
+      return { created: created || retry, remoteId: typeof row['remote_id'] === 'string' ? row['remote_id'] : undefined,
+        retryAfterMs: typeof retryAt === 'number' && retryAt > now ? retryAt - now : undefined };
+    });
+  }
+
+  async dispatch<T>(id: string, now: () => number, write: () => Promise<T>): Promise<T> {
+    try { return await write(); }
+    catch (error) {
+      if (error instanceof RemoteError && error.reason === 'RATE_LIMITED' && error.writeRejected) {
+        this.db.prepare('UPDATE m5_effect SET retry_at = ? WHERE id = ? AND remote_id IS NULL')
+          .run(now() + Math.max(1000, error.retryAfterMs ?? 60_000), id);
+      }
+      throw error;
+    }
+  }
+
+  settle(id: string, remoteId: string, reconciled: boolean, now: number) {
+    const result = this.db.prepare(`UPDATE m5_effect SET remote_id = ?, reconciled = ?, resolved_at = ?
+      WHERE id = ? AND remote_id IS NULL`).run(remoteId, Number(reconciled), now, id);
+    if (!result.changes && this.db.prepare('SELECT remote_id FROM m5_effect WHERE id = ?').get(id)?.['remote_id'] !== remoteId) {
+      throw new GatekeeperConflict();
+    }
+  }
+}
+
+export class GatekeeperConflict extends Error {
+  constructor() { super('REVIEW_OR_EFFECT_CONFLICT'); }
+}

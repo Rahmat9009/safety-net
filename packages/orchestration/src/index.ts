@@ -6,3 +6,6 @@ export * from './net-builders.js';
 export * from './net-builders-store.js';
 export * from './repair-gates.js';
 export * from './debt-surgeons.js';
+export * from './gatekeeper.js';
+export * from './gatekeeper-store.js';
+export * from './gatekeeper-types.js';
