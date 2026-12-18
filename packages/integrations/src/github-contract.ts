@@ -1,0 +1,90 @@
+import { createHash } from 'node:crypto';
+import { z } from 'zod';
+import { gitSha, opaqueId, positiveInt, RemoteError } from './http.js';
+
+export const repository = z.string().regex(/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})\/[a-zA-Z0-9_.-]{1,100}$/)
+  .refine(value => !['.', '..'].includes(value.split('/')[1]!));
+export const checkedRepo = z.object({ full_name: repository });
+export const caseBranch = z.string().regex(/^safety-net\/[a-f0-9]{16}$/);
+export const caseKey = z.string().min(1).max(200);
+export const verificationCheckName = 'Safety Net verification';
+const repoRef = z.object({ sha: gitSha, ref: z.string().min(1), repo: checkedRepo.nullable() });
+export const pullSummary = z.object({ number: positiveInt, state: z.enum(['open', 'closed']),
+  body: z.string().nullable(), head: repoRef, base: repoRef, html_url: z.url() });
+export const pullRequest = pullSummary.extend({ merged: z.boolean(), merge_commit_sha: gitSha.nullable(),
+  merged_by: z.object({ id: positiveInt }).nullable() });
+const review = z.string().trim().min(1).max(8000).refine(value => !value.includes('<!-- safety-net:case:'));
+export const reviewBody = z.strictObject({ assertion: review, testDiff: review, repairDiff: review, history: review,
+  challenger: review, outcomes: review, limitations: review, replay: review });
+export type ReviewBody = z.infer<typeof reviewBody>;
+export type PullRequest = z.infer<typeof pullRequest>;
+export type PullSummary = z.infer<typeof pullSummary>;
+
+export function hashIdentity(parts: readonly unknown[]) {
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+export function branchForCase(caseId: string) {
+  return `safety-net/${hashIdentity([caseKey.parse(caseId)]).slice(0, 16)}`;
+}
+export function caseMarker(caseId: string) {
+  return `<!-- safety-net:case:${hashIdentity([caseKey.parse(caseId)])} -->`;
+}
+export function renderReview(caseId: string, raw: ReviewBody) {
+  const body = reviewBody.parse(raw);
+  const sections = [['Public assertion', body.assertion], ['Diff A — tests', body.testDiff], ['Diff B — repair', body.repairDiff],
+    ['History disposition', body.history], ['Challenger verdict', body.challenger], ['Measured outcomes', body.outcomes],
+    ['Limitations', body.limitations], ['Replay command', body.replay]];
+  return [caseMarker(caseId), ...sections.map(([title, text]) => `## ${title}\n\n${text}`)].join('\n\n');
+}
+
+export const checkRun = z.object({ id: positiveInt, name: z.string(), head_sha: gitSha,
+  status: z.enum(['queued', 'in_progress', 'completed', 'waiting', 'requested', 'pending']), conclusion: z.string().nullable(),
+  app: z.object({ id: positiveInt, slug: z.string() }).nullable(), external_id: z.string().nullish(), details_url: z.string().nullish() });
+export type CheckRun = z.infer<typeof checkRun>;
+export const workflowPath = z.string().regex(/^\.github\/workflows\/[a-zA-Z0-9_-]+\.ya?ml$/);
+export const ciRun = z.object({ id: positiveInt, workflow_id: positiveInt, path: z.string().transform(value => (value.split('@', 1)[0] ?? '')).pipe(workflowPath),
+  run_number: positiveInt, run_attempt: positiveInt, head_sha: gitSha,
+  event: z.literal('pull_request'), status: z.string().nullable(), conclusion: z.string().nullable(),
+  repository: checkedRepo, head_repository: checkedRepo.nullable(), pull_requests: z.array(z.object({ number: positiveInt })) });
+export type CiRun = z.infer<typeof ciRun>;
+export const ciJob = z.object({ id: positiveInt, name: z.string(), run_id: positiveInt,
+  run_attempt: positiveInt.optional(), status: z.string(), conclusion: z.string().nullable() });
+export type CiJob = z.infer<typeof ciJob> & { run_attempt: number };
+
+export const scanArtifact = z.strictObject({ schemaVersion: z.literal(1), repo: repository, pr: positiveInt,
+  baseSha: gitSha, headSha: gitSha, tree: gitSha, runId: positiveInt, attempt: positiveInt,
+  mergeSnapshotSha: gitSha.nullable(), reportTask: z.string().min(1).max(16_384) });
+export type ScanArtifact = z.infer<typeof scanArtifact>;
+export function scanArtifactName(runId: number, attempt: number) {
+  return `sonar-task-${positiveInt.parse(runId)}-${positiveInt.parse(attempt)}`;
+}
+
+export type BranchUpdate = { branch: string; head: string; previous?: string };
+/** Optional authorized transport that uploads local commit objects and updates the given ref without force. */
+export type BranchPublisher = (repo: string, update: BranchUpdate) => Promise<void>;
+
+export interface GitHubPort {
+  readonly repo: string;
+  branchHead(branch: string): Promise<string | undefined>;
+  publishBranch(update: BranchUpdate): Promise<void>;
+  commitTree(sha: string): Promise<string>;
+  workflowUnchanged(path: string, base: string, head: string): Promise<boolean>;
+  listCasePulls(branch: string): Promise<PullSummary[]>;
+  createPullRequest(input: { caseId: string; branch: string; baseSha: string; headSha: string; title: string; review: ReviewBody }): Promise<PullRequest>;
+  readPullRequest(number: number): Promise<PullRequest>;
+  latestCi(workflowId: number, head: string, branch: string): Promise<CiRun | undefined>;
+  ciJobs(run: CiRun): Promise<CiJob[]>;
+  readScanArtifact(run: CiRun): Promise<ScanArtifact | undefined>;
+  listChecks(sha: string): Promise<CheckRun[]>;
+  publishVerification(sha: string, externalId: string): Promise<CheckRun>;
+  hasOwnerApproval(pr: number, head: string, ownerId: number): Promise<boolean>;
+  requiredChecks(expected: readonly { name: string; appId: number }[]): Promise<boolean>;
+}
+
+export function validateEffectId(value: string) { return opaqueId.parse(value); }
+export function assertApprovedTarget(target: string, allowed: readonly string[], upstream: readonly string[]) {
+  const name = repository.safeParse(target.toLowerCase());
+  if (!name.success || !allowed.some(value => value.toLowerCase() === name.data) ||
+      upstream.some(value => value.toLowerCase() === name.data)) throw new RemoteError('UNAPPROVED_TARGET');
+  return name.data;
+}

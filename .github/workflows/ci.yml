@@ -14,20 +14,36 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+  EXPECTED_BASE: ${{ github.event.pull_request.base.sha || github.sha }}
+  PR_NUMBER: ${{ github.event.pull_request.number || 0 }}
+
 jobs:
-  verify-and-scan:
+  verify:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: Checkout exact head and fetch base history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.EXPECTED_HEAD }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
+
+      - name: Verify exact head and base checkout
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git cat-file -e "$EXPECTED_BASE^{commit}"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            test "$(git rev-parse refs/remotes/origin/main)" = "$EXPECTED_BASE"
+          fi
 
       - name: Install dependencies
         run: npm ci
@@ -41,18 +57,145 @@ jobs:
       - name: Test and coverage
         run: npm run coverage
 
-      - name: Verify non-empty LCOV report
-        run: test -s coverage/lcov.info
+      - name: Bind LCOV to the tested checkout
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git diff --quiet HEAD --
+          test -s coverage/lcov.info
+          test ! -L coverage/lcov.info
+          evidence=$(mktemp -d "$RUNNER_TEMP/verified.XXXXXXXX")
+          cp coverage/lcov.info "$evidence/lcov.info"
+          jq -n --arg repo "$GITHUB_REPOSITORY" --argjson pr "$PR_NUMBER" \
+            --arg head "$EXPECTED_HEAD" --arg base "$EXPECTED_BASE" --arg tree "$(git rev-parse 'HEAD^{tree}')" \
+            --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg lcov "$(sha256sum "$evidence/lcov.info" | cut -d' ' -f1)" \
+            '{repo:$repo,pr:$pr,headSha:$head,baseSha:$base,tree:$tree,runId:$run,attempt:$attempt,lcov:$lcov}' > "$evidence/verified.json"
+          printf 'VERIFY_EVIDENCE=%s\n' "$evidence" >> "$GITHUB_ENV"
 
+      - name: Upload verified coverage and revision
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: verified-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.VERIFY_EVIDENCE }}
+          if-no-files-found: error
+
+  sonar-scan:
+    needs: verify
+    # Same-repository authors are trusted to edit CI; no secrets are provided to forks or Dependabot.
+    if: github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
+    runs-on: ubuntu-latest
+    env:
+      SONAR_HOST_URL: https://sonarcloud.io
+    steps:
+      - name: Clean checkout of exact head and base history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.EXPECTED_HEAD }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download this attempt's coverage
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: verified-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verified
+
+      - name: Validate scan inputs without executing candidate code
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git cat-file -e "$EXPECTED_BASE^{commit}"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            test "$(git rev-parse refs/remotes/origin/main)" = "$EXPECTED_BASE"
+            git diff --quiet "$EXPECTED_BASE" "$EXPECTED_HEAD" -- sonar-project.properties
+          fi
+          coverage="$RUNNER_TEMP/verified/lcov.info"
+          metadata="$RUNNER_TEMP/verified/verified.json"
+          test -s "$coverage"
+          test ! -L "$coverage"
+          test -f "$metadata"
+          test ! -L "$metadata"
+          jq -e --arg repo "$GITHUB_REPOSITORY" --argjson pr "$PR_NUMBER" \
+            --arg head "$EXPECTED_HEAD" --arg base "$EXPECTED_BASE" --arg tree "$(git rev-parse 'HEAD^{tree}')" \
+            --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg lcov "$(sha256sum "$coverage" | cut -d' ' -f1)" \
+            '. == {repo:$repo,pr:$pr,headSha:$head,baseSha:$base,tree:$tree,runId:$run,attempt:$attempt,lcov:$lcov}' "$metadata" >/dev/null
+          mkdir "$RUNNER_TEMP/sonar-evidence"
+
+      # The scanner detects the PR key and branch names from the pull_request event.
+      # Override the SCM revision so GitHub's synthetic merge SHA is never reported as the scan revision.
       - name: SonarQube Scan
         uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
+        with:
+          args: >-
+            -Dsonar.host.url=https://sonarcloud.io
+            -Dsonar.scm.revision=${{ env.EXPECTED_HEAD }}
+            -Dsonar.javascript.lcov.reportPaths=${{ runner.temp }}/verified/lcov.info
+            -Dsonar.scanner.metadataFilePath=${{ runner.temp }}/sonar-evidence/report-task.txt
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
-          SONAR_HOST_URL: https://sonarcloud.io
 
+      - name: Record exact scanner task identity
+        shell: bash
+        run: |
+          report="$RUNNER_TEMP/sonar-evidence/report-task.txt"
+          test -s "$report"
+          test ! -L "$report"
+          test "$(wc -c < "$report")" -le 16384
+          merge=null
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_SHA" != "$EXPECTED_HEAD" ]]; then
+            merge=$(jq -n --arg sha "$GITHUB_SHA" '$sha')
+          fi
+          jq --rawfile task "$report" --argjson merge "$merge" \
+            '. + {schemaVersion:1,reportTask:$task,mergeSnapshotSha:$merge} | del(.lcov)' \
+            "$RUNNER_TEMP/verified/verified.json" > "$RUNNER_TEMP/sonar-evidence/scan.json"
+
+      - name: Upload this attempt's scanner task evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sonar-task-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sonar-evidence/scan.json
+          if-no-files-found: error
+
+      # Use the official CE -> analysisId pattern, without following authenticated redirects or report URLs.
       - name: SonarQube Quality Gate check
-        uses: SonarSource/sonarqube-quality-gate-action@7a5fffe8e523c40e0c740b6bc2712ab503e52efa # v1.2.1
-        timeout-minutes: 5
+        timeout-minutes: 16
+        shell: bash
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          report="$RUNNER_TEMP/sonar-evidence/report-task.txt"
+          server=$(sed -n 's/^serverUrl=//p' "$report")
+          project=$(sed -n 's/^projectKey=//p' "$report")
+          task=$(sed -n 's/^ceTaskId=//p' "$report")
+          test "${server%/}" = "$SONAR_HOST_URL"
+          test "$project" = "$(sed -n 's/^sonar.projectKey=//p' sonar-project.properties)"
+          [[ "$task" =~ ^[a-zA-Z0-9_-]{1,160}$ ]]
+          deadline=$((SECONDS + 900))
+          get() {
+            local remaining=$((deadline - SECONDS))
+            (( remaining > 0 )) || return 1
+            curl --disable --proto '=https' --silent --show-error --fail --max-time "$((remaining < 30 ? remaining : 30))" \
+              --header "Authorization: Bearer $SONAR_TOKEN" "$SONAR_HOST_URL/$1"
+          }
+          delay=5
+          while (( SECONDS < deadline )); do
+            result=$(get "api/ce/task?id=$task")
+            status=$(jq -er --arg task "$task" --arg project "$project" \
+              '.task | select(.id == $task and .componentKey == $project) | .status' <<< "$result")
+            case "$status" in
+              SUCCESS)
+                analysis=$(jq -er '.task.analysisId | select(test("^[a-zA-Z0-9_-]{1,160}$"))' <<< "$result")
+                get "api/qualitygates/project_status?analysisId=$analysis" | jq -e '.projectStatus.status == "OK"'
+                exit
+                ;;
+              IN_PROGRESS|PENDING) ;;
+              *) echo 'Sonar compute task did not succeed'; exit 1 ;;
+            esac
+            sleep "$delay"
+            delay=$((delay < 30 ? delay * 2 : 60))
+          done
+          echo 'Timed out waiting for the exact Sonar compute task'
+          exit 1
