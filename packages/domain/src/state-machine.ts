@@ -15,12 +15,12 @@ export type AgentRole = (typeof AGENT_ROLES)[number];
 
 export const AGENT_CREWS: Record<AgentRole, "Night Desk" | "Net Builders" | "Debt Surgeons"> = {
   Scout: "Night Desk",
-  Historian: "Night Desk",
+  Historian: "Net Builders",
   Prover: "Net Builders",
   "Net Builder": "Net Builders",
   Fixer: "Debt Surgeons",
   Challenger: "Debt Surgeons",
-  Gatekeeper: "Debt Surgeons",
+  Gatekeeper: "Night Desk",
   Reporter: "Night Desk",
 };
 
@@ -58,7 +58,7 @@ const TRANSITION_TABLE: Record<CaseState, CaseState[]> = {
   TESTING: ["PROTECTED", "INFRA_FAILED", "HELD", "STALE"],
   PROTECTED: ["REFACTORING", "VERIFYING", "HELD", "STALE"],
   REFACTORING: ["VERIFYING", "INFRA_FAILED", "HELD", "STALE"],
-  VERIFYING: ["PR_PENDING", "INFRA_FAILED", "HELD", "STALE"],
+  VERIFYING: ["PR_PENDING", "PROTECTED", "INFRA_FAILED", "HELD", "STALE"],
   PR_PENDING: ["READY_FOR_REVIEW", "CLOSED_UNMERGED", "INFRA_FAILED", "HELD", "STALE"],
   READY_FOR_REVIEW: ["MERGED_PENDING_MAIN", "CLOSED_UNMERGED", "HELD", "STALE"],
   MERGED_PENDING_MAIN: ["CONFIRMED_FIXED", "INFRA_FAILED", "CLOSED_UNMERGED", "HELD", "STALE"],

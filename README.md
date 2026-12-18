@@ -2,7 +2,13 @@
 
 Cover first, then fix.
 
-Safety Net is in early development, with only repository setup and contributor rules complete.
+Safety Net is in early development. The workflow below describes the intended end-to-end behavior, not a completed live integration.
+
+## Development and AI Tooling
+
+GPT-6.2 Sol through Tirion is the primary development model; Tirion is the sole author of project code changes. Gemini 4 Neon High via `mcp__neon__review` (Antigravity CLI) supports supervised development as an independent advisor only. It receives only relevant public evidence, and its recommendations are verified independently. Credentials and sealed Challenger inputs are never sent to AI providers or advisors.
+
+Supervised development uses the owner’s existing ChatGPT and Google AI Pro subscriptions with no additional API spending, billing credits or paid fallback. Overnight execution is separate and strictly free-only: local Ollama is the default, and any optional Gemini calls must use a verified free route under the [build specification](BUILD_SPEC.md#12-model-budget-and-unattended-workload). The supervised subscriptions and Neon advisory bridge are not used overnight.
 
 ## Planned Workflow
 
