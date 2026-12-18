@@ -83,12 +83,44 @@ function zipJson(bytes: Buffer) {
 
 it('normalizes GitHub workflow ref-qualified paths and implicit job attempt fields', async () => {
   const transport = vi.fn<typeof fetch>()
-    .mockResolvedValueOnce(Response.json({ workflow_runs: [{ ...run, path: `${run.path}@refs/pull/3/merge` }] }))
+    .mockResolvedValueOnce(Response.json({ total_count: 1, workflow_runs: [{ ...run, path: `${run.path}@refs/pull/3/merge` }] }))
     .mockResolvedValueOnce(Response.json({ jobs: [{ id: 5, name: 'verify', run_id: run.id, status: 'completed', conclusion: 'success' }] }));
   const github = client(transport);
   await expect(github.latestCi(run.workflow_id, head, branch)).resolves.toEqual(run);
   await expect(github.ciJobs(run)).resolves.toEqual([{ id: 5, name: 'verify', run_id: run.id, run_attempt: 2, status: 'completed', conclusion: 'success' }]);
   expect(String(transport.mock.calls[1]?.[0])).toContain('/actions/runs/10/attempts/2/jobs');
+});
+
+it('reads complete filtered CI history and fetches an exact historical attempt', async () => {
+  const started = '2026-05-01T12:00:00Z';
+  const row = { ...run, event: 'push', pull_requests: [], run_started_at: started };
+  const rows = Array.from({ length: 101 }, (_, i) => ({ ...row, id: i + 1, run_number: i + 1 }));
+  const historical = { ...run, run_attempt: 1, run_started_at: started };
+  const transport = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ total_count: 101, workflow_runs: rows.slice(0, 100) }))
+    .mockResolvedValueOnce(Response.json({ total_count: 101, workflow_runs: rows.slice(100) }))
+    .mockResolvedValueOnce(Response.json(historical))
+    .mockResolvedValueOnce(Response.json({ total_count: 2, workflow_runs: [row] }));
+  const github = client(transport);
+  await expect(github.ciRuns(run.workflow_id, head, 'main', 'push')).resolves.toEqual(rows);
+  const url = new URL(String(transport.mock.calls[1]?.[0]));
+  expect(Object.fromEntries(url.searchParams)).toEqual({ event: 'push', head_sha: head, branch: 'main', per_page: '100', page: '2' });
+  await expect(github.ciAttempt(run.id, 1)).resolves.toEqual(historical);
+  expect(String(transport.mock.calls[2]?.[0])).toContain('/actions/runs/10/attempts/1');
+  await expect(github.ciRuns(run.workflow_id, head, 'main', 'push')).rejects.toMatchObject({ reason: 'INVALID_RESPONSE' });
+});
+
+it('accepts an exact-head owner review only when its ordering before merge is established', async () => {
+  const cutoff = '2026-05-01T12:05:00Z';
+  const review = { id: 13, user: { id: 15 }, state: 'APPROVED', commit_id: head, submitted_at: '2026-05-01T12:04:00Z' };
+  const transport = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json([review, { ...review, state: 'CHANGES_REQUESTED', id: 14, submitted_at: '2026-05-01T12:06:00Z' }]))
+    .mockResolvedValueOnce(Response.json([{ ...review, commit_id: sha }]))
+    .mockResolvedValueOnce(Response.json([{ ...review, submitted_at: cutoff }]))
+    .mockResolvedValueOnce(Response.json([review, { ...review, state: 'DISMISSED', id: 14 }]));
+  const github = client(transport);
+  await expect(github.ownerApprovalAt(3, head, 15, cutoff)).resolves.toEqual({ id: 13, ownerId: 15, headSha: head, submittedAt: review.submitted_at });
+  for (let i = 0; i < 3; i++) await expect(github.ownerApprovalAt(3, head, 15, cutoff)).resolves.toBeUndefined();
 });
 
 it('downloads immutable per-attempt scanner JSON without sending GitHub credentials to storage', async () => {

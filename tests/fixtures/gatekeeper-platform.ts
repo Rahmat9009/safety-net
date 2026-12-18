@@ -10,6 +10,9 @@ export const tree = '3'.repeat(40);
 export const base = '4'.repeat(40);
 export const synthetic = '5'.repeat(40);
 export const merge = '6'.repeat(40);
+export const mergedAt = '2026-05-01T12:05:00Z';
+const initialStart = '2026-05-01T12:00:00Z';
+const reviewTime = '2026-05-01T12:04:00Z';
 export const policy: GatekeeperPolicy = { repo: 'fixture/rules', project: 'fixture-project', workflowId: 120, workflowPath: '.github/workflows/ci.yml', ownerId: 10,
   sonarCheck: { name: 'SonarQube Cloud', appId: 15, slug: 'sonarcloud' }, verificationApp: { appId: 20, slug: 'safety-net' } };
 export const h1Candidate: VerifiedCandidate = { caseId: 'case-01', repo: policy.repo, project: policy.project,
@@ -24,12 +27,15 @@ export const issue: SonarIssue = { key: h1Candidate.issueKey, project: policy.pr
 export interface PlatformState {
   branchHead?: string; mainHead: string; prs: PullRequest[]; pushes: number; creates: number; publications: number;
   attempts: number; activeRun: number; runStatus: string; runConclusion: string | null; scopeOk: boolean;
+  attemptStartedAt: string | null; earlierAttemptStarts?: Record<number, string>;
+  mainCi: CiRun | undefined;
   scan: ScanArtifact; reads: string[]; taskStatus: SonarTask['status']; noAnalysis?: boolean; sonarGate: SonarGate; missingGate?: boolean;
   sonars: CheckRun[]; verifications: CheckRun[]; prIssues: SonarIssue[]; original: SonarIssue[]; equivalents: SonarIssue[];
   main: SonarAnalysis | undefined; mainGate: SonarGate; ownerApproved: boolean; protected: boolean;
 }
 export const newState = (): PlatformState => ({ mainHead: base, prs: [], pushes: 0, creates: 0, publications: 0,
   attempts: 1, activeRun: 130, runStatus: 'completed', runConclusion: 'success', scopeOk: true,
+  attemptStartedAt: initialStart, mainCi: undefined,
   scan: { schemaVersion: 1, repo: policy.repo, pr: 1, headSha: h1, baseSha: base, tree, runId: 130, attempt: 1, mergeSnapshotSha: synthetic,
     reportTask: `projectKey=${policy.project}\nserverUrl=https://sonarcloud.io\nceTaskId=ce-h1\n` },
   reads: [], taskStatus: 'SUCCESS', sonarGate: { status: 'OK', conditions: [] },
@@ -43,6 +49,10 @@ export function fixture(store: GatekeeperStore, state = newState(), hooks: {
   persist?(): void;
 } = {}) {
   const calls = { artifact: 0, checks: 0, mainGate: 0 };
+  const prRun = (head: string): CiRun => ({ id: state.activeRun, workflow_id: policy.workflowId, path: policy.workflowPath,
+    run_number: state.activeRun, run_attempt: state.attempts, head_sha: head, event: 'pull_request', status: state.runStatus,
+    conclusion: state.runConclusion, repository: repo, head_repository: repo, pull_requests: [{ number: 1 }],
+    created_at: initialStart, run_started_at: state.attemptStartedAt });
   const github: GitHubPort = {
     repo: policy.repo,
     branchHead: async branch => branch === 'main' ? state.mainHead : state.branchHead,
@@ -69,12 +79,17 @@ export function fixture(store: GatekeeperStore, state = newState(), hooks: {
       return structuredClone(pr);
     },
     readPullRequest: async number => structuredClone(state.prs.find(item => item.number === number)!),
-    latestCi: async (_workflow, head): Promise<CiRun> => ({ id: state.activeRun, workflow_id: policy.workflowId, path: policy.workflowPath, run_number: state.activeRun, run_attempt: state.attempts,
-      head_sha: head, event: 'pull_request', status: state.runStatus, conclusion: state.runConclusion,
-      repository: repo, head_repository: repo, pull_requests: [{ number: 1 }] }),
+    latestCi: async (_workflow, head) => prRun(head),
+    ciRuns: async (_workflow, head, _branch, event) => event === 'pull_request' ? [prRun(head)] : state.mainCi ? [state.mainCi] : [],
+    ciAttempt: async (id, attempt) => {
+      const run = prRun(state.prs[0]!.head.sha);
+      if (id !== run.id || attempt >= run.run_attempt) throw new Error('UNKNOWN_FIXTURE_ATTEMPT');
+      return { ...run, run_attempt: attempt, status: 'completed', conclusion: 'success',
+        run_started_at: attempt === 1 ? initialStart : state.earlierAttemptStarts?.[attempt] ?? null };
+    },
     ciJobs: async (run): Promise<CiJob[]> => ['verify', 'sonar-scan'].map((name, index) => ({ id: 60 + index, name,
-      run_id: run.id, run_attempt: run.run_attempt, status: name === 'verify' ? 'completed' : state.runStatus,
-      conclusion: name === 'verify' ? 'success' : state.runConclusion })),
+      run_id: run.id, run_attempt: run.run_attempt, status: name === 'verify' ? 'completed' : run.status ?? 'queued',
+      conclusion: name === 'verify' ? 'success' : run.conclusion })),
     readScanArtifact: async () => { calls.artifact++; return structuredClone(state.scan); },
     listChecks: async head => { calls.checks++; return [...state.sonars, ...state.verifications].filter(check => check.head_sha === head); },
     publishVerification: async (head, id) => {
@@ -86,7 +101,8 @@ export function fixture(store: GatekeeperStore, state = newState(), hooks: {
       await hooks.step?.('publish');
       return check;
     },
-    hasOwnerApproval: async () => state.ownerApproved,
+    ownerApprovalAt: async (pr, head, ownerId, cutoff) => state.ownerApproved && pr === 1 && head === h1 &&
+      ownerId === policy.ownerId && Date.parse(reviewTime) < Date.parse(cutoff) ? { id: 71, ownerId, headSha: head, submittedAt: reviewTime } : undefined,
     requiredChecks: async () => state.protected,
   };
   const sonar = { projectKey: policy.project, host: 'https://sonarcloud.io',
@@ -111,7 +127,10 @@ export function fixture(store: GatekeeperStore, state = newState(), hooks: {
 }
 
 export function ownerMerge(state: PlatformState) {
-  Object.assign(state.prs[0]!, { state: 'closed', merged: true, merge_commit_sha: merge, merged_by: { id: policy.ownerId } });
+  Object.assign(state.prs[0]!, { state: 'closed', merged: true, merge_commit_sha: merge, merged_at: mergedAt, merged_by: { id: policy.ownerId } });
   state.mainHead = merge;
   state.main = { key: 'main-analysis', revision: merge };
+  state.mainCi = { id: 140, workflow_id: policy.workflowId, path: policy.workflowPath, run_number: 140, run_attempt: 1,
+    head_sha: merge, event: 'push', status: 'completed', conclusion: 'success', repository: repo, head_repository: repo,
+    pull_requests: [], created_at: mergedAt, run_started_at: mergedAt };
 }
