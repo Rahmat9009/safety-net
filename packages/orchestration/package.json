@@ -8,7 +8,12 @@
   },
   "dependencies": {
     "@future-agi/omega-core": "1.4.2",
+    "@safety-net/challenger": "0.1.0",
     "@safety-net/domain": "0.1.0",
+    "@safety-net/history": "0.1.0",
+    "@safety-net/mutation": "0.1.0",
+    "@safety-net/workers": "0.1.0",
+    "typescript": "~5.9.3",
     "zod": "^4.6.7"
   }
 }

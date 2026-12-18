@@ -1,0 +1,86 @@
+import { spawn } from 'node:child_process';
+import { lstat, realpath } from 'node:fs/promises';
+import { basename, isAbsolute, join } from 'node:path';
+import { z } from 'zod';
+import { validateTestEdit } from './test-policy.js';
+import { validateWorkspaceRoot, withTestWorkspace } from './workspace.js';
+
+export interface WorkerInvocation { root: string; testPath: string; prompt: string; timeoutMs: number }
+export interface WorkerExit { code: number | null; stdout: string }
+export type WorkerDriver = (invocation: WorkerInvocation) => Promise<WorkerExit>;
+const result = z.object({ schema_version: z.literal(1), exit_code: z.literal(0),
+  outcome: z.object({ status: z.literal('completed') }), session_id: z.string().min(1).max(200) });
+const maxOutput = 256 * 1024;
+
+/** Offline Linux transport. No home, host credentials, external network or writable verifier state. */
+export function createTirionDriver(executable: string): WorkerDriver {
+  return async ({ root, testPath, prompt, timeoutMs }) => {
+    await validateWorkspaceRoot(root);
+    if (!isAbsolute(executable) || basename(executable) !== 'tirion' || !/^[\w./-]+$/.test(executable) ||
+      !/^[\w.-]+(?:\/[\w.-]+)*$/.test(testPath) || testPath.split('/').some(part => part.startsWith('.'))) {
+      throw new Error('UNSAFE_LAUNCH');
+    }
+    const bin = await realpath(executable);
+    if (!(await lstat(bin)).isFile()) throw new Error('UNSAFE_LAUNCH');
+    const test = `/work/${testPath}`;
+    const argv = ['--unshare-all', '--die-with-parent', '--new-session', '--cap-drop', 'ALL',
+      '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib',
+      '--symlink', 'usr/lib64', '/lib64', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp',
+      '--ro-bind', bin, '/tirion', '--ro-bind', root, '/work', '--bind', join(root, testPath), test,
+      '--chdir', '/work', '--', '/tirion', '--prompt', '-', '--cd', '/work', '--format', 'result-json',
+      '--prompt-permission-mode', 'fail-on-ask', '--timeout', String(Math.ceil(timeoutMs / 1000)), '--ephemeral'];
+    return new Promise((resolve, reject) => {
+      const child = spawn('/usr/bin/bwrap', argv, { cwd: root, shell: false,
+        env: { PATH: '/usr/bin:/bin', HOME: '/tmp', TMPDIR: '/tmp', LANG: 'C.UTF-8', TZ: 'UTC' },
+        stdio: ['pipe', 'pipe', 'ignore'] });
+      const chunks: Buffer[] = [];
+      let length = 0;
+      let failure: string | undefined;
+      const stop = (reason: string) => { failure ??= reason; child.kill('SIGKILL'); };
+      const timer = setTimeout(() => stop('WORKER_TIMEOUT'), timeoutMs);
+      child.stdout.on('data', (chunk: Buffer) => {
+        length += chunk.length;
+        if (length > maxOutput) stop('WORKER_OUTPUT_LIMIT');
+        else chunks.push(chunk);
+      });
+      child.stdin.on('error', () => stop('WORKER_STDIN_FAILED'));
+      child.once('error', error => { clearTimeout(timer); reject(error); });
+      child.once('close', code => {
+        clearTimeout(timer);
+        if (failure) reject(new Error(failure));
+        else resolve({ code, stdout: Buffer.concat(chunks).toString('utf8') });
+      });
+      child.stdin.end(prompt, 'utf8');
+    });
+  };
+}
+
+export interface TestEditRequest {
+  files: Readonly<Record<string, string>>;
+  testPath: string;
+  publicModule: string;
+  publicSymbol: string;
+  prompt: string;
+  timeoutMs?: number;
+}
+
+export function runScopedTestEdit(request: TestEditRequest, driver: WorkerDriver) {
+  const timeoutMs = request.timeoutMs ?? 900_000;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 900_000 || request.prompt.length > 32_768) {
+    throw new Error('INVALID_WORKER_BUDGET');
+  }
+  return withTestWorkspace(request.files, request.testPath, async workspace => {
+    const exit = await driver({ root: workspace.root, testPath: request.testPath, prompt: request.prompt, timeoutMs });
+    if (exit.code !== 0) throw new Error('WORKER_EXIT');
+    let decoded: unknown;
+    try {
+      if (Buffer.byteLength(exit.stdout) > maxOutput) throw new Error();
+      decoded = JSON.parse(exit.stdout);
+    } catch { throw new Error('MALFORMED_WORKER_RESULT'); }
+    const parsed = result.safeParse(decoded);
+    if (!parsed.success) throw new Error('MALFORMED_WORKER_RESULT');
+    const diff = await workspace.verify();
+    const addedTests = validateTestEdit(request.files[request.testPath]!, diff.test, request.publicModule, request.publicSymbol);
+    return { ...diff, addedTests, sessionId: parsed.data.session_id };
+  });
+}
