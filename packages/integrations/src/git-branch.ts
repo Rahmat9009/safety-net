@@ -4,19 +4,19 @@ import { assertApprovedTarget, caseBranch, type BranchPublisher } from './github
 import { gitSha, RemoteError } from './http.js';
 
 type GitRunner = (args: readonly string[], options: { cwd: string; env: NodeJS.ProcessEnv; timeout: number }) => Promise<void>;
-const execute: GitRunner = (args, options) => new Promise((resolve, reject) => {
-  execFile('git', args, options, error => { if (error) reject(new RemoteError('REJECTED')); else resolve(); });
-});
-
 /** Use only a trusted, controller-owned Git object database (never a writer's checkout or its .git config). */
 export function createGitBranchPublisher(config: { directory: string; repo: string; allowlist: readonly string[];
-  upstream: readonly string[]; token: string; run?: GitRunner }): BranchPublisher {
+  upstream: readonly string[]; token: string; gitExecutable?: string; run?: GitRunner }): BranchPublisher {
   if (!isAbsolute(config.directory) || !/^[a-zA-Z0-9_]{1,500}$/.test(config.token)) throw new RemoteError('UNAPPROVED_TARGET');
   const repo = assertApprovedTarget(config.repo, config.allowlist, config.upstream);
-  const run = config.run ?? execute;
+  const executable = config.gitExecutable ?? '/usr/bin/git';
+  if (executable !== '/usr/bin/git' && executable !== '/bin/git') throw new RemoteError('UNAPPROVED_TARGET');
+  const run: GitRunner = config.run ?? ((args, options) => new Promise((resolve, reject) => {
+    execFile(executable, args, options, error => { if (error) reject(new RemoteError('REJECTED')); else resolve(); });
+  }));
+  // Git may launch helper programs. Their search path must not come from the caller's environment.
   const options = { cwd: config.directory, timeout: 60_000,
-    env: { PATH: process.env['PATH'], GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0',
-    },
+    env: { PATH: '/usr/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' },
   };
   const pushOptions = { ...options, env: { ...options.env, GIT_CONFIG_COUNT: '1',
     GIT_CONFIG_KEY_0: 'http.https://github.com/.extraHeader',
