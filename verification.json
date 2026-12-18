@@ -1,0 +1,30 @@
+{
+  "scope": "M3 Package A local verification",
+  "baseRevision": "d1d54ec36d8e",
+  "testedRevision": "Uncommitted Package A working tree on baseRevision",
+  "checks": {
+    "npm run typecheck": "PASS",
+    "npm run lint": "PASS",
+    "npm test": { "result": "PASS", "passed": 56, "files": 8 },
+    "live Stryker proof run": "NOT_RUN"
+  },
+  "acceptance": {
+    "A05": { "file": "packages/mutation/src/prover.test.ts", "result": "PASS" },
+    "A06": { "file": "packages/mutation/src/prover.test.ts", "result": "PASS" },
+    "A07": { "file": "packages/mutation/src/prover.test.ts", "result": "PASS" },
+    "A08": { "file": "packages/mutation/src/prover.test.ts", "result": "PASS" },
+    "A09": { "file": "packages/mutation/src/prover.test.ts", "result": "PASS" },
+    "A10": { "file": "packages/mutation/src/prover.test.ts", "result": "PASS" },
+    "A11": { "file": "packages/mutation/src/prover.test.ts", "result": "PASS" },
+    "A12": { "file": "packages/mutation/src/prover.test.ts", "result": "PASS" },
+    "A13": { "file": "packages/mutation/src/prover.test.ts", "result": "PASS" },
+    "A14": { "file": "packages/mutation/src/prover.test.ts", "result": "PASS" },
+    "A15": { "file": "packages/mutation/src/prover.test.ts", "result": "PASS" },
+    "E01": { "file": "packages/history/src/history-bound.test.ts", "result": "PASS", "scope": "Combined commit bound" },
+    "E05": { "file": "packages/challenger/src/challenger.test.ts", "result": "PASS", "scope": "Generation, exhaustion and reserve controls" }
+  },
+  "limitations": [
+    "Prover tests exercise evidence evaluation with local fixture observations, not a live Stryker or writer session.",
+    "Both saved Stryker reports were parsed read-only; this verifies report compatibility, not a new mutation run."
+  ]
+}

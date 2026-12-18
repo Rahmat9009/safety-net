@@ -56,8 +56,7 @@ describe('@safety-net/challenger', () => {
     });
     expect(planWithExclusion.privateHashes).not.toContain(plan1.privateHashes[0]);
 
-    // Finite domain exhaustion & INSUFFICIENT
-    const smallArb = fc.constantFrom(1, 2);
+    // Explicitly enumerate the finite domain; a short sample cannot prove exhaustion.
     const planSmall = await buildChallengePlan({
       caseId: 'case-2',
       revision: 'rev-a',
@@ -67,9 +66,12 @@ describe('@safety-net/challenger', () => {
       seed: 42,
       targetCount: 10,
       reserveCount: 5,
-      arbitrary: smallArb,
+      exhaustiveDomain: [1, 2],
+      publicExclusions: [canonicalSerialize(1)],
     });
     expect(planSmall.finiteDomainExhausted).toBe(true);
+    expect(planSmall.status).toBe('READY');
+    expect(planSmall.privateInputs).toEqual([2]);
 
     // Reserve promotion
     const toExposeHash = plan1.privateHashes[0];
@@ -78,6 +80,19 @@ describe('@safety-net/challenger', () => {
     expect(promotedCount).toBe(1);
     expect(insufficientReserves).toBe(false);
     expect(promotedPlan.selectionDigest).not.toEqual(plan1.selectionDigest);
+  });
+
+  it.each([
+    ['generator error', fc.constant(1).map(() => { throw new Error('failed'); })],
+    ['underfilled sample', fc.constantFrom(1, 2)],
+  ])('E05: %s is insufficient without exhaustion evidence', async (_label, arbitrary) => {
+    const plan = await buildChallengePlan({
+      caseId: 'case-3', revision: 'rev-a', historyDigest: 'hist-1', generatorVersion: '1.0.0',
+      comparatorVersion: '1.0.0', seed: 42, targetCount: 3, reserveCount: 1, arbitrary,
+    });
+    expect(plan.status).toBe('INSUFFICIENT');
+    expect(plan.finiteDomainExhausted).toBe(false);
+    expect(plan.privateInputs.length).toBeLessThan(3);
   });
 
   it('E06: redactPlanForWriter strips seed, privateInputs, and reserveInputs', async () => {
