@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
-import { fixture, h1Candidate, h2, issue, ownerMerge, review } from '../../../tests/fixtures/gatekeeper-platform.js';
+import { fixture, h1Candidate, h2, issue, merge, ownerMerge, review } from '../../../tests/fixtures/gatekeeper-platform.js';
 import { GatekeeperStore } from './gatekeeper-store.js';
 
 const cleanups: (() => void)[] = [];
@@ -39,6 +39,48 @@ it('C11 keeps green PR and fixed main separate, requiring owner approval of the 
   f.state.original = [{ ...issue, issueStatus: 'FIXED' }];
   await expect(f.reconcile()).resolves.toMatchObject({ state: 'CONFIRMED_FIXED', reason: 'MAIN_EXPLICITLY_FIXED' });
   expect(f.store.current(h1Candidate.caseId)?.value).toMatchObject({ mainAnalysisId: 'main-analysis', confirmedIssueStatus: 'FIXED' });
+});
+
+it('C08/C09/C11 does not confirm a merge after a failed CI attempt supersedes the green attempt', async () => {
+  const f = await pending();
+  await expect(f.reconcile()).resolves.toMatchObject({ state: 'READY_FOR_REVIEW' });
+  expect(f.store.current(h1Candidate.caseId)?.value.scan).toMatchObject({ headSha: h1Candidate.headSha, attempt: 1 });
+
+  f.state.attempts = 2;
+  f.state.runConclusion = 'failure';
+  // Merge before the controller gets another chance to reconcile the open PR.
+  ownerMerge(f.state);
+  f.state.original = [{ ...issue, issueStatus: 'FIXED' }];
+
+  const result = await f.reconcile();
+  expect(result.state, result.reason).not.toBe('CONFIRMED_FIXED');
+});
+
+it('C08/C11 does not confirm when the merge commit tree differs from the tested tree', async () => {
+  const f = await pending();
+  await expect(f.reconcile()).resolves.toMatchObject({ state: 'READY_FOR_REVIEW' });
+
+  ownerMerge(f.state);
+  const differentTree = '7'.repeat(40);
+  const { commitTree } = f.github;
+  f.github.commitTree = async sha => sha === merge ? differentTree : commitTree(sha);
+  f.state.original = [{ ...issue, issueStatus: 'FIXED' }];
+
+  const result = await f.reconcile();
+  expect(result.state, result.reason).not.toBe('CONFIRMED_FIXED');
+});
+
+it('C08/C11 does not confirm when GitHub main has advanced past the latest Sonar main analysis', async () => {
+  const f = await pending();
+  await expect(f.reconcile()).resolves.toMatchObject({ state: 'READY_FOR_REVIEW' });
+
+  ownerMerge(f.state);
+  f.state.mainHead = '8'.repeat(40);
+  expect(f.state.main?.revision).toBe(merge);
+  f.state.original = [{ ...issue, issueStatus: 'FIXED' }];
+
+  const result = await f.reconcile();
+  expect(result.state, result.reason).not.toBe('CONFIRMED_FIXED');
 });
 
 it.each(['SUPPRESSED', 'ACCEPTED', 'WONTFIX', 'FALSE-POSITIVE', 'FALSE_POSITIVE', 'MOVED', 'REOPENED', 'MISSING', 'FILTERED'])(
