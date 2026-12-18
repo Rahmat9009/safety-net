@@ -2,6 +2,7 @@ import { chmod, link, mkdir, rename, symlink, writeFile } from 'node:fs/promises
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { runScopedTestEdit, validateCollectedTests, validateTestEdit, type WorkerDriver } from './index.js';
+import { withSourceWorkspace } from './workspace.js';
 
 const original = "import { expect, test } from 'vitest';\nimport { threshold } from './source.js';\ntest('old', () => expect(threshold(3)).toBe(true));\n";
 const addition = "test('edge', () => expect(threshold(5)).toBe(false));\n";
@@ -54,6 +55,22 @@ describe('scoped worker', () => {
     await expect(runScopedTestEdit(request, async ({ root }) => {
       await writeFile(join(root, request.testPath), original + '// prose only\n'); return ok;
     })).rejects.toThrow('NO_ADDITIVE_TEST');
+  });
+});
+
+describe('source workspace path policy', () => {
+  const testPath = 'source.test.ts';
+  const filesFor = (sourcePath: string) => ({ [sourcePath]: '', [testPath]: original });
+
+  it.each(['test.ts', 'tests/source.ts', 'src/source.spec.ts', 'src/CONFIG/source.ts',
+    'src/source-verifier.tsx', 'src/verification.ts', 'src/widget.d.ts', 'src/widget.D.ts'])('rejects %s', sourcePath => {
+    expect(() => withSourceWorkspace(filesFor(sourcePath), sourcePath, testPath, async () => true))
+      .toThrow('UNSAFE_SOURCE_PATH');
+  });
+
+  it.each(['src/source.ts', 'src/testing.ts', 'src/myconfig.ts', 'src/configuration.ts',
+    'src/widget.d.tsx', 'src/widget.d.ts/source.ts'])('accepts %s', async sourcePath => {
+    await expect(withSourceWorkspace(filesFor(sourcePath), sourcePath, testPath, async () => true)).resolves.toBe(true);
   });
 });
 
