@@ -101,7 +101,7 @@ export function compareMutationReports(
   const targetAfterStatus = after.faults.get(targetFingerprint)?.status;
   const regressions = [...before.faults.values()]
     .filter(fault => fault.status === 'Killed' && after.faults.get(fault.fingerprint)?.status !== 'Killed')
-    .map(fault => fault.fingerprint).sort();
+    .map(fault => fault.fingerprint).sort((a, b) => a.localeCompare(b, 'en'));
   const valid = targetBeforeStatus !== undefined && targetAfterStatus !== undefined && regressions.length === 0;
   return { targetBeforeStatus, targetAfterStatus, regressions, valid,
     targetKilled: valid && targetBeforeStatus === 'Survived' && targetAfterStatus === 'Killed' };

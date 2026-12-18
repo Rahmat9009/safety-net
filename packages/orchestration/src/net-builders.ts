@@ -204,7 +204,8 @@ export async function runNetBuilders(options: NetBuildersOptions) {
         oldTestTree: digestText(options.files[candidate.scope.testPath]!), newTestTree: digestText(edit.test),
         environment: options.environment, baseline: gap.baseline, additive: observed.additive, restored: observed.restored,
         addedTests: edit.addedTests, mandatoryFaults };
-      if (!evaluateProof(evidence).sourceEligible) { advance(record, 'HELD', 'PROOF_DENIED'); return; }
+      const proof = evaluateProof(evidence);
+      if (!proof.sourceEligible) { advance(record, 'HELD', 'PROOF_DENIED'); return; }
       const plan = secure.readPlan(planKey);
       if (!plan || plan.planDigest !== record.planDigest) throw new Error('PLAN_MISMATCH');
       const exposed = observed.exposedInputs.map(input => sha256Hex(canonicalSerialize(input)));
@@ -217,6 +218,9 @@ export async function runNetBuilders(options: NetBuildersOptions) {
       record.permission = secure.issue({ permissionId: digest([binding, 'source-permission']), caseId: options.caseId,
         caseRevision: options.revision, baselineSha: candidate.baselineSha, testTreeDigest: edit.after,
         approvedFile: candidate.filePath, approvedSymbol: candidate.symbol, approvedSpan: { start: candidate.start, end: candidate.end },
+        lockedTestPath: candidate.scope.testPath, lockedTestIds: observed.restored.collected,
+        priorTests: gap.baseline[0]!.collected.length, newTestKills: proof.newKills,
+        testDiffDigest: digest([candidate.scope.testPath, edit.before, edit.after]), selectionRef: `${binding}:final-selection`,
         requiredFaultIds: mandatoryFaults.map(item => item.fault.fingerprint) as [string, ...string[]],
         historyDigest: record.history!.digest, challengePlanDigest: plan.planDigest, finalInputSelectionDigest: final.selectionDigest,
         certificateDigest: digest(evidence), environmentDigest: options.environment, policyVersion,

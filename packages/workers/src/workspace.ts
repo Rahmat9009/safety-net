@@ -20,7 +20,8 @@ async function snapshot(root: string) {
     if (entries.size >= 4096 || (name !== '.' && !safePath(name))) throw new Error('UNSAFE_PATH');
     if (st.isDirectory()) {
       entries.set(name, { mode, hash: 'directory', inode });
-      for (const child of (await readdir(full)).sort()) await walk(name === '.' ? child : `${name}/${child}`);
+      // Preserve the UTF-16 ordering used by existing accepted-tree digests.
+      for (const child of (await readdir(full)).sort((a, b) => a < b ? -1 : Number(a > b))) await walk(name === '.' ? child : `${name}/${child}`);
     } else {
       if (!st.isFile() || st.nlink !== 1 || (totalSize += st.size) > maxBytes) throw new Error('UNSAFE_ENTRY');
       const fd = await open(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -42,11 +43,28 @@ function treeDigest(tree: Awaited<ReturnType<typeof snapshot>>) {
 }
 
 /** Materialize controller-approved bytes only; never copy host secrets, symlinks, Git state or dependencies. */
-export async function withTestWorkspace<T>(files: Readonly<Record<string, string>>, testPath: string,
-  work: (workspace: { root: string; verify: () => Promise<{ before: string; after: string; test: string }> }) => Promise<T>,
+type Workspace = { root: string; acceptedDigest: string; verify: () => Promise<{ before: string; after: string; test: string }> };
+
+export function withTestWorkspace<T>(files: Readonly<Record<string, string>>, testPath: string,
+  work: (workspace: Workspace) => Promise<T>): Promise<T> {
+  if (!/\.(test|spec)\.tsx?$/.test(testPath)) throw new Error('UNSAFE_PATH');
+  return withOneWritableFile(files, testPath, work);
+}
+
+export function withSourceWorkspace<T>(files: Readonly<Record<string, string>>, sourcePath: string, testPath: string,
+  work: (workspace: Workspace) => Promise<T>): Promise<T> {
+  if (!/\.(test|spec)\.tsx?$/.test(testPath) || !Object.hasOwn(files, testPath) ||
+      !/\.tsx?$/.test(sourcePath) || /(?:^|[./-])(?:test|tests|spec|config|verifier|verification)(?:[./-]|$)|\.d\.ts$/i.test(sourcePath)) {
+    throw new Error('UNSAFE_SOURCE_PATH');
+  }
+  return withOneWritableFile(files, sourcePath, work, testPath);
+}
+
+async function withOneWritableFile<T>(files: Readonly<Record<string, string>>, testPath: string,
+  work: (workspace: Workspace) => Promise<T>, acceptedTestPath = testPath,
 ): Promise<T> {
   const names = Object.keys(files);
-  if (!/\.(test|spec)\.tsx?$/.test(testPath) || !Object.hasOwn(files, testPath) ||
+  if (!Object.hasOwn(files, testPath) ||
       names.some(name => !safePath(name) || name.split('/').some(part =>
         part.startsWith('.') || /^(node_modules|__snapshots__|credentials|secrets)$/i.test(part)))) {
     throw new Error('UNSAFE_PATH');
@@ -56,10 +74,14 @@ export async function withTestWorkspace<T>(files: Readonly<Record<string, string
     for (const [name, text] of Object.entries(files)) {
       const path = join(root, name);
       await mkdir(dirname(path), { recursive: true });
-      await writeFile(path, text, { flag: 'wx', mode: name === testPath ? 0o644 : 0o444 });
+      const mode = name === testPath ? 0o644 : 0o444;
+      await writeFile(path, text, { flag: 'wx', mode: 0o600 });
+      await chmod(path, mode);
     }
     const pre = await snapshot(root);
-    return await work({ root, verify: async () => {
+    const accepted = new Map([...pre].map(([name, entry]) => [name,
+      name === acceptedTestPath || name === testPath ? { ...entry, mode: name === acceptedTestPath ? 0o644 : 0o444 } : entry]));
+    return await work({ root, acceptedDigest: treeDigest(accepted), verify: async () => {
       const post = await snapshot(root);
       for (const name of new Set([...pre.keys(), ...post.keys()])) {
         const first = pre.get(name);

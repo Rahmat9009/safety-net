@@ -1,0 +1,218 @@
+import { createOmega, createWorkflowCheckpointer, defineWorkflow, inputStep, outputStep,
+  SqliteWorkflowRunStore, tool, toolStep } from '@future-agi/omega-core';
+import { assertTransition, type CaseState, type PermissionCheckContext } from '@safety-net/domain';
+import { environmentDigest, OBSERVATION_COMPARATOR, PrivateChallengeStore, runDifferential, sealedDigest,
+  sourceDigest, type DifferentialOptions, type ExecutionEnvironment, type Probe, type PublicChallengeResult } from '../../challenger/src/index.js';
+import { canonicalSerialize, sha256Hex } from '../../challenger/src/plan.js';
+import { runScopedSourceEdit, type WorkerDriver } from '../../workers/src/index.js';
+import { NetBuildersStore, type ScopedPermission } from './net-builders-store.js';
+import { engineeringGate, mapCandidateFault, mappedFaultPassed, type EngineeringEvidence, type FaultMapping,
+  type FaultObservation } from './repair-gates.js';
+
+export type CandidateSnapshot = Readonly<{ source: string; digest: string; files: Readonly<Record<string, string>>;
+  environment: string; acceptedAtMs: number; testTree: string }>;
+export interface DebtSurgeonsOptions {
+  dbPath: string;
+  permissionId: string;
+  current: Omit<PermissionCheckContext, 'currentTimeMs'> & { approvedSpan: { start: number; end: number } };
+  files: Readonly<Record<string, string>>;
+  publicContract: string;
+  environment: ExecutionEnvironment;
+  historyProbes: readonly Omit<Probe, 'lane'>[];
+  requiredHistory: readonly string[];
+  publicProbes: readonly Omit<Probe, 'lane'>[];
+  mappedFaults: readonly FaultMapping[];
+  deadline: number;
+  worker: WorkerDriver;
+  engineering(candidate: CandidateSnapshot): Promise<EngineeringEvidence>;
+  mapped(candidate: CandidateSnapshot, mutatedSource: string, mapping: FaultMapping): Promise<FaultObservation>;
+  reviewer(input: { candidateDigest: string; challenge: PublicChallengeResult }): Promise<'pass' | 'veto' | 'insufficient'>;
+  shrink?: DifferentialOptions['shrink'];
+  shrinkVersion: string;
+  batchTimeoutMs: number;
+  now?: () => number;
+}
+
+interface EditReceipt { edit: Awaited<ReturnType<typeof runScopedSourceEdit>>; acceptedAtMs: number }
+interface AttemptRecord {
+  attempt: number;
+  testDiffDigest: string;
+  repairDiffDigest: string;
+  candidateDigest: string;
+  mappedFaultsDetected: number;
+  challenger?: PublicChallengeResult;
+  reviewer?: 'pass' | 'veto' | 'insufficient';
+  reason?: string;
+}
+export interface RepairResult {
+  state: CaseState;
+  transitions: CaseState[];
+  attempts: AttemptRecord[];
+  retries: number;
+  priorTests?: number;
+  newTestKills?: number;
+  reason?: string;
+}
+
+function transition(record: RepairResult, state: CaseState) {
+  assertTransition(record.state, state);
+  record.state = state;
+  record.transitions.push(state);
+}
+
+/** The coordinator never passes private plans, raw errors, or replay data to the writer or workflow output. */
+export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<RepairResult> {
+  options = { ...options, files: Object.freeze({ ...options.files }), current: structuredClone(options.current),
+    environment: { ...options.environment }, historyProbes: structuredClone(options.historyProbes),
+    requiredHistory: [...options.requiredHistory], publicProbes: structuredClone(options.publicProbes),
+    mappedFaults: structuredClone(options.mappedFaults) };
+  const now = options.now ?? Date.now;
+  const binding = sealedDigest(['m4-v1', options.permissionId, options.current, options.files,
+    environmentDigest(options.environment), options.publicContract, options.historyProbes, options.publicProbes,
+    options.requiredHistory, options.mappedFaults, options.shrinkVersion, options.batchTimeoutMs, options.deadline]);
+  const ctrl = new NetBuildersStore(options.dbPath);
+  const privateStore = new PrivateChallengeStore(options.dbPath);
+  const workflowStore = await SqliteWorkflowRunStore.open(options.dbPath).catch(error => {
+    privateStore.close(); ctrl.close(); throw error;
+  });
+  const initial: RepairResult = { state: 'PROTECTED', transitions: ['PROTECTED'], attempts: [], retries: 0 };
+  const receiptKey = (attempt: number) => `${binding}:source:${attempt}`;
+  const permitId = (attempt: number) => attempt === 1 ? options.permissionId : `${options.permissionId}:retry`;
+
+  function stop(record: RepairResult, reason: string) {
+    record.reason = reason;
+    transition(record, 'HELD');
+  }
+
+  function loadPlan(permit: ScopedPermission) {
+    const plan = permit.selectionRef && ctrl.readPlan(permit.selectionRef);
+    if (!plan || plan.status !== 'READY' || plan.caseId !== permit.caseId || plan.revision !== permit.caseRevision ||
+        plan.planDigest !== permit.challengePlanDigest || plan.selectionDigest !== permit.finalInputSelectionDigest ||
+        plan.historyDigest !== permit.historyDigest || !plan.privateInputs.length ||
+        sha256Hex([plan.planDigest, plan.publicExclusions.join(','), plan.privateHashes.join(',')].join('|')) !== permit.finalInputSelectionDigest ||
+        plan.privateInputs.length !== plan.privateHashes.length || new Set(plan.privateHashes).size !== plan.privateHashes.length ||
+        !plan.privateInputs.every((input, index) => sha256Hex(canonicalSerialize(input)) === plan.privateHashes[index]) ||
+        (!plan.finiteDomainExhausted && (plan.targetCount < 32 || plan.privateInputs.length < plan.targetCount))) throw new Error('SEALED_PLAN_MISMATCH');
+    return plan;
+  }
+
+  async function fix(record: RepairResult, attempt: number) {
+    if (record.state !== 'PROTECTED') return;
+    const permit = ctrl.get(permitId(attempt));
+    if (!permit || permit.attempt !== attempt || !permit.lockedTestPath || !permit.lockedTestIds?.length ||
+        !permit.testDiffDigest || environmentDigest(options.environment) !== options.current.environmentDigest ||
+        !Number.isSafeInteger(options.deadline) || now() >= options.deadline) {
+      if (permit) ctrl.revoke(permit.permissionId, now());
+      stop(record, 'PERMISSION_DENIED'); return;
+    }
+    const testPath = permit.lockedTestPath;
+    const testDiffDigest = permit.testDiffDigest;
+    try { loadPlan(permit); } catch { ctrl.revoke(permit.permissionId, now()); stop(record, 'SEALED_PLAN_MISMATCH'); return; }
+    transition(record, 'REFACTORING');
+    const receipt = await ctrl.writeOnce(receiptKey(attempt), async (): Promise<EditReceipt | null> => {
+      if (!ctrl.consume(permit.permissionId, { ...options.current, currentTimeMs: now() })) {
+        ctrl.revoke(permit.permissionId, now()); return null;
+      }
+      const prompt = JSON.stringify({ action: 'Change only the authorized function body. Preserve the locked tests and public API.',
+        file: permit.approvedFile, symbol: permit.approvedSymbol, contract: options.publicContract,
+        ...(permit.privateHelper ? { authorizedPrivateHelper: permit.privateHelper } : {}),
+        ...(attempt === 2 ? { feedback: { category: 'BEHAVIOR_DIFFERENCE', contract: options.publicContract } } : {}) });
+      const edit = await runScopedSourceEdit({ files: options.files, sourcePath: permit.approvedFile, testPath,
+        acceptedTreeDigest: permit.testTreeDigest, testDiffDigest, prompt,
+        scope: { symbol: permit.approvedSymbol, span: permit.approvedSpan,
+          ...(permit.privateHelper ? { privateHelper: permit.privateHelper } : {}) },
+        timeoutMs: Math.min(900_000, permit.expiresAtMs - now(), options.deadline - now()) }, options.worker);
+      return { edit, acceptedAtMs: now() };
+    });
+    if (!receipt) { stop(record, 'PERMISSION_DENIED'); return; }
+    const candidateDigest = sourceDigest(receipt.edit.source);
+    if (record.attempts.some(item => item.candidateDigest === candidateDigest)) {
+      ctrl.revoke(permit.permissionId, now()); stop(record, 'UNCHANGED_RETRY'); return;
+    }
+    if (permit.priorTests !== undefined) record.priorTests = permit.priorTests;
+    if (permit.newTestKills !== undefined) record.newTestKills = permit.newTestKills;
+    record.attempts.push({ attempt, testDiffDigest, repairDiffDigest: receipt.edit.repairDiffDigest, candidateDigest, mappedFaultsDetected: 0 });
+    transition(record, 'VERIFYING');
+  }
+
+  async function verify(record: RepairResult, attempt: number) {
+    if (record.state !== 'VERIFYING') return;
+    const permit = ctrl.get(permitId(attempt));
+    const receipt = ctrl.readWriterReceipt<EditReceipt>(receiptKey(attempt));
+    const entry = record.attempts.at(-1);
+    if (!permit || permit.consumedAtMs === null || !receipt || !entry || entry.attempt !== attempt ||
+        entry.candidateDigest !== sourceDigest(receipt.edit.source) || now() >= options.deadline) {
+      stop(record, 'CANDIDATE_UNVERIFIED'); return;
+    }
+    const plan = loadPlan(permit);
+    const snapshot: CandidateSnapshot = Object.freeze({ source: receipt.edit.source, digest: entry.candidateDigest,
+      files: Object.freeze({ ...options.files, [permit.approvedFile]: receipt.edit.source }),
+      environment: permit.environmentDigest, testTree: permit.testTreeDigest, acceptedAtMs: receipt.acceptedAtMs });
+    const probes: Probe[] = [...options.historyProbes.map(probe => ({ ...probe, lane: 'historical' as const })),
+      ...options.publicProbes.map(probe => ({ ...probe, lane: 'public' as const })),
+      ...plan.privateInputs.map((input, index) => ({ id: `sealed-${index}`, input, lane: 'hidden' as const }))];
+    const checked = await runDifferential({ store: privateStore, planDigest: plan.planDigest, selectionDigest: plan.selectionDigest,
+      revision: options.environment.isolation === 'local-fixture' && permit.caseId.startsWith('local-fixture/')
+        ? `local-fixture/${permit.caseRevision}` : permit.caseRevision,
+      original: options.files[permit.approvedFile]!, candidate: snapshot.source,
+      symbol: permit.approvedSymbol, environment: options.environment, probes, requiredHistory: options.requiredHistory,
+      comparatorVersion: OBSERVATION_COMPARATOR, batchTimeoutMs: options.batchTimeoutMs, shrinkVersion: options.shrinkVersion,
+      deadline: options.deadline,
+      ...(options.shrink ? { shrink: options.shrink } : {}), now });
+    if (checked.replay) privateStore.save(binding, `replay:${attempt}`, checked.replay);
+    entry.challenger = checked.summary;
+    if (checked.summary.verdict !== 'pass') {
+      entry.reason = checked.summary.category;
+      if (checked.summary.verdict === 'fail' && attempt === 1 && now() < Math.min(permit.expiresAtMs, options.deadline)) {
+        ctrl.retry(permit.permissionId, now(), options.deadline);
+        record.retries++;
+        transition(record, 'PROTECTED'); return;
+      }
+      ctrl.revoke(permit.permissionId, now()); stop(record, entry.reason); return;
+    }
+    const reviewer = await options.reviewer({ candidateDigest: snapshot.digest, challenge: structuredClone(checked.summary) });
+    entry.reviewer = reviewer === 'pass' ? 'pass' : reviewer === 'veto' ? 'veto' : 'insufficient';
+    if (entry.reviewer !== 'pass') { ctrl.revoke(permit.permissionId, now()); stop(record, 'REVIEWER_DENIED'); return; }
+    const tests = permit.lockedTestIds!;
+    const gate = engineeringGate(await options.engineering(snapshot), { candidateDigest: snapshot.digest,
+      environment: permit.environmentDigest, testTree: permit.testTreeDigest, tests, sourcePath: permit.approvedFile,
+      afterMs: snapshot.acceptedAtMs, now: now() });
+    if (gate) { stop(record, gate); return; }
+    if (options.mappedFaults.length !== permit.requiredFaultIds.length) { stop(record, 'MAPPED_FAULT_MISSING'); return; }
+    for (const id of permit.requiredFaultIds) {
+      const matches = options.mappedFaults.filter(fault => fault.originalFaultId === id);
+      const fault = matches.length === 1 ? matches[0] : undefined;
+      const mutated = fault && mapCandidateFault(snapshot.source, permit.approvedSymbol, permit.privateHelper, fault);
+      if (!fault || !mutated || !tests.includes(fault.testId) || !mappedFaultPassed(await options.mapped(snapshot, mutated, fault),
+        fault, { environment: permit.environmentDigest, testTree: permit.testTreeDigest, tests,
+          restored: snapshot.digest, mutated: sourceDigest(mutated) })) { stop(record, 'MAPPED_FAULT_DENIED'); return; }
+      entry.mappedFaultsDetected++;
+    }
+    if (now() >= options.deadline) { stop(record, 'DEADLINE_EXPIRED'); return; }
+    transition(record, 'PR_PENDING');
+  }
+
+  try {
+    const phases = ['fix1', 'verify1', 'fix2', 'verify2'] as const;
+    const workflow = defineWorkflow({ id: 'safety-net-m4-debt-surgeons', name: 'M4 Debt Surgeons', steps: [inputStep('start'),
+      ...phases.map((phase, index) => toolStep(phase, tool({ name: `debt_surgeons_${phase}`, description: phase,
+        inputSchema: { snapshot: 'string' }, execute: async args => {
+          const record: RepairResult = index === 0 ? structuredClone(initial) : JSON.parse(String(args.snapshot));
+          try {
+            if (phase.startsWith('fix')) await fix(record, index < 2 ? 1 : 2);
+            else await verify(record, index < 2 ? 1 : 2);
+          } catch { stop(record, phase.startsWith('fix') ? 'SOURCE_EDIT_REJECTED' : 'VERIFICATION_INSUFFICIENT'); }
+          return { snapshot: JSON.stringify(record) };
+        } }), { arguments: { snapshot: index === 0 ? '{}' : `{{nodes.${phases[index - 1]}.content.snapshot}}` } })),
+      outputStep('done', { inputFrom: 'nodes.verify2.content' }),
+    ] });
+    const threadId = `m4:${binding}`;
+    const head = (await workflowStore.listByThread(threadId, { limit: 1 }))[0];
+    const result = head?.status === 'succeeded' ? head.run : await createOmega().runWorkflow(workflow, { binding },
+      { threadId, checkpointer: createWorkflowCheckpointer({ store: workflowStore, durability: 'sync' }) });
+    if (!result.output || typeof result.output !== 'object' || !('snapshot' in result.output) || typeof result.output.snapshot !== 'string') {
+      throw new Error('DEBT_SURGEONS_WORKFLOW_FAILED');
+    }
+    return JSON.parse(result.output.snapshot) as RepairResult;
+  } finally { await workflowStore.close(); privateStore.close(); ctrl.close(); }
+}

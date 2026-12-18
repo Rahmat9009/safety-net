@@ -70,17 +70,24 @@ export function runScopedTestEdit(request: TestEditRequest, driver: WorkerDriver
     throw new Error('INVALID_WORKER_BUDGET');
   }
   return withTestWorkspace(request.files, request.testPath, async workspace => {
-    const exit = await driver({ root: workspace.root, testPath: request.testPath, prompt: request.prompt, timeoutMs });
-    if (exit.code !== 0) throw new Error('WORKER_EXIT');
-    let decoded: unknown;
-    try {
-      if (Buffer.byteLength(exit.stdout) > maxOutput) throw new Error();
-      decoded = JSON.parse(exit.stdout);
-    } catch { throw new Error('MALFORMED_WORKER_RESULT'); }
-    const parsed = result.safeParse(decoded);
-    if (!parsed.success) throw new Error('MALFORMED_WORKER_RESULT');
+    const sessionId = await executeScopedWorker(driver, { root: workspace.root, testPath: request.testPath, prompt: request.prompt, timeoutMs });
     const diff = await workspace.verify();
     const addedTests = validateTestEdit(request.files[request.testPath]!, diff.test, request.publicModule, request.publicSymbol);
-    return { ...diff, addedTests, sessionId: parsed.data.session_id };
+    return { ...diff, addedTests, sessionId };
   });
+}
+
+export async function executeScopedWorker(driver: WorkerDriver, invocation: WorkerInvocation) {
+  if (!Number.isSafeInteger(invocation.timeoutMs) || invocation.timeoutMs < 1 || invocation.timeoutMs > 900_000 ||
+      invocation.prompt.length > 32_768) throw new Error('INVALID_WORKER_BUDGET');
+  const exit = await driver(invocation);
+  if (exit.code !== 0) throw new Error('WORKER_EXIT');
+  let decoded: unknown;
+  try {
+    if (Buffer.byteLength(exit.stdout) > maxOutput) throw new Error();
+    decoded = JSON.parse(exit.stdout);
+  } catch { throw new Error('MALFORMED_WORKER_RESULT'); }
+  const parsed = result.safeParse(decoded);
+  if (!parsed.success) throw new Error('MALFORMED_WORKER_RESULT');
+  return parsed.data.session_id;
 }

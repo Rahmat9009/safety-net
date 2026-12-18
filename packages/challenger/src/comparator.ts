@@ -1,3 +1,8 @@
+/** Pin collation and break ties between distinct but canonically equivalent strings. */
+export function compareCanonicalText(a: string, b: string): number {
+  return a.localeCompare(b, 'en') || (a < b ? -1 : Number(a > b));
+}
+
 export function compareValues(expected: unknown, actual: unknown): { equal: boolean; reason?: string } {
   // Check Date instances
   if (expected instanceof Date && actual instanceof Date) {
@@ -87,8 +92,8 @@ export function compareValues(expected: unknown, actual: unknown): { equal: bool
   }
 
   // Plain objects
-  const expKeys = Object.keys(expected as Record<string, unknown>).sort();
-  const actKeys = Object.keys(actual as Record<string, unknown>).sort();
+  const expKeys = Object.keys(expected as Record<string, unknown>).sort(compareCanonicalText);
+  const actKeys = Object.keys(actual as Record<string, unknown>).sort(compareCanonicalText);
   if (expKeys.length !== actKeys.length) {
     return {
       equal: false,

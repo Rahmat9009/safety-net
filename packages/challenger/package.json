@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "fast-check": "5.0.1",
+    "typescript": "~5.9.3",
     "zod": "^4.6.7"
   }
 }

@@ -1,5 +1,6 @@
 import { createHash } from 'crypto';
 import * as fc from 'fast-check';
+import { compareCanonicalText } from './comparator.js';
 
 export function canonicalSerialize(value: unknown): string {
   if (value === undefined) {
@@ -34,7 +35,7 @@ export function canonicalSerialize(value: unknown): string {
     return `[${value.map(canonicalSerialize).join(',')}]`;
   }
   if (typeof value === 'object') {
-    const keys = Object.keys(value as Record<string, unknown>).sort();
+    const keys = Object.keys(value as Record<string, unknown>).sort(compareCanonicalText);
     const parts = keys.map(
       (k) => `${JSON.stringify(k)}:${canonicalSerialize((value as Record<string, unknown>)[k])}`
     );
@@ -134,7 +135,7 @@ export async function buildChallengePlan(input: ChallengePlanInput): Promise<Cha
     String(reserveCount),
     finalStatus,
     String(finiteDomainExhausted),
-    JSON.stringify([...publicExclusions].sort()),
+    JSON.stringify([...publicExclusions].sort(compareCanonicalText)),
     privateHashes.join(','),
     reserveHashes.join(','),
   ].join('|');
@@ -202,7 +203,7 @@ export function promoteReserve(
     }
   }
 
-  const selectionDigestInput = [plan.planDigest, newPublicExclusions.sort().join(','), newPrivateHashes.join(',')].join('|');
+  const selectionDigestInput = [plan.planDigest, newPublicExclusions.sort(compareCanonicalText).join(','), newPrivateHashes.join(',')].join('|');
   const selectionDigest = sha256Hex(selectionDigestInput);
 
   const updatedPlan: ChallengePlan = {

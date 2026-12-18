@@ -159,26 +159,8 @@ export async function searchHistory(input: SearchHistoryInput): Promise<HistoryR
     } else {
       scenarioDisposition = parsed.testPath ? 'EXISTING_TEST' : 'ADDITIONAL_PROBE';
     }
-  } else if (limitations.size > 0 || commits.length === 0 && limitations.has('SHALLOW_HISTORY')) {
-    // If there are limitations or no match but limitations exist
-    if (commits.length > 0) {
-      // If we found commits despite limitations, is it SUPPORTED or LIMITED?
-      // Wait, if no verifiedScenarios and limitations exist -> LIMITED
-      status = 'LIMITED';
-    } else {
-      status = 'LIMITED';
-    }
-  } else if (commits.length > 0) {
-    // Found commits but no verified scenarios and no explicit conflict -> NO_MATCH or LIMITED?
-    // According to prompt: "Classify disposition: if input includes a conflict marker / contractConflict=true -> status 'CONFLICT'. Else if verifiedScenarios is non-empty -> 'SUPPORTED'. Else if any limitation occurred -> 'LIMITED'. Else -> 'NO_MATCH'."
-    status = 'NO_MATCH';
   } else {
-    status = 'NO_MATCH';
-  }
-
-  // If limitations occurred and status isn't CONFLICT or SUPPORTED, status should be LIMITED if limitations.size > 0
-  if (limitations.size > 0 && status !== 'CONFLICT' && status !== 'SUPPORTED') {
-    status = 'LIMITED';
+    status = limitations.size > 0 ? 'LIMITED' : 'NO_MATCH';
   }
 
   const recordWithoutDigest: Omit<HistoryRecord, 'digest'> = {
@@ -188,7 +170,7 @@ export async function searchHistory(input: SearchHistoryInput): Promise<HistoryR
     status,
     scenarioDisposition,
     commits,
-    limitations: Array.from(limitations).sort(),
+    limitations: Array.from(limitations).sort((a, b) => a.localeCompare(b, 'en')),
     conflictReason,
   };
 
@@ -201,6 +183,6 @@ export async function searchHistory(input: SearchHistoryInput): Promise<HistoryR
 }
 
 function computeRecordDigest(record: Omit<HistoryRecord, 'digest'>): string {
-  const canonicalString = JSON.stringify(record, Object.keys(record).sort());
+  const canonicalString = JSON.stringify(record, Object.keys(record).sort((a, b) => a.localeCompare(b, 'en')));
   return createHash('sha256').update(canonicalString).digest('hex');
 }
