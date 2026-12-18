@@ -60,6 +60,7 @@ describe("state-machine", () => {
     expect(canTransition("TESTING", "INFRA_FAILED")).toBe(true);
     expect(canTransition("INFRA_FAILED", "TESTING")).toBe(true);
     expect(canTransition("PROTECTED", "HELD")).toBe(true);
+    expect(canTransition("READY_FOR_REVIEW", "PR_PENDING")).toBe(true);
     expect(canTransition("HELD", "PROTECTED")).toBe(true);
   });
 
