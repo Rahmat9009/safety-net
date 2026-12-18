@@ -54,7 +54,7 @@ export function withTestWorkspace<T>(files: Readonly<Record<string, string>>, te
 export function withSourceWorkspace<T>(files: Readonly<Record<string, string>>, sourcePath: string, testPath: string,
   work: (workspace: Workspace) => Promise<T>): Promise<T> {
   if (!/\.(test|spec)\.tsx?$/.test(testPath) || !Object.hasOwn(files, testPath) ||
-      !/\.tsx?$/.test(sourcePath) || /(?:^|[./-])(?:test|tests|spec|config|verifier|verification)(?:[./-]|$)|\.d\.ts$/i.test(sourcePath)) {
+      !/\.tsx?$/.test(sourcePath) || /(?:(?:^|[./-])(?:test|tests|spec|config|verifier|verification)(?:[./-]|$))|(?:\.d\.ts$)/i.test(sourcePath)) {
     throw new Error('UNSAFE_SOURCE_PATH');
   }
   return withOneWritableFile(files, sourcePath, work, testPath);
