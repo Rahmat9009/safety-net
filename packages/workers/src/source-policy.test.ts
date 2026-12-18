@@ -1,0 +1,58 @@
+import { chmod, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { expect, it, vi } from 'vitest';
+import { runScopedSourceEdit, validateSourceEdit } from './index.js';
+import { withTestWorkspace } from './workspace.js';
+
+const original = 'export function target(n: number): boolean { return n < 5; }\nexport function neighbor(): boolean { return true; }\n';
+const scope = { symbol: 'target', span: { start: original.indexOf('n < 5'), end: original.indexOf('n < 5') + 5 } };
+const replacement = original.replace('return n < 5;', 'if (n < 5) return true; return false;');
+const files = { 'subject.ts': original, 'subject.test.ts': 'locked', 'package.json': '{}', 'verifier.ts': 'trusted' };
+const result = { code: 0, stdout: JSON.stringify({ schema_version: 1, exit_code: 0, outcome: { status: 'completed' }, session_id: 'local-fixture' }) };
+const request = async () => ({ files, sourcePath: 'subject.ts', testPath: 'subject.test.ts',
+  acceptedTreeDigest: await withTestWorkspace(files, 'subject.test.ts', async workspace => workspace.acceptedDigest),
+  testDiffDigest: 'test-A', scope, prompt: 'public contract only' });
+
+it('B06: one body edit yields separate accepted test and source repair digests', async () => {
+  const edit = await runScopedSourceEdit(await request(), async ({ root }) => {
+    await writeFile(join(root, 'subject.ts'), replacement); return result;
+  });
+  expect(edit.testDiffDigest).toBe('test-A');
+  expect(edit.repairDiffDigest).toMatch(/^[a-f0-9]{64}$/);
+  expect(edit.before).not.toBe(edit.after);
+});
+
+it.each(['subject.test.ts', 'package.json', 'verifier.ts', 'vitest.config.ts'])('B06: locks %s', async field => {
+  await expect(runScopedSourceEdit(await request(), async ({ root }) => {
+    await writeFile(join(root, 'subject.ts'), replacement);
+    if (Object.hasOwn(files, field)) await chmod(join(root, field), 0o644);
+    await writeFile(join(root, field), 'modified'); return result;
+  })).rejects.toThrow('UNAUTHORIZED_DIFF');
+});
+
+it('B06: rejects a different locked test tree before launch', async () => {
+  const driver = vi.fn();
+  await expect(runScopedSourceEdit({ ...await request(), files: { ...files, 'subject.test.ts': 'changed' } }, driver))
+    .rejects.toThrow('LOCKED_TREE_MISMATCH');
+  expect(driver).not.toHaveBeenCalled();
+});
+
+it.each([
+  original.replace('neighbor(): boolean { return true', 'neighbor(): boolean { return false'),
+  replacement.replace('n: number', 'n: string'), replacement.replace('n: number', 'n: number, x: number'),
+  replacement.replace('): boolean', '): unknown'), replacement.replace('export function target', 'function target'),
+  replacement + 'export { target as other };', replacement.replace('function target', 'function renamed'),
+  ...['NOSONAR', '@ts-ignore', '@ts-expect-error', '@ts-nocheck', 'eslint-disable'].map(token =>
+    replacement.replace('if (', `/* ${token} */ if (`)),
+  replacement.replace('return false', 'return eval("false")'), replacement.replace('return true', 'return 1 as any'),
+])('B06: rejects out-of-scope declarations and unsafe directives or escapes', candidate => {
+  expect(() => validateSourceEdit(original, candidate, scope)).toThrow();
+});
+
+it('B06: admits only an explicitly authorized non-exported private helper', () => {
+  const candidate = original.replace('return n < 5;', 'return helper(n);') + '\nfunction helper(n: number): boolean { return n < 5; }\n';
+  expect(() => validateSourceEdit(original, candidate, scope)).toThrow();
+  expect(() => validateSourceEdit(original, candidate, { ...scope, privateHelper: 'helper' })).not.toThrow();
+  expect(() => validateSourceEdit(original, candidate.replace('function helper', 'export function helper'),
+    { ...scope, privateHelper: 'helper' })).toThrow();
+});

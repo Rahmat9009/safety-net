@@ -96,7 +96,10 @@ describe('historian', () => {
       baselineSha,
       sourcePath: 'nonexistent.ts',
     });
-    expect(recNoMatch.status).toBe('NO_MATCH');
+    expect(recNoMatch).toMatchObject({ status: 'NO_MATCH', commits: [], limitations: [] });
+    const recReachable = await searchHistory({ repoDir: tmpDir, baselineSha, sourcePath: 'src.ts' });
+    expect(recReachable.status).toBe('NO_MATCH');
+    expect(recReachable.commits).toHaveLength(1);
 
     // Test shallow repo detection
     const shallowDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shallow-test-'));
@@ -110,6 +113,10 @@ describe('historian', () => {
       });
       expect(recShallow.limitations).toContain('SHALLOW_HISTORY');
       expect(recShallow.status).toBe('LIMITED');
+      expect(recShallow.commits).toHaveLength(1);
+      const recShallowMissing = await searchHistory({ repoDir: shallowDir, baselineSha: shallowSha,
+        sourcePath: 'nonexistent.ts' });
+      expect(recShallowMissing).toMatchObject({ status: 'LIMITED', commits: [], limitations: ['SHALLOW_HISTORY'] });
     } finally {
       fs.rmSync(shallowDir, { recursive: true, force: true });
     }

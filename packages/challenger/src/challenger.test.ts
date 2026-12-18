@@ -118,6 +118,15 @@ describe('@safety-net/challenger', () => {
     expect(redacted.targetCount).toEqual(plan.targetCount);
   });
 
+  it('canonical serialization and comparison are independent of insertion order for collation ties', () => {
+    const composed = '\u00e9';
+    const decomposed = 'e\u0301';
+    const first = { [composed]: 1, [decomposed]: 2 };
+    const reversed = { [decomposed]: 2, [composed]: 1 };
+    expect(canonicalSerialize(first)).toBe(canonicalSerialize(reversed));
+    expect(compareValues(first, reversed).equal).toBe(true);
+  });
+
   it('E09: compareValues catches differences correctly', () => {
     // -0 vs +0
     expect(compareValues(-0, +0).equal).toBe(false);
