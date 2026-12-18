@@ -1,0 +1,111 @@
+import { execFile, execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, expect, it, vi } from 'vitest';
+import { createGitBranchPublisher } from './git-branch.js';
+import { branchForCase, GitHubClient, type BranchPublisher } from './github.js';
+
+vi.mock('node:child_process', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, execFile: vi.fn(actual.execFile) };
+});
+
+const git = '/usr/bin/git';
+const repo = 'fixture/project';
+const branch = branchForCase('isolated');
+const ref = `refs/heads/${branch}`;
+const config = { repo, allowlist: [repo], upstream: ['upstream/project'], token: 'fixture_token' };
+const roots: string[] = [];
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.clearAllMocks();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function runGit(directory: string, args: readonly string[], input?: string) {
+  return execFileSync('/usr/bin/git', args, { cwd: directory, input, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
+    env: { PATH: '/usr/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_AUTHOR_NAME: 'Local Fixture', GIT_AUTHOR_EMAIL: 'author@example.invalid',
+      GIT_COMMITTER_NAME: 'Local Fixture', GIT_COMMITTER_EMAIL: 'committer@example.invalid' } }).trim();
+}
+
+function fixture() {
+  const root = mkdtempSync(join(tmpdir(), 'safety-net-git-branch-'));
+  roots.push(root);
+  const directory = join(root, 'local');
+  const remote = join(root, 'remote.git');
+  runGit(root, ['init', '--initial-branch=fixture', directory]);
+  const tree = runGit(directory, ['mktree'], '');
+  const first = runGit(directory, ['commit-tree', tree, '-m', 'first']);
+  const second = runGit(directory, ['commit-tree', tree, '-p', first, '-m', 'second']);
+  const third = runGit(directory, ['commit-tree', tree, '-p', second, '-m', 'third']);
+  const unrelated = runGit(directory, ['commit-tree', tree, '-m', 'unrelated root']);
+  runGit(directory, ['update-ref', 'refs/heads/fixture', third]);
+  runGit(root, ['clone', '--bare', directory, remote]);
+  return { directory, remote, first, second, third, unrelated };
+}
+
+it.each(['git', './git', '/tmp/git', '/usr/local/bin/git', '/usr/bin/../bin/git'])('rejects executable override %s', gitExecutable => {
+  expect(() => createGitBranchPublisher({ ...config, directory: '/fixture/controller', gitExecutable }))
+    .toThrow('UNAPPROVED_TARGET');
+  expect(execFile).not.toHaveBeenCalled();
+});
+
+it.each([undefined, '/usr/bin/git', '/bin/git'])('uses only the fixed Git executable (%s) and a minimal environment', async gitExecutable => {
+  const { directory } = fixture();
+  vi.stubEnv('PATH', '/tmp/writable-fixture');
+  vi.stubEnv('GIT_SSH_COMMAND', 'fixture-must-not-be-inherited');
+  const publish = createGitBranchPublisher({ ...config, directory, ...(gitExecutable ? { gitExecutable } : {}) });
+  const absent = 'f'.repeat(40);
+  await expect(publish(repo, { branch, head: absent })).rejects.toThrow('REJECTED');
+  expect(execFile).toHaveBeenCalledExactlyOnceWith(gitExecutable ?? git, ['cat-file', '-e', `${absent}^{commit}`], {
+    cwd: directory, timeout: 60_000,
+    env: { PATH: '/usr/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' },
+  }, expect.any(Function));
+});
+
+it('publishes and looks up an exact branch head against a local bare fixture, and rejects stale or non-fast-forward updates', async () => {
+  const { directory, remote, first, second, third, unrelated } = fixture();
+  const absent = '0'.repeat(40);
+  const readHead = () => runGit(remote, ['for-each-ref', '--format=%(objectname)', ref]) || undefined;
+  let simulateRace = false;
+  const run = vi.fn(async (args: readonly string[]) => {
+    if (args[0] !== '-c') {
+      runGit(directory, args);
+      return;
+    }
+    const next = args.at(-1)?.split(':')[0];
+    const previous = args.find(arg => arg.startsWith(`--force-with-lease=${ref}:`))?.split(':')[1];
+    expect(next).toMatch(/^[a-f0-9]{40}$/);
+    expect(previous).toBeDefined();
+    expect(args).toContain(`https://github.com/${repo}.git`);
+    expect(args.at(-1)).toBe(`${next}:${ref}`);
+    // Offline transport double: fixture objects already exist in the bare repo. Apply the same ref lease locally.
+    if (simulateRace) runGit(remote, ['update-ref', ref, second]);
+    runGit(remote, ['update-ref', ref, next!, previous || absent]);
+  });
+  const push: BranchPublisher = createGitBranchPublisher({ ...config, directory, run });
+  const fetchRef = vi.fn<typeof fetch>().mockImplementation(async url => {
+    expect(String(url)).toBe(`https://api.github.com/repos/${repo}/git/ref/heads/${branch}`);
+    const sha = readHead();
+    return sha ? Response.json({ ref, object: { sha, type: 'commit' } }) : new Response(null, { status: 404 });
+  });
+  const client = new GitHubClient({ ...config, fetch: fetchRef, push });
+  await expect(client.branchHead(branch)).resolves.toBeUndefined();
+  await client.publishBranch({ branch, head: first });
+  await expect(client.branchHead(branch)).resolves.toBe(first);
+  await expect(client.publishBranch({ branch, head: unrelated, previous: first })).rejects.toThrow('REJECTED');
+  await expect(client.branchHead(branch)).resolves.toBe(first);
+  simulateRace = true;
+  await expect(client.publishBranch({ branch, head: third, previous: first })).rejects.toThrow('REJECTED');
+  await expect(client.branchHead(branch)).resolves.toBe(second);
+  await expect(client.publishBranch({ branch, head: third, previous: first })).rejects.toThrow('REJECTED');
+  simulateRace = false;
+  await client.publishBranch({ branch, head: third, previous: second });
+  await expect(client.branchHead(branch)).resolves.toBe(third);
+  expect(run.mock.calls.map(([args]) => args[0])).toEqual([
+    'cat-file', '-c', 'cat-file', 'merge-base', 'cat-file', 'merge-base', '-c', 'cat-file', 'merge-base', '-c',
+  ]);
+});
