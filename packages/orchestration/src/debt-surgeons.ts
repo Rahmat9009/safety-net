@@ -6,6 +6,7 @@ import { environmentDigest, OBSERVATION_COMPARATOR, PrivateChallengeStore, runDi
 import { canonicalSerialize, sha256Hex } from '../../challenger/src/plan.js';
 import { runScopedSourceEdit, type WorkerDriver } from '../../workers/src/index.js';
 import { NetBuildersStore, type ScopedPermission } from './net-builders-store.js';
+import { repairKey, type AcceptedRepair, type ChallengeInputs } from './publication-evidence.js';
 import { engineeringGate, mapCandidateFault, mappedFaultPassed, type EngineeringEvidence, type FaultMapping,
   type FaultObservation } from './repair-gates.js';
 
@@ -140,7 +141,7 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
     const permit = ctrl.get(permitId(attempt));
     const receipt = ctrl.readWriterReceipt<EditReceipt>(receiptKey(attempt));
     const entry = record.attempts.at(-1);
-    if (!permit || permit.consumedAtMs === null || !receipt || !entry || entry.attempt !== attempt ||
+    if (!permit || permit.consumedAtMs === null || permit.revokedAtMs !== null || !receipt || !entry || entry.attempt !== attempt ||
         entry.candidateDigest !== sourceDigest(receipt.edit.source) || now() >= options.deadline) {
       stop(record, 'CANDIDATE_UNVERIFIED'); return;
     }
@@ -148,15 +149,15 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
     const snapshot: CandidateSnapshot = Object.freeze({ source: receipt.edit.source, digest: entry.candidateDigest,
       files: Object.freeze({ ...options.files, [permit.approvedFile]: receipt.edit.source }),
       environment: permit.environmentDigest, testTree: permit.testTreeDigest, acceptedAtMs: receipt.acceptedAtMs });
-    const probes: Probe[] = [...options.historyProbes.map(probe => ({ ...probe, lane: 'historical' as const })),
-      ...options.publicProbes.map(probe => ({ ...probe, lane: 'public' as const })),
-      ...plan.privateInputs.map((input, index) => ({ id: `sealed-${index}`, input, lane: 'hidden' as const }))];
-    const checked = await runDifferential({ store: privateStore, planDigest: plan.planDigest, selectionDigest: plan.selectionDigest,
-      revision: options.environment.isolation === 'local-fixture' && permit.caseId.startsWith('local-fixture/')
-        ? `local-fixture/${permit.caseRevision}` : permit.caseRevision,
-      original: options.files[permit.approvedFile]!, candidate: snapshot.source,
-      symbol: permit.approvedSymbol, environment: options.environment, probes, requiredHistory: options.requiredHistory,
-      comparatorVersion: OBSERVATION_COMPARATOR, batchTimeoutMs: options.batchTimeoutMs, shrinkVersion: options.shrinkVersion,
+    const publicProbes: Probe[] = [...options.historyProbes.map(probe => ({ ...probe, lane: 'historical' as const })),
+      ...options.publicProbes.map(probe => ({ ...probe, lane: 'public' as const }))];
+    const challenge: ChallengeInputs = { revision: options.environment.isolation === 'local-fixture' && permit.caseId.startsWith('local-fixture/')
+      ? `local-fixture/${permit.caseRevision}` : permit.caseRevision,
+      publicProbes, environment: options.environment, requiredHistory: options.requiredHistory,
+      comparatorVersion: OBSERVATION_COMPARATOR, batchTimeoutMs: options.batchTimeoutMs, shrinkVersion: options.shrinkVersion };
+    const probes = [...publicProbes, ...plan.privateInputs.map((input, index) => ({ id: `sealed-${index}`, input, lane: 'hidden' as const }))];
+    const checked = await runDifferential({ ...challenge, store: privateStore, planDigest: plan.planDigest, selectionDigest: plan.selectionDigest,
+      original: options.files[permit.approvedFile]!, candidate: snapshot.source, symbol: permit.approvedSymbol, probes,
       deadline: options.deadline,
       ...(options.shrink ? { shrink: options.shrink } : {}), now });
     if (checked.replay) privateStore.save(binding, `replay:${attempt}`, checked.replay);
@@ -174,21 +175,36 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
     entry.reviewer = reviewer === 'pass' ? 'pass' : reviewer === 'veto' ? 'veto' : 'insufficient';
     if (entry.reviewer !== 'pass') { ctrl.revoke(permit.permissionId, now()); stop(record, 'REVIEWER_DENIED'); return; }
     const tests = permit.lockedTestIds!;
-    const gate = engineeringGate(await options.engineering(snapshot), { candidateDigest: snapshot.digest,
+    const engineering = await options.engineering(snapshot);
+    const gate = engineeringGate(engineering, { candidateDigest: snapshot.digest,
       environment: permit.environmentDigest, testTree: permit.testTreeDigest, tests, sourcePath: permit.approvedFile,
       afterMs: snapshot.acceptedAtMs, now: now() });
     if (gate) { stop(record, gate); return; }
     if (options.mappedFaults.length !== permit.requiredFaultIds.length) { stop(record, 'MAPPED_FAULT_MISSING'); return; }
+    const mapped: AcceptedRepair['mapped'] = [];
     for (const id of permit.requiredFaultIds) {
       const matches = options.mappedFaults.filter(fault => fault.originalFaultId === id);
       const fault = matches.length === 1 ? matches[0] : undefined;
       const mutated = fault && mapCandidateFault(snapshot.source, permit.approvedSymbol, permit.privateHelper, fault);
-      if (!fault || !mutated || !tests.includes(fault.testId) || !mappedFaultPassed(await options.mapped(snapshot, mutated, fault),
-        fault, { environment: permit.environmentDigest, testTree: permit.testTreeDigest, tests,
+      const observation = fault && mutated && tests.includes(fault.testId) ? await options.mapped(snapshot, mutated, fault) : undefined;
+      if (!fault || !mutated || !observation || !mappedFaultPassed(observation, fault,
+        { environment: permit.environmentDigest, testTree: permit.testTreeDigest, tests,
           restored: snapshot.digest, mutated: sourceDigest(mutated) })) { stop(record, 'MAPPED_FAULT_DENIED'); return; }
+      mapped.push({ fault, observation });
       entry.mappedFaultsDetected++;
     }
-    if (now() >= options.deadline) { stop(record, 'DEADLINE_EXPIRED'); return; }
+    const verifiedAtMs = now();
+    if (verifiedAtMs >= options.deadline) { stop(record, 'DEADLINE_EXPIRED'); return; }
+    const key = repairKey(permit.caseId, permit.caseRevision);
+    const accepted: AcceptedRepair = { schemaVersion: 1, state: 'PR_PENDING', caseId: permit.caseId, revision: permit.caseRevision,
+      deadline: options.deadline, permissionId: permit.permissionId, permissionDigest: sealedDigest(permit),
+      acceptedAtMs: snapshot.acceptedAtMs, verifiedAtMs, writerReceiptKey: receiptKey(attempt), scope: receipt.edit,
+      files: options.files, engineering, mapped, challenge, summary: checked.summary };
+    const prior = privateStore.read<AcceptedRepair>(key, 'accepted');
+    // A restart after acceptance must not replace the already durable evidence.
+    if (prior) {
+      if (prior.writerReceiptKey !== accepted.writerReceiptKey || prior.permissionDigest !== accepted.permissionDigest) throw new Error('ACCEPTANCE_CONFLICT');
+    } else privateStore.save(key, 'accepted', accepted);
     transition(record, 'PR_PENDING');
   }
 

@@ -7,7 +7,7 @@ import type { ChallengePlan } from '../../challenger/src/plan.js';
 type Span = { start: number; end: number };
 export type ScopedPermission = SourcePermission & { approvedSpan: Span; privateHelper?: string;
   lockedTestPath?: string; lockedTestIds?: readonly string[]; testDiffDigest?: string; selectionRef?: string;
-  priorTests?: number; newTestKills?: number };
+  priorTests?: number; newTestKills?: number; publicationProverDigest?: string };
 
 /** Controller-only store. Do not place the SQLite file within a worker workspace. */
 export class NetBuildersStore {
@@ -24,7 +24,9 @@ export class NetBuildersStore {
       CREATE TABLE IF NOT EXISTS m3_private_plans (id TEXT PRIMARY KEY, payload BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS m3_writer_receipts (id TEXT PRIMARY KEY, payload TEXT);
       CREATE TABLE IF NOT EXISTS m3_source_permissions (id TEXT PRIMARY KEY, payload TEXT NOT NULL, consumed INTEGER);
-      CREATE TABLE IF NOT EXISTS m4_revocations (id TEXT PRIMARY KEY, at INTEGER NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS m4_revocations (id TEXT PRIMARY KEY, at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS m5_publication_intent (case_id TEXT PRIMARY KEY, permission_id TEXT UNIQUE NOT NULL,
+        payload TEXT NOT NULL);`);
   }
   close() { this.db.close(); }
   seal(id: string, plan: ChallengePlan) {
@@ -80,6 +82,20 @@ export class NetBuildersStore {
   }
   revoke(id: string, now: number) {
     this.db.prepare('INSERT OR IGNORE INTO m4_revocations (id, at) VALUES (?, ?)').run(id, now);
+  }
+  publication<T>(caseId: string): T | undefined {
+    const row = this.db.prepare('SELECT payload FROM m5_publication_intent WHERE case_id = ?').get(caseId);
+    return row && JSON.parse(String(row['payload'])) as T;
+  }
+  bindPublication(caseId: string, permissionId: string, value: unknown) {
+    const payload = JSON.stringify(value);
+    // The permission association and the immutable input are reserved together, before any remote intent.
+    this.db.prepare(`INSERT OR IGNORE INTO m5_publication_intent
+      SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM m4_revocations WHERE id = ?)
+      AND EXISTS (SELECT 1 FROM m3_source_permissions WHERE id = ? AND consumed IS NOT NULL)`)
+      .run(caseId, permissionId, payload, permissionId, permissionId);
+    const row = this.db.prepare('SELECT permission_id, payload FROM m5_publication_intent WHERE case_id = ?').get(caseId);
+    return row?.['permission_id'] === permissionId && row['payload'] === payload;
   }
   /** Exactly one successor can be derived from a rejected first permit. */
   retry(id: string, now: number, deadline: number): ScopedPermission {

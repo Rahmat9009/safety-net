@@ -5,7 +5,7 @@ const id = z.string().min(1).max(160);
 export const artifactDigestSchema = z.string().regex(/^[a-f0-9]{64}$/);
 export const HandoffSchema = z.strictObject({
   schemaVersion: z.literal(1), shiftId: id, caseId: id, revision: id, jobKey: id,
-  sender: AgentRoleSchema, receiver: AgentRoleSchema, requestedAction: id,
+  sender: z.union([AgentRoleSchema, z.literal('Debt Surgeons')]), receiver: AgentRoleSchema, requestedAction: id,
   artifactDigests: z.array(artifactDigestSchema).min(1).max(16), shortReason: z.string().trim().min(1).max(240),
   deadline: z.number().int().positive(), remainingBudget: z.number().int().nonnegative(),
 });
@@ -19,15 +19,24 @@ const routes = {
   TESTING: ['Net Builder', 'Prover', 'VERIFY_TESTS'],
 } as const;
 
-type Context = Pick<Handoff, 'shiftId' | 'caseId' | 'revision' | 'jobKey' | 'deadline' | 'remainingBudget'> & {
+const publicationRoutes = [
+  ['Debt Surgeons', 'Gatekeeper', 'PUBLISH_VERIFIED_REPAIR'],
+  ['Gatekeeper', 'Net Builder', 'C10_TEST_REWORK'],
+  ['Gatekeeper', 'Fixer', 'C10_SOURCE_REWORK'],
+] as const;
+
+export type HandoffContext = Pick<Handoff, 'shiftId' | 'caseId' | 'revision' | 'jobKey' | 'deadline' | 'remainingBudget'> & {
   state: CaseState;
   now: number;
   allowedArtifacts: ReadonlySet<string>;
+  reworkRole?: 'Net Builder' | 'Fixer';
 };
 
-export function validateHandoff(value: unknown, context: Context): Handoff {
+export function validateHandoff(value: unknown, context: HandoffContext): Handoff {
   const envelope = HandoffSchema.parse(value);
-  const route = (routes as Partial<Record<CaseState, readonly string[]>>)[context.state];
+  const route = context.state === 'PR_PENDING'
+    ? publicationRoutes[context.reworkRole === undefined ? 0 : context.reworkRole === 'Net Builder' ? 1 : 2]
+    : (routes as Partial<Record<CaseState, readonly string[]>>)[context.state];
   if (!route || route[0] !== envelope.sender || route[1] !== envelope.receiver || route[2] !== envelope.requestedAction) {
     throw new Error('HANDOFF_ROUTE_DENIED');
   }
@@ -38,6 +47,7 @@ export function validateHandoff(value: unknown, context: Context): Handoff {
     throw new Error('HANDOFF_BUDGET_EXHAUSTED');
   }
   if (new Set(envelope.artifactDigests).size !== envelope.artifactDigests.length ||
-    envelope.artifactDigests.some(digest => !context.allowedArtifacts.has(digest))) throw new Error('UNKNOWN_ARTIFACT');
+    envelope.artifactDigests.some(digest => !context.allowedArtifacts.has(digest)) ||
+    (context.state === 'PR_PENDING' && envelope.artifactDigests.length !== context.allowedArtifacts.size)) throw new Error('UNKNOWN_ARTIFACT');
   return envelope;
 }

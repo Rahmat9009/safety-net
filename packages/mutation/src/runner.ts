@@ -64,11 +64,12 @@ export interface RunStrykerOpts {
 export async function runStrykerWithHarness(
   opts: RunStrykerOpts,
   execFn: ExecFileFn = async (file, args, options) => {
-    const res = await execFileAsync(file, args, options);
+    const res = await execFileAsync(file, args, { ...options,
+      env: { ...process.env, PATH: `${path.dirname(process.execPath)}${path.delimiter}/usr/bin${path.delimiter}/bin` } });
     return { stdout: res.stdout, stderr: res.stderr };
   }
 ): Promise<{ success: boolean; stdout: string; stderr: string }> {
-  const strykerBin = path.join(opts.harnessDir, 'node_modules', '.bin', 'stryker');
+  const strykerBin = path.resolve(opts.harnessDir, 'node_modules', '.bin', 'stryker');
   const args = ['run', opts.configPath];
 
   try {

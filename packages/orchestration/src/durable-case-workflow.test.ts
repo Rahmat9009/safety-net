@@ -2,10 +2,34 @@ import { describe, it, expect } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { executeIdempotentEffect, type ExternalEffectAdapter, type ExternalEffectReceipt, type LocalEffectStore } from "./external-effects.js";
 import { SqliteWorkflowRunStore } from "@future-agi/omega-core";
 import { startDurableCaseRun, resumeDurableCaseRun, type DurableStepHandlers } from "./durable-case-workflow.js";
+
+// Cold tsx and Omega imports on WSL can take most of the old combined 9 s timeout.
+// Budget loader startup separately; the workflow still has 9 s to reach its checkpoint or finish.
+const workerStartupMs = 30_000;
+const workerOperationMs = 9_000;
+
+function watchWorker(child: ChildProcess, fail: (phase: string) => void) {
+  const timedOut = (phase: string) => {
+    if (!child.killed) child.kill("SIGKILL");
+    fail(phase);
+  };
+  let timer = setTimeout(() => timedOut("startup"), workerStartupMs);
+  let ready = false;
+  return {
+    observe(stdout: string) {
+      if (!ready && stdout.split(/\r?\n/).includes("WORKER_READY")) {
+        ready = true;
+        clearTimeout(timer);
+        timer = setTimeout(() => timedOut("workflow"), workerOperationMs);
+      }
+    },
+    clear: () => clearTimeout(timer),
+  };
+}
 
 describe("orchestration package", () => {
   it("runs a fresh durable case workflow to completion in-process", async () => {
@@ -174,15 +198,13 @@ describe("orchestration package", () => {
         let stderrData = "";
         let killed = false;
 
-        const watchdog = setTimeout(() => {
-          if (!child.killed) {
-            child.kill("SIGKILL");
-            reject(new Error(`Watchdog timeout waiting for start worker. stdout: ${stdoutData}. stderr: ${stderrData}`));
-          }
-        }, 9000);
+        const watchdog = watchWorker(child, phase => {
+          reject(new Error(`Watchdog timeout waiting for start worker (${phase}). stdout: ${stdoutData}. stderr: ${stderrData}`));
+        });
 
         child.stdout.on("data", (chunk) => {
           stdoutData += chunk.toString();
+          watchdog.observe(stdoutData);
           if (stdoutData.split(/\r?\n/).includes("STEP2_ENTERED") && !killed) {
             killed = true;
             const killResult = child.kill("SIGKILL");
@@ -196,7 +218,7 @@ describe("orchestration package", () => {
         });
 
         child.on("close", (code, signal) => {
-          clearTimeout(watchdog);
+          watchdog.clear();
           if (!killed) {
             reject(new Error(`Child exited before emitting STEP2_ENTERED (code=${code}, signal=${signal}). stderr: ${stderrData}`));
           } else {
@@ -208,7 +230,7 @@ describe("orchestration package", () => {
           }
         });
         child.on("error", (err) => {
-          clearTimeout(watchdog);
+          watchdog.clear();
           reject(new Error(`Child error: ${err.message}. stderr: ${stderrData}`));
         });
       });
@@ -247,21 +269,19 @@ describe("orchestration package", () => {
         let out = "";
         let errData = "";
 
-        const watchdog = setTimeout(() => {
-          if (!child.killed) {
-            child.kill("SIGKILL");
-            reject(new Error(`Watchdog timeout waiting for resume worker. stdout: ${out}. stderr: ${errData}`));
-          }
-        }, 9000);
+        const watchdog = watchWorker(child, phase => {
+          reject(new Error(`Watchdog timeout waiting for resume worker (${phase}). stdout: ${out}. stderr: ${errData}`));
+        });
 
         child.stdout.on("data", (chunk) => {
           out += chunk.toString();
+          watchdog.observe(out);
         });
         child.stderr.on("data", (chunk) => {
           errData += chunk.toString();
         });
         child.on("close", (code, signal) => {
-          clearTimeout(watchdog);
+          watchdog.clear();
           if (code === 0 && signal === null) {
             resolve(out);
           } else {
@@ -269,7 +289,7 @@ describe("orchestration package", () => {
           }
         });
         child.on("error", (err) => {
-          clearTimeout(watchdog);
+          watchdog.clear();
           reject(new Error(`resume error: ${err.message}. stderr: ${errData}`));
         });
       });
@@ -296,5 +316,5 @@ describe("orchestration package", () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
-  }, 20_000);
+  }, 2 * (workerStartupMs + workerOperationMs) + 7_000);
 });

@@ -1,8 +1,9 @@
 import { z } from 'zod';
 import { approvedArtifactLocation, parseArtifactZip, readArtifactResponse } from './github-artifact.js';
-import { assertApprovedTarget, branchForCase, caseBranch, checkRun, ciJob, ciRun, pullRequest, pullSummary,
-  renderReview, scanArtifactName, validateEffectId, verificationCheckName, workflowPath, type BranchPublisher, type BranchUpdate, type CiRun,
-  type GitHubPort, type ReviewBody } from './github-contract.js';
+import { assertApprovedTarget, branchForCase, caseBranch, checkRun, ciJob, ciRun, isCasePull, isVerificationCheck, pullRequest, pullSummary,
+  renderReview, replaceReviewEvidence, reviewEvidence, scanArtifactName, validateEffectId, verificationCheckName, workflowPath,
+  type BranchPublisher, type BranchUpdate, type CiRun, type GitHubPort, type PullEvidenceUpdate, type PullRequest, type ReviewBody,
+  type VerificationTarget } from './github-contract.js';
 import { gitSha, JsonApi, positiveInt, RemoteError } from './http.js';
 
 export * from './github-contract.js';
@@ -15,7 +16,8 @@ const artifact = z.object({ id: positiveInt, name: z.string(), expired: z.boolea
 const protection = z.object({ required_status_checks: z.object({ strict: z.boolean(),
   checks: z.array(z.object({ context: z.string(), app_id: z.number().nullable() })) }).nullish(),
   enforce_admins: z.object({ enabled: z.boolean() }).optional(),
-  required_pull_request_reviews: z.object({ bypass_pull_request_allowances: z.object({
+  required_pull_request_reviews: z.object({ enabled: z.boolean().optional(), required_approving_review_count: z.number().int().nonnegative().optional(),
+    bypass_pull_request_allowances: z.object({
     apps: z.array(z.unknown()), users: z.array(z.unknown()), teams: z.array(z.unknown()),
   }).optional() }).nullish(),
 });
@@ -105,21 +107,63 @@ export class GitHubClient implements GitHubPort {
         await this.branchHead('main') !== gitSha.parse(input.baseSha)) throw new RemoteError('REJECTED');
     const title = z.string().trim().min(1).max(240).parse(input.title);
     const data = await this.api.write(pullSummary, `${this.path}/pulls`, 'POST',
-      { title, head: input.branch, base: 'main', body: renderReview(input.caseId, input.review) });
-    return this.readPullRequest(data.number);
+      { title, head: input.branch, base: 'main', body: renderReview(input.caseId, input.headSha, input.review) });
+    const pr = await this.readPullRequest(data.number);
+    this.assertPullBinding(pr, input);
+    return pr;
   }
 
   async readPullRequest(number: number) {
     const result = await this.api.read(pullRequest, `${this.path}/pulls/${positiveInt.parse(number)}`);
-    if (result.number !== number || result.base.repo?.full_name.toLowerCase() !== this.repo) throw new RemoteError('INVALID_RESPONSE');
+    if (result.number !== number || result.base.repo?.full_name !== this.repo) throw new RemoteError('INVALID_RESPONSE');
     return result;
   }
 
+  private assertPullBinding(pr: PullRequest, input: Omit<PullEvidenceUpdate, 'number' | 'review'>) {
+    if (!isCasePull(pr, this.repo, input.caseId) || pr.head.sha !== input.headSha || pr.base.sha !== input.baseSha) {
+      throw new RemoteError('INVALID_RESPONSE');
+    }
+  }
+
+  async updatePullEvidence(input: PullEvidenceUpdate) {
+    const pr = await this.readPullRequest(input.number);
+    this.assertPullBinding(pr, input);
+    if (pr.state !== 'open' || pr.body === null) throw new RemoteError('REJECTED');
+    const body = replaceReviewEvidence(pr.body, reviewEvidence(input.headSha, input.review));
+    if (body === pr.body) return pr;
+    const updated = await this.api.write(pullRequest, `${this.path}/pulls/${pr.number}`, 'PATCH', { body });
+    this.assertPullBinding(updated, input);
+    if (updated.number !== pr.number || updated.body !== body) throw new RemoteError('INVALID_RESPONSE');
+    return updated;
+  }
+
   async latestCi(workflowId: number, head: string, branch: string) {
-    const { workflow_runs: runs } = await this.api.read(z.object({ workflow_runs: z.array(ciRun) }),
-      `${this.path}/actions/workflows/${positiveInt.parse(workflowId)}/runs`,
-      { event: 'pull_request', head_sha: gitSha.parse(head), branch: caseBranch.parse(branch), per_page: '100' });
+    const runs = await this.ciRuns(workflowId, head, branch, 'pull_request');
     return runs.reduce<CiRun | undefined>((latest, run) => !latest || run.run_number > latest.run_number ? run : latest, undefined);
+  }
+
+  async ciRuns(workflowId: number, head: string, branch: string, event: CiRun['event']) {
+    const path = `${this.path}/actions/workflows/${positiveInt.parse(workflowId)}/runs`;
+    const params = { event, head_sha: gitSha.parse(head), branch: event === 'push' && branch === 'main' ? branch : caseBranch.parse(branch), per_page: '100' };
+    const schema = z.object({ total_count: z.number().int().nonnegative().max(1000), workflow_runs: z.array(ciRun) });
+    const runs: CiRun[] = [];
+    let total: number | undefined;
+    for (let page = 1; total === undefined || runs.length < total; page++) {
+      const data = await this.api.read(schema, path, { ...params, page: String(page) });
+      total ??= data.total_count;
+      if (data.total_count !== total || data.workflow_runs.length !== Math.min(100, total - runs.length)) {
+        throw new RemoteError('INVALID_RESPONSE');
+      }
+      runs.push(...data.workflow_runs);
+    }
+    if (new Set(runs.map(run => run.id)).size !== runs.length || new Set(runs.map(run => run.run_number)).size !== runs.length) {
+      throw new RemoteError('INVALID_RESPONSE');
+    }
+    return runs;
+  }
+
+  ciAttempt(runId: number, attempt: number) {
+    return this.api.read(ciRun, `${this.path}/actions/runs/${positiveInt.parse(runId)}/attempts/${positiveInt.parse(attempt)}`);
   }
 
   ciJobs(run: CiRun) {
@@ -161,18 +205,53 @@ export class GitHubClient implements GitHubPort {
       output: { title: verificationCheckName, summary: 'Controller verified the exact revision and required evidence.' } });
   }
 
-  async hasOwnerApproval(pr: number, head: string, ownerId: number) {
-    const review = z.object({ id: positiveInt, user: z.object({ id: positiveInt }).nullable(), state: z.string(), commit_id: gitSha.nullable() });
+  async supersedeVerificationCheck(target: VerificationTarget) {
+    validateEffectId(target.externalId);
+    gitSha.parse(target.head);
+    const checkId = target.checkId;
+    let current;
+    if (checkId === undefined) {
+      const found = (await this.listChecks(target.head)).filter(check => isVerificationCheck(check, target));
+      if (found.length !== 1) throw new RemoteError(found.length ? 'INVALID_RESPONSE' : 'MISSING');
+      current = found[0]!;
+    } else {
+      current = await this.api.read(checkRun, `${this.path}/check-runs/${positiveInt.parse(checkId)}`);
+      if (current.id !== checkId || !isVerificationCheck(current, target)) throw new RemoteError('INVALID_RESPONSE');
+    }
+    // Neutral/skipped conclusions can satisfy required checks. Explicit failure cannot.
+    const withdrawn = (check: typeof current) => check.status === 'completed' && check.conclusion === 'failure';
+    if (withdrawn(current)) return;
+    const updated = await this.api.write(checkRun, `${this.path}/check-runs/${current.id}`, 'PATCH', { status: 'completed',
+      conclusion: 'failure', output: { title: verificationCheckName, summary: 'Controller withdrew verification for this revision.' } });
+    if (updated.id !== current.id || !isVerificationCheck(updated, target) || !withdrawn(updated)) throw new RemoteError('INVALID_RESPONSE');
+  }
+
+  async ownerApprovalAt(pr: number, head: string, ownerId: number, mergedAt: string) {
+    const review = z.object({ id: positiveInt, user: z.object({ id: positiveInt }).nullable(), state: z.string(),
+      commit_id: gitSha.nullable(), submitted_at: z.iso.datetime().nullish() });
     const rows = await allPages(page => this.api.read(z.array(review), `${this.path}/pulls/${positiveInt.parse(pr)}/reviews`,
       { per_page: '100', page: String(page) }));
-    const latest = rows.filter(row => row.user?.id === ownerId && ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(row.state)).at(-1);
-    return latest?.state === 'APPROVED' && latest.commit_id === head;
+    const mergeTime = Math.floor(Date.parse(mergedAt) / 1000);
+    if (!Number.isFinite(mergeTime)) return undefined;
+    let latest: { row: typeof rows[number]; time: number; tied: boolean } | undefined;
+    for (const row of rows) {
+      if (row.user?.id !== ownerId || !['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(row.state)) continue;
+      const time = Math.floor(Date.parse(row.submitted_at ?? '') / 1000);
+      if (!Number.isFinite(time) || time === mergeTime) return undefined;
+      if (time > mergeTime) continue;
+      if (!latest || time > latest.time) latest = { row, time, tied: false };
+      else if (time === latest.time) latest.tied = true;
+    }
+    if (!latest || latest.tied || latest.row.state !== 'APPROVED' || latest.row.commit_id !== head || !latest.row.submitted_at) return undefined;
+    return { id: latest.row.id, ownerId, headSha: head, submittedAt: latest.row.submitted_at };
   }
 
   async requiredChecks(expected: readonly { name: string; appId: number }[]) {
     const settings = await this.api.read(protection, `${this.path}/branches/main/protection`);
-    const bypass = settings.required_pull_request_reviews?.bypass_pull_request_allowances;
-    return settings.enforce_admins?.enabled === true && settings.required_status_checks?.strict === true &&
+    const reviews = settings.required_pull_request_reviews;
+    const bypass = reviews?.bypass_pull_request_allowances;
+    return reviews?.enabled !== false && (reviews?.required_approving_review_count ?? 0) > 0 &&
+      settings.enforce_admins?.enabled === true && settings.required_status_checks?.strict === true &&
       (!bypass || bypass.apps.length + bypass.users.length + bypass.teams.length === 0) &&
       expected.every(check => settings.required_status_checks?.checks.some(item => item.context === check.name && item.app_id === check.appId));
   }

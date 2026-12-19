@@ -12,6 +12,9 @@ export default defineConfig({
     ],
     coverage: {
       provider: "v8",
+      // Match the production roots scanned by Sonar; tests and fixtures still run normally.
+      include: ["packages/*/src/**"],
+      exclude: ["**/*.test.ts"],
       reporter: ["text", "lcov", "json-summary"],
       reportsDirectory: "coverage"
     }

@@ -175,6 +175,42 @@ export async function runDifferential(options: DifferentialOptions): Promise<{ s
   return { summary: { ...summary, verdict: 'pass', category: 'NONE' } };
 }
 
+function passingBatches(options: DifferentialOptions, summary: PublicChallengeResult) {
+  if (!valid(options)) return undefined;
+  const key = identity(options);
+  const counts = { historical: 0, public: 0, hidden: 0 };
+  for (const probe of options.probes) counts[probe.lane]++;
+  if (!equal(summary, { verdict: 'pass', category: 'NONE', comparisons: counts,
+    batches: Math.ceil(options.probes.length / 8), reductions: 0 })) return undefined;
+  const batches: Batch[] = [];
+  for (let offset = 0; offset < options.probes.length; offset += 8) {
+    const batch = options.store.read<Batch>(key, `batch:${offset}`);
+    if (!batch || batch.historyConflict !== false || batch.mismatch !== undefined) return undefined;
+    batches.push(batch);
+  }
+  return batches;
+}
+
+export function passingDifferentialDigest(options: DifferentialOptions, summary: PublicChallengeResult) {
+  const batches = passingBatches(options, summary);
+  return batches && sealedDigest([identity(options), summary, batches]);
+}
+
+/** Reopen the passing batches and replay their complete ordered observations in fresh processes. */
+export async function verifyPassingDifferential(options: DifferentialOptions, summary: PublicChallengeResult) {
+  const batches = passingBatches(options, summary);
+  if (!batches) return undefined;
+  const compare = compareBatch(options);
+  const now = options.now ?? Date.now;
+  for (const [index, batch] of batches.entries()) {
+    const probes = options.probes.slice(index * 8, index * 8 + 8);
+    const replay = await compare(probes, Math.min(options.deadline ?? Infinity, now() + options.batchTimeoutMs));
+    if (!equal(batch.rows, replay) || replay.some(different) || probes.some((probe, i) =>
+      Object.hasOwn(probe, 'expectedObservation') && !equal(probe.expectedObservation, replay[i]?.original))) return undefined;
+  }
+  return sealedDigest([identity(options), summary, batches]);
+}
+
 /** expectedBundleDigest is obtained separately from the controller's immutable receipt, never from the bundle itself. */
 export async function verifyPrivateReplay(options: DifferentialOptions, bundle: PrivateReplayBundle,
   expectedBundleDigest: string): Promise<boolean> {

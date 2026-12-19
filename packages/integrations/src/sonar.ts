@@ -51,6 +51,21 @@ export function parseScannerReport(text: string, host = DEFAULT_SONAR_HOST): Sca
 }
 
 export interface IssueQuery { active?: boolean; issueKey?: string; pullRequest?: number; rule?: string }
+type MainIssueQuery = Omit<IssueQuery, 'pullRequest'>;
+export type MainRead<T> = (analysis: SonarAnalysis, search: (query: MainIssueQuery) => Promise<SonarIssue[]>) => Promise<T>;
+type SnapshotResult<T> = { status: 'STABLE'; value: T } | { status: 'MISSING' | 'CHANGED' };
+
+export async function bracketMainAnalysis<T>(revision: string, latest: () => Promise<SonarAnalysis | undefined>,
+  search: (query: MainIssueQuery) => Promise<SonarIssue[]>, read: MainRead<T>): Promise<SnapshotResult<T>> {
+  const before = await latest();
+  if (before?.revision !== revision) return { status: 'MISSING' };
+  // Issue search cannot be pinned to an analysis ID. Use this callback for reads only.
+  const value = await read(before, search);
+  const after = await latest();
+  if (after?.revision !== revision || after.key !== before.key) return { status: 'CHANGED' };
+  return { status: 'STABLE', value };
+}
+
 export interface SonarPort {
   readonly projectKey: string;
   readonly host: string;
@@ -58,6 +73,7 @@ export interface SonarPort {
   readTask(scanner: ScannerTask, timeoutMs?: number): Promise<SonarTask>;
   qualityGate(analysisId: string, timeoutMs?: number): Promise<SonarGate>;
   latestMainAnalysis(): Promise<SonarAnalysis | undefined>;
+  readMainSnapshot<T>(revision: string, read: MainRead<T>): Promise<SnapshotResult<T>>;
   findMainAnalysis(mergeSha: string): Promise<SonarAnalysis | undefined>;
 }
 
@@ -93,17 +109,23 @@ export class SonarClient implements SonarPort {
   }
 
   async searchIssues(query: IssueQuery): Promise<SonarIssue[]> {
-    if (query.pullRequest !== undefined) return this.readIssues(query);
+    if (query.pullRequest !== undefined) return this.readIssues(query, query.pullRequest);
     for (let attempt = 0; attempt < 2; attempt++) {
       const before = await this.latestMainAnalysis();
       if (!before) throw new RemoteError('MISSING');
       const issues = await this.readIssues(query);
-      if ((await this.latestMainAnalysis())?.key === before.key) return issues;
+      const after = await this.latestMainAnalysis();
+      if (after?.key === before.key && after.revision === before.revision) return issues;
     }
     throw new RemoteError('TRANSIENT');
   }
 
-  private async readIssues({ active = true, issueKey, pullRequest, rule }: IssueQuery): Promise<SonarIssue[]> {
+  readMainSnapshot<T>(revision: string, read: MainRead<T>) {
+    return bracketMainAnalysis(gitSha.parse(revision), () => this.latestMainAnalysis(),
+      query => this.readIssues(query), read);
+  }
+
+  private async readIssues({ active = true, issueKey, rule }: MainIssueQuery, pullRequest?: number): Promise<SonarIssue[]> {
     const params = { componentKeys: this.projectKey, ps: '100',
       ...(active ? { issueStatuses: 'OPEN,CONFIRMED' } : {}),
       ...(issueKey === undefined ? {} : { issues: opaqueId.parse(issueKey) }),
@@ -146,7 +168,10 @@ export class SonarClient implements SonarPort {
   }
 
   async latestMainAnalysis() {
-    const { analyses } = await this.analyses(1);
+    const { paging, analyses } = await this.analyses(1);
+    if (paging.pageIndex !== 1 || paging.pageSize !== 100 || analyses.length !== Math.min(100, paging.total)) {
+      throw new RemoteError('INVALID_RESPONSE');
+    }
     return analyses[0];
   }
 

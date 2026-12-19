@@ -167,10 +167,11 @@ export async function buildChallengePlan(input: ChallengePlanInput): Promise<Cha
   };
 }
 
-export function redactPlanForWriter(plan: ChallengePlan) {
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  const { privateInputs: _p, reserveInputs: _r, seed: _s, ...redacted } = plan;
-  return redacted;
+export function redactPlanForWriter(plan: ChallengePlan): Omit<ChallengePlan, 'privateInputs' | 'reserveInputs' | 'seed'> {
+  const { caseId, revision, historyDigest, generatorVersion, comparatorVersion, targetCount, reserveCount, publicExclusions,
+    privateHashes, reserveHashes, publicInputs, publicHashes, status, finiteDomainExhausted, planDigest, selectionDigest } = plan;
+  return { caseId, revision, historyDigest, generatorVersion, comparatorVersion, targetCount, reserveCount, publicExclusions,
+    privateHashes, reserveHashes, publicInputs, publicHashes, status, finiteDomainExhausted, planDigest, selectionDigest };
 }
 
 export function promoteReserve(
