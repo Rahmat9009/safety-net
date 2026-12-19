@@ -91,7 +91,8 @@ export function evaluateProof(evidence: ProverEvidence) {
 
   function classify(item: MandatoryFault): FaultVerdict {
     const { fault, coupling, originalRuns, strengthenedRuns, witness, intendedAssertion, removal } = item;
-    if (classifyMutantForIssue(fault, evidence.issue, coupling) !== 'COUPLED') return 'INELIGIBLE';
+    if (classifyMutantForIssue(fault, evidence.issue, coupling) !== 'COUPLED' ||
+        (coupling?.sourceTree !== undefined && coupling.sourceTree !== evidence.sourceTree)) return 'INELIGIBLE';
     if (fault.status !== 'Killed' && fault.status !== 'Survived') return fault.status;
     if (!baselinePassed || !validEvidence) return 'HELD';
     const bound = (run: MutatedRun, tree: string, tests: readonly string[]) =>

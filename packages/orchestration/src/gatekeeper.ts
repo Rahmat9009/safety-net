@@ -2,7 +2,7 @@ import { caseKey, evidenceDigest, hashIdentity, parseScannerReport, pollSonar, R
   type CheckRun, type CiJob, type CiRun, type Clock,
   type GitHubPort, type PullRequest, type ReviewBody, type SonarPort } from '@safety-net/integrations';
 import { checkFor, checkPassed, controllerProvider, explicitlyFixed, failureRoutes, gatePassed, GatekeeperStop, matchingPull,
-  nearbyFinding, validateRun, validateScan, verificationId } from './gatekeeper-policy.js';
+  nearbyFinding, policyChecksPassed, validateRun, validateScan, verificationId } from './gatekeeper-policy.js';
 import { assertMergeAttempt, confirmMainSnapshot } from './gatekeeper-merge.js';
 import { admit, closed, publishPull, type PullContext } from './gatekeeper-pr.js';
 import { GatekeeperConflict, GatekeeperStore, type StoredReview } from './gatekeeper-store.js';
@@ -189,6 +189,9 @@ export class Gatekeeper {
       if (result.status !== 'COMPUTED') throw new GatekeeperStop(`SONAR_${result.status}`, result.status === 'PENDING' ? 'WAIT' : 'HOLD');
       gate = { analysisId: result.analysisId, ...result.gate };
       prior = this.ctx.store.save(prior, { gate }, 'SONAR_GATE_BOUND', this.clock.now());
+    } else {
+      gate = { ...await this.sonar.qualityGate(gate.analysisId), analysisId: gate.analysisId };
+      await this.assertOpenRevision(prior);
     }
     if (gate.status !== 'OK' && gate.status !== 'ERROR') throw new GatekeeperStop(`SONAR_${gate.status}`);
     const issues = await this.sonar.searchIssues({ pullRequest: scan.pr });
@@ -243,13 +246,14 @@ export class Gatekeeper {
     const { candidate } = prior.value;
     const { github, store } = this.ctx;
     const provider = controllerProvider(this.policy);
-    const required = [scan.sonarCheck, provider];
+    const required = [scan.sonarCheck, provider, ...this.policy.requiredChecks ?? []];
     if (!await github.requiredChecks(required)) throw new GatekeeperStop('BRANCH_PROTECTION_NOT_VERIFIED');
     const id = verificationId(prior.value, scan, analysisId);
     const checks = await github.listChecks(candidate.headSha);
     const sonar = checkFor(checks, candidate.headSha, scan.sonarCheck);
     if (sonar?.conclusion === 'action_required') throw new GatekeeperStop('CI_AWAITING_APPROVAL');
     if (!checkPassed(sonar)) throw new GatekeeperStop('SONAR_CHECK_NOT_GREEN', 'WAIT');
+    if (!policyChecksPassed(this.policy, checks, candidate.headSha)) throw new GatekeeperStop('REQUIRED_CHECKS_NOT_GREEN', 'WAIT');
     let verification = this.verificationFor(checks, prior, id);
     await this.verifyCurrentAttempt(prior);
     await drainWithdrawals(this.ctx, candidate.caseId);
@@ -269,7 +273,8 @@ export class Gatekeeper {
     const freshChecks = await github.listChecks(candidate.headSha);
     const freshSonar = checkFor(freshChecks, candidate.headSha, scan.sonarCheck);
     verification = this.verificationFor(freshChecks, prior, id);
-    if (!freshSonar || !verification || !checkPassed(freshSonar) || !checkPassed(verification)) {
+    if (!freshSonar || !verification || !checkPassed(freshSonar) || !checkPassed(verification) ||
+        !policyChecksPassed(this.policy, freshChecks, candidate.headSha)) {
       throw new GatekeeperStop('REQUIRED_CHECKS_NOT_GREEN', 'WAIT');
     }
     if (!await github.requiredChecks(required)) throw new GatekeeperStop('BRANCH_PROTECTION_NOT_VERIFIED');

@@ -4,7 +4,8 @@ import { artifactDigestSchema } from './handoff.js';
 
 const checkProvider = z.strictObject({ name: z.string().min(1).max(160), appId: positiveInt, slug: opaqueId });
 export const gatekeeperPolicy = z.strictObject({ repo: repository, project: projectKeySchema, workflowId: positiveInt, workflowPath,
-  ownerId: positiveInt, sonarCheck: checkProvider, verificationApp: checkProvider.omit({ name: true }) });
+  ownerId: positiveInt, sonarCheck: checkProvider, verificationApp: checkProvider.omit({ name: true }),
+  requiredChecks: z.array(checkProvider).optional() });
 export type GatekeeperPolicy = z.infer<typeof gatekeeperPolicy>;
 
 /** Trusted controller receipt from the local Prover/Challenger and engineering gates, not PR/worker input. */

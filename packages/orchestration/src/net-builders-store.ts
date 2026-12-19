@@ -102,11 +102,13 @@ export class NetBuildersStore {
   }
   /** Exactly one successor can be derived from a rejected first permit. */
   retry(id: string, now: number, deadline: number): ScopedPermission {
-    const prior = this.get(id);
-    if (!prior || prior.attempt !== 1 || prior.consumedAtMs === null || !Number.isSafeInteger(now) ||
-        now < prior.consumedAtMs || now >= deadline || now >= prior.expiresAtMs) throw new Error('RETRY_NOT_ALLOWED');
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      const prior = this.get(id);
+      if (!prior || prior.attempt !== 1 || prior.consumedAtMs === null || prior.revokedAtMs !== null ||
+          !Number.isSafeInteger(now) || now < prior.consumedAtMs || now >= deadline || now >= prior.expiresAtMs) {
+        throw new Error('RETRY_NOT_ALLOWED');
+      }
       this.revoke(id, now);
       const permit = this.issue({ ...prior, permissionId: `${id}:retry`, attempt: 2, issuedAtMs: now,
         expiresAtMs: Math.min(deadline, prior.expiresAtMs), consumedAtMs: null, revokedAtMs: null });

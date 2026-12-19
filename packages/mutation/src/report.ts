@@ -79,10 +79,7 @@ export function parseStrykerReport(raw: unknown): NormalizedMutationReport {
     const lines = file.source.split(/\r\n|\n|\r/);
     for (const mutant of file.mutants) {
       const originalTextHash = sha256(sourceSlice(lines, mutant.location));
-      const { start, end } = mutant.location;
-      const fingerprint = sha256(JSON.stringify(['fault-v1', filePath,
-        [start.line, start.column, end.line, end.column], originalTextHash,
-        mutant.mutatorName, mutant.replacement]));
+      const fingerprint = faultFingerprint({ filePath, originalTextHash, mutant });
       if (faults.has(fingerprint)) throw new Error('Ambiguous duplicate fault fingerprint');
       const status = classifyMutationStatus(mutant.status);
       faults.set(fingerprint, { fingerprint, filePath, originalTextHash, mutant, status });
@@ -118,6 +115,21 @@ export interface IssueDecision {
 export interface VerifiedCoupling extends IssueDecision {
   faultFingerprint: string;
   evidenceId: string;
+  originalTextHash?: string;
+  sourceTree?: string;
+}
+
+function faultFingerprint({ filePath, originalTextHash, mutant }: Pick<Fault, 'filePath' | 'originalTextHash' | 'mutant'>) {
+  const { start, end } = mutant.location;
+  return sha256(JSON.stringify(['fault-v1', filePath, [start.line, start.column, end.line, end.column],
+    originalTextHash, mutant.mutatorName, mutant.replacement]));
+}
+
+function hasValidFingerprint(fault: Fault): boolean {
+  try {
+    return canonicalFilePath(fault.filePath) === fault.filePath && /^[a-f0-9]{64}$/.test(fault.originalTextHash) &&
+      MutantSchema.safeParse(fault.mutant).success && faultFingerprint(fault) === fault.fingerprint;
+  } catch { return false; }
 }
 
 export function classifyMutantForIssue(fault: Fault, issue: IssueDecision, coupling?: VerifiedCoupling) {
@@ -125,5 +137,7 @@ export function classifyMutantForIssue(fault: Fault, issue: IssueDecision, coupl
     coupling.evidenceId.trim() && coupling.issueKey === issue.issueKey &&
     coupling.decisionId === issue.decisionId && coupling.contractId === issue.contractId &&
     coupling.filePath === issue.filePath && fault.filePath === issue.filePath &&
-    coupling.faultFingerprint === fault.fingerprint ? 'COUPLED' : 'INELIGIBLE';
+    coupling.faultFingerprint === fault.fingerprint &&
+    (coupling.originalTextHash === undefined || coupling.originalTextHash === fault.originalTextHash) &&
+    hasValidFingerprint(fault) ? 'COUPLED' : 'INELIGIBLE';
 }
