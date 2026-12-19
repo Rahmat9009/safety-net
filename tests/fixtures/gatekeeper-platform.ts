@@ -147,7 +147,7 @@ export function fixture(store: GatekeeperStore, state = newState(), hooks: {
     findMainAnalysis: async (revision: string) => state.main?.revision === revision ? state.main : undefined,
     searchIssues: async (params: { pullRequest?: number; rule?: string }) => params.pullRequest ? state.prIssues : params.rule ? state.equivalents : state.original,
   };
-  const gatekeeper = new Gatekeeper({ store, github, sonar, policy });
+  const gatekeeper = new Gatekeeper({ store, github, sonar, policy, authorize: () => true });
   return { gatekeeper, state, calls, github, sonar };
 }
 

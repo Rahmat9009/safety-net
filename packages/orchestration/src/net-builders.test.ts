@@ -1,12 +1,17 @@
-import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { execFile, execFileSync } from 'node:child_process';
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { integer } from 'fast-check';
-import { buildChallengePlan } from '../../challenger/src/plan.js';
+import { RemoteError } from '@safety-net/integrations';
+import { fixture as gatekeeperFixture, newState, policy } from '../../../tests/fixtures/gatekeeper-platform.js';
+import { buildChallengePlan, environmentDigest, PrivateChallengeStore } from '../../challenger/src/index.js';
 import { parseStrykerReport, type MutatedRun, type SuiteRun } from '../../mutation/src/index.js';
-import { digestText, NetBuildersStore, runNetBuilders, type NetBuildersOptions } from './index.js';
+import { digestText, GatekeeperStore, NetBuildersStore, PublicationController, runDebtSurgeons, runNetBuilders,
+  type NetBuildersOptions, type PublicationRequest } from './index.js';
+import { proverKey, repairKey, type AcceptedRepair } from './publication-evidence.js';
 
 const filePath = 'boundary.ts';
 const testPath = 'boundary.test.ts';
@@ -20,7 +25,8 @@ const attempt = 'local-fixture-attempt';
 const success = { code: 0, stdout: JSON.stringify({ schema_version: 1, exit_code: 0,
   outcome: { status: 'completed' }, session_id: 'local-fixture-writer-double' }) };
 
-async function fixture(dbPath: string) {
+async function fixture(dbPath: string, identity = { base: baselineSha, environment, issue: 'local-fixture/threshold', rule: 'local-fixture/control' }) {
+  const { base: baselineSha, environment } = identity;
   const source = await readFile(`fixtures/boundary/${filePath}`, 'utf8');
   const oldTests = await readFile(`fixtures/boundary/${testPath}`, 'utf8');
   const start = source.indexOf(decisionId);
@@ -31,20 +37,24 @@ async function fixture(dbPath: string) {
     mutants: [{ id: 'local-fixture', status: 'Survived', mutatorName: 'EqualityOperator', replacement: 'seconds <= 5',
       location: { start: position(start), end: position(end) } }],
   } } }).faults.values()][0]!;
-  const finding = { issueKey: 'local-fixture/threshold', filePath, baselineSha, symbol: 'distanceLabel', start, end,
-    sourceHash: digestText(source), rule: 'local-fixture/control', message: 'Threshold expression' };
+  const finding = { issueKey: identity.issue, filePath, baselineSha, symbol: 'distanceLabel', start, end,
+    sourceHash: digestText(source), rule: identity.rule, message: 'Threshold expression' };
 
   // Run each experiment in a new Vitest process and fresh tree. Stryker is replaced by one explicit synthetic fault.
-  async function run(runId: string, tests: string, mutated = false): Promise<{ run: SuiteRun; namedFailure: boolean }> {
+  async function run(runId: string, tests: string, mutated = false, candidate = source, coverage = false): Promise<{
+    run: SuiteRun & { startedAtMs: number }; namedFailure: boolean; lcov: string;
+  }> {
     const root = await mkdtemp(join(tmpdir(), 'local-fixture-vitest-'));
     try {
       await symlink(resolve('node_modules'), join(root, 'node_modules'), 'dir');
       await writeFile(join(root, 'package.json'), '{"type":"module"}');
-      await writeFile(join(root, filePath), mutated ? source.slice(0, start) + fault.mutant.replacement + source.slice(end) : source);
+      await writeFile(join(root, filePath), mutated ? source.slice(0, start) + fault.mutant.replacement + source.slice(end) : candidate);
       await writeFile(join(root, testPath), tests);
+      const startedAtMs = Date.now();
       await new Promise<void>((resolveResult, reject) => {
         execFile(process.execPath, [resolve('node_modules/vitest/vitest.mjs'), 'run', '--reporter=json', '--no-color',
-          '--outputFile', 'result.json'], { cwd: root, env: { TZ: 'UTC', LANG: 'C.UTF-8' }, timeout: 15_000 }, error => {
+          '--outputFile', 'result.json', ...(coverage ? ['--coverage', '--coverage.include=boundary.ts', '--coverage.reporter=lcov'] : [])],
+        { cwd: root, env: { TZ: 'UTC', LANG: 'C.UTF-8' }, timeout: 15_000 }, error => {
           if (error && error.code !== 1) reject(error);
           else resolveResult();
         });
@@ -56,10 +66,10 @@ async function fixture(dbPath: string) {
       const failures = assertions.filter(assertion => assertion.status === 'failed');
       const namedFailure = failures.length === 1 && failures[0]?.fullName === edge &&
         failures[0].failureMessages.some(message => /expected 'short' to be 'long'/.test(message));
-      return { run: { runId, sourceTree: finding.sourceHash, testTree: digestText(tests), environment, fullSuite: true,
+      return { run: { runId, startedAtMs, sourceTree: digestText(candidate), testTree: digestText(tests), environment, fullSuite: true,
         collected: assertions.map(item => item.fullName), executed: assertions.filter(item =>
           item.status === 'passed' || item.status === 'failed').map(item => item.fullName), outcome: report.success ? 'PASS' : 'FAIL' },
-        namedFailure };
+        namedFailure, lcov: coverage ? await readFile(join(root, 'coverage/lcov.info'), 'utf8') : '' };
     } finally { await rm(root, { recursive: true, force: true }); }
   }
   async function mutate(id: string, tests: string): Promise<MutatedRun> {
@@ -101,7 +111,7 @@ async function fixture(dbPath: string) {
         removal: { ...await mutate('removal', oldTests), disposable: true },
       }] }),
   };
-  return { options, holder, fault };
+  return { options, holder, fault, run };
 }
 
 it('local-fixture: Omega reaches PROTECTED and consumes the exact permission only once', async () => {
@@ -151,4 +161,226 @@ it('local-fixture: stale source stops before history, worker or source permissio
     expect(history).not.toHaveBeenCalled();
     expect(holder.calls).toBe(0);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+function git(directory: string, args: string[], input?: string) {
+  return execFileSync('/usr/bin/git', args, { cwd: directory, input, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
+    env: { PATH: '/usr/bin', GIT_AUTHOR_NAME: 'Local Fixture', GIT_AUTHOR_EMAIL: 'local@example.invalid',
+      GIT_COMMITTER_NAME: 'Local Fixture', GIT_COMMITTER_EMAIL: 'local@example.invalid', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } }).trim();
+}
+
+function objectCommit(directory: string, changes: Record<string, string>, parent?: string) {
+  if (parent) git(directory, ['read-tree', parent]);
+  for (const [path, value] of Object.entries(changes)) {
+    const blob = git(directory, ['hash-object', '-w', '--stdin'], value);
+    git(directory, ['update-index', '--add', '--cacheinfo', `100644,${blob},${path}`]);
+  }
+  const testedTree = git(directory, ['write-tree']);
+  const head = git(directory, ['commit-tree', testedTree, ...(parent ? ['-p', parent] : [])], 'Local test fixture');
+  return { head, testedTree };
+}
+
+describe('M3/M4 to M5 publication (local fixture)', () => {
+  let root: string;
+  let directory: string;
+  let dbPath: string;
+  let request: PublicationRequest;
+  let base: string;
+  let permissionId: string;
+  let certificateKey: string;
+  let good: string;
+  let acceptedTests: string;
+
+  function checkout(head: string) {
+    git(directory, ['read-tree', '--reset', '-u', head]);
+    git(directory, ['update-ref', 'HEAD', head]);
+  }
+
+  beforeAll(async () => {
+    root = await mkdtemp(join(tmpdir(), 'safety-net-m5-bridge-'));
+    directory = join(root, 'git');
+    dbPath = join(root, 'm4.db');
+    await mkdir(directory);
+    git(directory, ['init']);
+    const runtime = { timezone: 'UTC', locale: 'C.UTF-8', isolation: 'local-fixture' } as const;
+    const source = await readFile(`fixtures/boundary/${filePath}`, 'utf8');
+    const originalTests = await readFile(`fixtures/boundary/${testPath}`, 'utf8');
+    base = objectCommit(directory, { [filePath]: source, [testPath]: originalTests }).head;
+    const local = await fixture(dbPath, { base, environment: environmentDigest(runtime), issue: 'original', rule: 'ts:S10' });
+    const tested = await runNetBuilders({ ...local.options, publicationTarget: { repo: policy.repo, project: policy.project }, challenge: async (_candidate, history) => buildChallengePlan({
+      caseId: local.options.caseId, revision: attempt, historyDigest: history.digest, generatorVersion: 'local-fixture/integer',
+      comparatorVersion: '1', seed: 798121, exhaustiveDomain: [8, 11, 'sealed-bridge-fixture-sentinel'],
+    }) });
+    expect(tested.state, tested.reason).toBe('PROTECTED');
+    const p = tested.permission!;
+    permissionId = p.permissionId;
+    certificateKey = proverKey(p.caseId, p.caseRevision, p.certificateDigest);
+    acceptedTests = `${originalTests}\ntest('${edge}', () => expect(distanceLabel(5)).toBe('long'));\n`;
+    good = source.replace("return seconds < 5 ? 'short' : 'long';", "if (seconds < 5) return 'short';\n  return 'long';");
+    const testCommit = objectCommit(directory, { [testPath]: acceptedTests }, base).head;
+    request = { caseId: p.caseId, revision: p.caseRevision, tree: { testCommit, ...objectCommit(directory, { [filePath]: good }, testCommit) } };
+    checkout(request.tree.head);
+    const checks = async (candidate: string, id: string, coverage = false) => {
+      const { run, ...rest } = await local.run(id, acceptedTests, false, candidate, coverage);
+      return { ...rest, run: { ...run, testTree: p.testTreeDigest } };
+    };
+    const repaired = await runDebtSurgeons({ dbPath, permissionId, current: p, files: { [filePath]: source, [testPath]: acceptedTests },
+      publicContract: contractId, environment: runtime, historyProbes: [], requiredHistory: [], publicProbes: [{ id: 'edge', input: 5 }],
+      mappedFaults: [{ originalFaultId: local.fault.fingerprint, operator: '<', replacement: '<=', threshold: 5, testId: edge,
+        assertionId: 'threshold label assertion', expected: 'long', actual: 'short' }], deadline: p.expiresAtMs,
+      worker: async ({ root: workspace }) => { await writeFile(join(workspace, filePath), good); return success; },
+      reviewer: async () => 'pass', batchTimeoutMs: 10_000, shrinkVersion: 'local/no-shrink',
+      engineering: async candidate => {
+        const first = await checks(candidate.source, 'green-1', true);
+        const second = await checks(candidate.source, 'green-2');
+        // Build/types/lint use offline receipts here; suites and LCOV come from fresh Vitest runs.
+        const receipt = { candidateDigest: candidate.digest, environment: candidate.environment, startedAtMs: first.run.startedAtMs, passed: true };
+        return { gitTree: { ...request.tree, base }, build: receipt, types: receipt, lint: receipt,
+          suites: [first.run, second.run], coverage: { ...receipt, lcov: first.lcov } };
+      }, mapped: async (candidate, mutant, fault) => {
+        const run = async (id: string) => {
+          const result = await checks(mutant, id);
+          return { ...result.run, ...(result.namedFailure ? { failure: { testId: fault.testId, assertionId: fault.assertionId,
+            expected: fault.expected, actual: fault.actual } } : {}) };
+        };
+        return { mutated: [await run('mapped-1'), await run('mapped-2')], restored: (await checks(candidate.source, 'mapped-clean')).run };
+      } });
+    expect(repaired.state, JSON.stringify(repaired)).toBe('PR_PENDING');
+  }, 90_000);
+
+  afterAll(async () => { if (root) await rm(root, { recursive: true, force: true }); });
+  async function platform(name: string, hooks?: Parameters<typeof gatekeeperFixture>[2]) {
+    const path = join(root, `${name}.db`);
+    await copyFile(dbPath, path);
+    const state = newState();
+    state.mainHead = base;
+    Object.assign(state.scan, { baseSha: base, headSha: request.tree.head, tree: request.tree.testedTree });
+    state.sonars[0]!.head_sha = request.tree.head;
+    const store = new GatekeeperStore(path);
+    const local = gatekeeperFixture(store, state, hooks);
+    store.close();
+    local.github.commitTree = async () => state.scan.tree;
+    const open = () => new PublicationController({ dbPath: path, directory, github: local.github, sonar: local.sonar, policy });
+    return { path, open, state, github: local.github };
+  }
+
+  function noWrites(state: ReturnType<typeof newState>) {
+    expect([state.pushes, state.creates, state.publications, state.updates, state.supersessions]).toEqual([0, 0, 0, 0, 0]);
+  }
+
+  it('binds the actual two commits, publishes once and resumes READY_FOR_REVIEW by case ID', async () => {
+    const f = await platform('positive');
+    await expect(f.open().resume(request.caseId)).resolves.toMatchObject({ reason: 'PUBLICATION_NOT_STARTED' });
+    const result = await f.open().start(request);
+    expect(result).toMatchObject({ state: 'READY_FOR_REVIEW', prUrl: 'https://github.com/fixture/rules/pull/1',
+      reviewReceipt: { candidate: { baseSha: base, headSha: request.tree.head, testedTree: request.tree.testedTree, permissionId },
+        gate: { status: 'OK', analysisId: 'exact-analysis' }, sonarCheckId: 19, verificationCheckId: 31 } });
+    expect(await f.open().resume(request.caseId)).toMatchObject({ state: 'READY_FOR_REVIEW', disposition: 'UNCHANGED',
+      reviewReceipt: result.reviewReceipt });
+    await expect(f.open().start({ ...request, revision: 'different' })).resolves.toMatchObject({ reason: 'PUBLICATION_CONFLICT' });
+    expect([f.state.pushes, f.state.creates, f.state.publications, f.state.prs[0]?.merged]).toEqual([1, 1, 1, false]);
+    expect(JSON.stringify([result, f.state.prs])).not.toMatch(/sealed-bridge-fixture-sentinel|798121|privateInputs|bundleDigest/);
+    const permits = new NetBuildersStore(f.path);
+    try { permits.revoke(permissionId, Date.now()); } finally { permits.close(); }
+    await expect(f.open().resume(request.caseId)).resolves.toMatchObject({ state: 'PR_PENDING', reason: 'PERMISSION_UNVERIFIED' });
+    expect([f.state.pushes, f.state.creates, f.state.publications, f.state.supersessions]).toEqual([1, 1, 1, 1]);
+    expect(f.state.verifications[0]?.conclusion).toBe('failure');
+  });
+
+  it.each(['push', 'create'] as const)('resumes an ambiguous %s response without duplicate effects', async stage => {
+    const f = await platform(stage, { step: name => { if (name === stage) throw new RemoteError('TRANSIENT'); } });
+    await expect(f.open().start(request)).resolves.toMatchObject({ disposition: 'BACKOFF' });
+    await expect(f.open().resume(request.caseId)).resolves.toMatchObject({ state: 'READY_FOR_REVIEW', pr: 1 });
+    expect([f.state.pushes, f.state.creates, f.state.publications]).toEqual([1, 1, 1]);
+  });
+
+  it.each([
+    ['no-prover', 'PROVER_UNVERIFIED'], ['tampered-prover', 'PUBLICATION_EVIDENCE_INVALID'],
+    ['no-challenger', 'CHALLENGER_UNVERIFIED'], ['failed-challenger', 'CHALLENGER_UNVERIFIED'],
+    ['revoked', 'PERMISSION_UNVERIFIED'], ['unconsumed', 'PERMISSION_UNVERIFIED'],
+    ['missing-repair', 'REPAIR_NOT_ACCEPTED'], ['missing-engineering', 'ENGINEERING_UNVERIFIED'],
+    ['misbound-consumption', 'PERMISSION_UNVERIFIED'], ['missing-scope-receipt', 'AST_SCOPE_UNVERIFIED'],
+  ] as const)('holds %s before any remote write', async (variant, reason) => {
+    const f = await platform(variant);
+    if (variant === 'revoked') {
+      const permits = new NetBuildersStore(f.path);
+      try { permits.revoke(permissionId, Date.now()); } finally { permits.close(); }
+    } else if (variant === 'failed-challenger' || variant === 'missing-engineering') {
+      const artifacts = new PrivateChallengeStore(f.path);
+      try {
+        const key = repairKey(request.caseId, request.revision);
+        const accepted = artifacts.read<AcceptedRepair>(key, 'accepted')!;
+        if (variant === 'failed-challenger') accepted.summary.verdict = 'fail';
+        else delete accepted.engineering.coverage;
+        artifacts.save(key, 'accepted', accepted, true);
+      } finally { artifacts.close(); }
+    } else {
+      const db = new DatabaseSync(f.path);
+      try {
+        if (variant === 'no-prover') db.prepare("DELETE FROM m4_challenge_receipts WHERE run = ? AND name = 'prover'").run(certificateKey);
+        if (variant === 'tampered-prover') db.prepare("UPDATE m4_challenge_receipts SET bytes = x'01' WHERE run = ? AND name = 'prover'").run(certificateKey);
+        if (variant === 'no-challenger') db.exec("DELETE FROM m4_challenge_receipts WHERE name LIKE 'batch:%'");
+        if (variant === 'unconsumed') db.prepare('UPDATE m3_source_permissions SET consumed = NULL WHERE id = ?').run(permissionId);
+        if (variant === 'misbound-consumption') db.prepare('UPDATE m3_source_permissions SET consumed = consumed + 1 WHERE id = ?').run(permissionId);
+        if (variant === 'missing-repair') db.exec("DELETE FROM m4_challenge_receipts WHERE name = 'accepted'");
+        if (variant === 'missing-scope-receipt') db.exec('DELETE FROM m3_writer_receipts');
+      } finally { db.close(); }
+    }
+    await expect(f.open().start(request)).resolves.toMatchObject({ disposition: 'HOLD', reason });
+    noWrites(f.state);
+  });
+
+  it.each(['locked test', 'repair digest', 'tested tree', 'wrong parent'] as const)('rejects a Git mismatch: %s', async variant => {
+    const f = await platform(variant);
+    const change = structuredClone(request);
+    try {
+      if (variant === 'locked test') {
+        change.tree.testCommit = objectCommit(directory, { [testPath]: `${acceptedTests}\n// different test bytes\n` }, base).head;
+        Object.assign(change.tree, objectCommit(directory, { [filePath]: good }, change.tree.testCommit));
+      } else if (variant === 'repair digest') {
+        Object.assign(change.tree, objectCommit(directory, { [filePath]: `${good}\n// different repair bytes\n` }, change.tree.testCommit));
+      } else if (variant === 'wrong parent') {
+        Object.assign(change.tree, objectCommit(directory, { [filePath]: good }, base));
+      } else change.tree.testedTree = 'f'.repeat(40);
+      checkout(change.tree.head);
+      await expect(f.open().start(change)).resolves.toMatchObject({ disposition: 'HOLD',
+        reason: variant === 'locked test' ? 'LOCKED_TEST_MISMATCH' : 'GIT_TREE_MISMATCH' });
+      noWrites(f.state);
+    } finally { checkout(request.tree.head); }
+  });
+
+  it('rechecks the authoritative revocation store after remote reads and before the first push', async () => {
+    const f = await platform('late-revocation');
+    const branch = f.github.branchHead;
+    f.github.branchHead = async name => {
+      if (name !== 'main') {
+        const permits = new NetBuildersStore(f.path);
+        try { permits.revoke(permissionId, Date.now()); } finally { permits.close(); }
+      }
+      return branch(name);
+    };
+    await expect(f.open().start(request)).resolves.toMatchObject({ reason: 'PUBLICATION_AUTHORITY_LOST' });
+    noWrites(f.state);
+  });
+
+  it('C10 sends only current, scoped test and source feedback through durable envelopes', async () => {
+    const f = await platform('c10');
+    f.state.prIssues = [{ key: 'fixture-new-issue', project: policy.project, component: `${policy.project}:${filePath}`,
+      line: 2, rule: 'ts:S11', issueStatus: 'OPEN' }];
+    f.state.runConclusion = 'failure';
+    f.state.sonarGate = { status: 'ERROR', conditions: [{ metricKey: 'new_coverage', status: 'ERROR' }, { metricKey: 'new_bugs', status: 'ERROR' }] };
+    const result = await f.open().start(request);
+    expect(result).toMatchObject({ disposition: 'REWORK', reworkHandoffs: [
+      { sender: 'Gatekeeper', receiver: 'Net Builder', requestedAction: 'C10_TEST_REWORK', revision: request.revision },
+      { sender: 'Gatekeeper', receiver: 'Fixer', requestedAction: 'C10_SOURCE_REWORK', revision: request.revision },
+    ] });
+    const [tests, repair] = result.reworkHandoffs!;
+    expect(f.open().acceptRework(tests)).toMatchObject({ role: 'Net Builder', requiresOriginalSourceProof: true });
+    expect(f.open().acceptRework(repair)).toMatchObject({ role: 'Fixer', findings: [{ file: filePath, line: 2 }] });
+    expect(() => f.open().acceptRework({ ...tests, receiver: 'Fixer', requestedAction: 'C10_SOURCE_REWORK' })).toThrow('HANDOFF_ROUTE_DENIED');
+    expect(() => f.open().acceptRework({ ...repair, revision: 'new-revision' })).toThrow('HANDOFF_CONTEXT_MISMATCH');
+    expect(() => f.open().acceptRework({ ...repair, artifactDigests: ['e'.repeat(64)] })).toThrow('REWORK_EVIDENCE_INVALID');
+    expect(await f.open().resume(request.caseId)).toMatchObject({ disposition: 'REWORK', reworkHandoffs: result.reworkHandoffs });
+    expect([f.state.pushes, f.state.creates, f.state.publications]).toEqual([1, 1, 0]);
+  });
 });

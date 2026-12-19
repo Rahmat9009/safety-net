@@ -2,8 +2,10 @@ import { expect, it, vi } from 'vitest';
 import { searchHistory } from './historian.js';
 
 vi.mock('node:child_process', () => ({
-  execFile: (_file: string, args: string[], _options: object,
+  execFile: (file: string, args: string[], options: { env: NodeJS.ProcessEnv },
     callback: (error: null, result: { stdout: string; stderr: string }) => void) => {
+    expect(file).toBe('/usr/bin/git');
+    expect(options.env).toMatchObject({ PATH: '/usr/bin:/bin', GIT_NO_LAZY_FETCH: '1' });
     if (args[0] === 'rev-parse') return callback(null, { stdout: 'false\n', stderr: '' });
     const sourcePath = args.at(-1) === 'source.ts';
     const rows = [500, ...Array.from({ length: 35 }, (_, index) => 400 - 2 * index - Number(sourcePath))];

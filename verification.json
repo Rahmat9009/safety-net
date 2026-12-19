@@ -106,5 +106,58 @@
     "Both saved Stryker reports were parsed read-only; this verifies report compatibility, not a new mutation run.",
     "M5 verification used offline HTTP fixtures and local process-kill drills. It did not exercise GitHub Actions, the deployed SonarQube scanner or quality gate, live branch protection, or an owner merge.",
     "Main confirmation holds if the merge analysis is no longer the latest main snapshot; the Sonar issue search endpoint does not accept an analysis ID."
-  ]
+  ],
+  "m5HardeningBatch3": {
+    "level": "local-only",
+    "baseRevision": "4acbdf34ddd456982929ab2fa1062638cdfbbf4b",
+    "testedRevision": "Uncommitted platform worktree on baseRevision",
+    "changedFileManifestSha256": "40638c86cfb99f1b378ee0b34f8da20f1bd250563c62bc9a41f7118bb22b6768",
+    "changedFileManifestScope": "SHA-256 of JSON [path, file SHA-256] pairs for 24 tracked modifications and untracked files, sorted by path with en collation, excluding this evidence file",
+    "toolVersions": { "node": "22.23.3", "vitest": "5.1.2" },
+    "startedAtUtc": "2026-12-19T14:45:18Z",
+    "finishedAtUtc": "2026-12-19T14:47:00Z",
+    "checks": {
+      "npm run typecheck": "PASS",
+      "npm run lint": "PASS",
+      "npm test": { "result": "PASS", "files": 27, "passed": 389, "failed": 0, "skipped": 0 },
+      "npm run coverage": {
+        "result": "PASS", "files": 27, "passed": 389, "failed": 0, "skipped": 0,
+        "lines": { "covered": 2189, "total": 2345, "percent": 93.34 },
+        "branches": { "covered": 2355, "total": 2728, "percent": 86.32 },
+        "artifacts": ["coverage/lcov.info", "coverage/coverage-summary.json"],
+        "lcovSha256": "f95a9ee736f1bc477899fe59a8c14108a7032252b9fa3c364dc990163a25a74a",
+        "lcovProductionFiles": 48,
+        "excludedNonProductionPathsPreviouslyEmitted": ["eslint.config.mjs", "fixtures/boundary/boundary.ts", "fixtures/boundary/wrong-refactor.ts", "tests/fixtures/gatekeeper-platform.ts"]
+      },
+      "CI YAML, Bash syntax and credential scoping (offline)": "PASS",
+      "production TypeScript static hygiene audit (local)": "PASS",
+      "git diff --check": "PASS",
+      "Neon design advice": { "scope": "advisory only, not verification", "calls": 1 },
+      "PR #4 GitHub Actions, SonarQube analysis and quality gate": "NOT_RUN",
+      "live publication, branch protection, owner merge and main confirmation": "NOT_RUN",
+      "target repository and new live Stryker run": "NOT_RUN"
+    },
+    "acceptance": {
+      "M5-publication-bridge": { "result": "PASS", "file": "packages/orchestration/src/net-builders.test.ts",
+        "assertion": "Actual local M3 and M4 evidence, fresh differential replay and separate Git commits reach READY_FOR_REVIEW with one PR, its URL and a review receipt; resume by case ID without duplicate writes." },
+      "M5-before-first-push": { "result": "PASS", "file": "packages/orchestration/src/net-builders.test.ts",
+        "assertion": "Missing or tampered Prover, missing or failed Challenger, absent repair or AST receipt, failed B11 evidence, revoked, unconsumed or misbound permission, wrong locked-test bytes, wrong repair bytes, wrong tree or wrong ancestry all hold with zero remote writes. A revocation during a remote read also blocks the first push." },
+      "M5-Gatekeeper-authority": { "result": "PASS", "file": "packages/orchestration/src/gatekeeper.test.ts",
+        "assertion": "Digest-shaped input without a trusted controller authorizer cannot push, create a PR or issue a check." },
+      "C01-contract": { "result": "PASS", "file": "packages/orchestration/src/handoff.test.ts",
+        "assertion": "Publication and C10 handoffs reject unauthorized routes, unknown or incomplete evidence sets, mismatched revisions, and expired handoffs." },
+      "C10": { "result": "PASS", "file": "packages/orchestration/src/net-builders.test.ts",
+        "assertion": "Coverage routes to Net Builder; scoped production findings route to Fixer. Verified artifacts survive restart and reject wrong roles, revisions and digests." },
+      "D04/D05-bridge-contract": { "result": "PASS", "file": "packages/orchestration/src/net-builders.test.ts",
+        "assertion": "Offline post-write response loss after a push or PR creation reconciles the same PR on case-ID resume; one push, one creation and one check." },
+      "C01": { "result": "NOT_RUN", "scope": "Real-model Omega calibration" },
+      "L01": "NOT_RUN", "L02": "NOT_RUN", "L03": "NOT_RUN", "L04": "NOT_RUN", "L05": "NOT_RUN",
+      "L06": "NOT_RUN", "L07": "NOT_RUN", "L08": "NOT_RUN", "L09": "NOT_RUN"
+    },
+    "limitations": [
+      "GitHub and Sonar used offline doubles. The bridge fixture used a synthetic fault and offline build/types/lint receipts; it ran real local Omega, Git objects, Vitest suites, LCOV and fresh Challenger child processes.",
+      "The bridge recovery tests inject lost responses. Existing Gatekeeper process-kill tests also ran, but no live process-kill or target drill was performed.",
+      "The local static audit is not a live SonarQube issue or quality gate result. The dedicated workflow gate was syntax-checked offline, not executed against GitHub or SonarQube."
+    ]
+  }
 }

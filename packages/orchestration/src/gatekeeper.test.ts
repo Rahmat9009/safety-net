@@ -21,6 +21,16 @@ function setup(hooks?: Parameters<typeof fixture>[2]) {
     reconcile: () => local.gatekeeper.reconcile(caseId, { once: true }) };
 }
 
+it('does not publish a digest-shaped candidate without trusted controller authorization', async () => {
+  const f = setup();
+  const options = { store: f.store, github: f.github, sonar: f.sonar, policy, authorize: (): true => true };
+  Reflect.deleteProperty(options, 'authorize'); // Simulate a caller outside TypeScript handing over digest strings alone.
+  await expect(new Gatekeeper(options).publish(h1Candidate, 'Local fixture', review)).resolves.toMatchObject({
+    disposition: 'HOLD', reason: 'PUBLICATION_AUTHORITY_REQUIRED',
+  });
+  expect([f.state.pushes, f.state.creates, f.state.publications]).toEqual([0, 0, 0]);
+});
+
 it('C07 backs off on rate limits and holds on denied permissions or required CI approval', async () => {
   const f = setup();
   await f.publish();
@@ -41,13 +51,13 @@ it('C07 withdraws on the first PR read rate limit and retries supersession from 
   const clock = { now: () => now, random: () => 0.5, sleep: async (ms: number) => { now += ms; } };
   const read = f.github.readPullRequest;
   f.github.readPullRequest = async () => { throw new RemoteError('RATE_LIMITED', 5000); };
-  const gatekeeper = new Gatekeeper({ store: f.store, github: f.github, sonar: f.sonar, policy, clock });
+  const gatekeeper = new Gatekeeper({ authorize: () => true, store: f.store, github: f.github, sonar: f.sonar, policy, clock });
   await expect(gatekeeper.reconcile(caseId)).resolves.toMatchObject({ state: 'PR_PENDING', disposition: 'BACKOFF', retryAfterMs: 5000 });
   expect(f.state.verifications[0]?.conclusion).toBe('success');
   const reopened = new GatekeeperStore(f.db);
   cleanups.push(() => reopened.close());
   f.github.readPullRequest = read;
-  const resumed = new Gatekeeper({ store: reopened, github: f.github, sonar: f.sonar, policy, clock });
+  const resumed = new Gatekeeper({ authorize: () => true, store: reopened, github: f.github, sonar: f.sonar, policy, clock });
   await expect(resumed.reconcile(caseId)).resolves.toMatchObject({ state: 'PR_PENDING', retryAfterMs: 5000 });
   now += 5000;
   await expect(resumed.reconcile(caseId)).resolves.toMatchObject({ state: 'READY_FOR_REVIEW' });
@@ -80,7 +90,7 @@ it.each(['failure', null])('C09 a newer same-App check (%s) blocks the old match
 it('C07 waits out a rejected write, then rechecks the remote before retrying', async () => {
   const f = setup();
   let now = 1000;
-  const gatekeeper = new Gatekeeper({ store: f.store, github: f.github, sonar: f.sonar, policy,
+  const gatekeeper = new Gatekeeper({ authorize: () => true, store: f.store, github: f.github, sonar: f.sonar, policy,
     clock: { now: () => now, random: () => 0.5, sleep: async ms => { now += ms; } } });
   const create = f.github.createPullRequest;
   f.github.createPullRequest = async () => { throw new RemoteError('RATE_LIMITED', 5000, true); };
@@ -267,13 +277,13 @@ it('C10 sends test-file findings to Net Builder and holds mixed in-scope and out
 it('C08 canonicalizes policy and candidate repo slugs without folding the Sonar project key', async () => {
   const f = setup();
   const mixedPolicy = { ...policy, repo: 'Fixture/RuLes', project: 'Fixture-Project' };
-  const gatekeeper = new Gatekeeper({ store: f.store, github: f.github, sonar: { ...f.sonar, projectKey: mixedPolicy.project }, policy: mixedPolicy });
+  const gatekeeper = new Gatekeeper({ authorize: () => true, store: f.store, github: f.github, sonar: { ...f.sonar, projectKey: mixedPolicy.project }, policy: mixedPolicy });
   const publish = (patch: Partial<typeof h1Candidate>) => gatekeeper.publish({ ...h1Candidate, ...patch }, 'Review', review);
   await expect(publish({ project: 'fixture-project' })).resolves.toMatchObject({ reason: 'CANDIDATE_TARGET_MISMATCH' });
   await expect(publish({ repo: 'Upstream/Rules', project: mixedPolicy.project })).resolves.toMatchObject({ reason: 'CANDIDATE_TARGET_MISMATCH' });
   await expect(publish({ repo: 'FIXTURE/RULES', project: mixedPolicy.project })).resolves.toMatchObject({ reason: 'PR_BOUND' });
   expect(f.store.current(caseId)?.value.candidate).toMatchObject({ repo: policy.repo, project: mixedPolicy.project });
-  expect(() => new Gatekeeper({ store: f.store, github: f.github, sonar: f.sonar, policy: mixedPolicy })).toThrow('INTEGRATION_POLICY_MISMATCH');
+  expect(() => new Gatekeeper({ authorize: () => true, store: f.store, github: f.github, sonar: f.sonar, policy: mixedPolicy })).toThrow('INTEGRATION_POLICY_MISMATCH');
 });
 
 it.each(['policy', 'head', 'permission', 'test path', 'no test path', 'same path'])('holds a conflicting candidate binding (%s)', async variant => {
@@ -382,7 +392,7 @@ it('C07 replays a supersession after a lost PATCH response and does not silently
   const f = setup({ step: name => { if (name === 'supersede') throw new RemoteError('TRANSIENT', 5000); } });
   let now = Date.now();
   const clock = { now: () => now, random: () => 0.5, sleep: async (ms: number) => { now += ms; } };
-  const gatekeeper = new Gatekeeper({ store: f.store, github: f.github, sonar: f.sonar, policy, clock });
+  const gatekeeper = new Gatekeeper({ authorize: () => true, store: f.store, github: f.github, sonar: f.sonar, policy, clock });
   await f.publish();
   await expect(gatekeeper.reconcile(caseId)).resolves.toMatchObject({ state: 'READY_FOR_REVIEW' });
   f.state.attempts = 2;

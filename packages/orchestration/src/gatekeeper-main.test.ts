@@ -227,7 +227,7 @@ it.each(['stable', 'new revision', 'new analysis on same revision'])('C11/C12 us
     .mockResolvedValueOnce(Response.json({ paging: page, issues: [fixed] }))
     .mockResolvedValueOnce(Response.json({ paging: page, analyses: [later] }));
   const sonar = new SonarClient({ projectKey: policy.project, token: 'fixture', fetch: transport });
-  const gatekeeper = new Gatekeeper({ store: f.store, github: f.github, sonar, policy });
+  const gatekeeper = new Gatekeeper({ authorize: () => true, store: f.store, github: f.github, sonar, policy });
   await expect(gatekeeper.reconcile(h1Candidate.caseId)).resolves.toMatchObject(scenario === 'stable'
     ? { state: 'CONFIRMED_FIXED' } : { state: 'MERGED_PENDING_MAIN', disposition: 'HOLD', reason: 'MAIN_ANALYSIS_CHANGED' });
   expect(transport.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
