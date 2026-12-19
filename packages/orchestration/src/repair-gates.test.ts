@@ -35,3 +35,62 @@ it('B10: maps a moved logical threshold without depending on old offsets', () =>
   expect(mapCandidateFault(source.replace('n < 5', 'n < 6'), 'f', 'helper', mapping)).toBeUndefined();
   expect(mapCandidateFault(source.replace('n < 5', 'n < 5 && n < 5'), 'f', 'helper', mapping)).toBeUndefined();
 });
+
+// Carry the existing fault receipt fields while specifying the new selectors structurally.
+const comparisonFault = { ...mapping, kind: 'binary-comparison', leftIdentifier: 'distance', rightIdentifier: 'minDistance' } as const;
+const closestIndex = `export function closestIndexTo(time: number, dates: number[]) {
+  let minDistance = Infinity;
+  let closest = -1;
+  dates.forEach((date, index) => {
+    const distance = Math.abs(date - time);
+    if (distance < minDistance) {
+      minDistance = distance;
+      closest = index;
+    }
+  });
+  return closest;
+}`;
+
+it('M5.5: maps an identifier comparison inside a nested callback', () => {
+  expect(mapCandidateFault(closestIndex, 'closestIndexTo', undefined, comparisonFault))
+    .toBe(closestIndex.replace('distance < minDistance', 'distance <= minDistance'));
+});
+
+it.each([
+  ['missing', closestIndex.replace('distance < minDistance', 'distance < otherDistance')],
+  ['ambiguous', closestIndex.replace('distance < minDistance', 'distance < minDistance && distance < minDistance')],
+])('M5.5: rejects a %s identifier comparison', (_label, source) => {
+  expect(mapCandidateFault(source, 'closestIndexTo', undefined, comparisonFault)).toBeUndefined();
+});
+
+function regexFault(originalRegex: string, replacementRegex: string) {
+  return { ...mapping, kind: 'regex-literal' as const, originalRegex, replacementRegex };
+}
+
+const formatRegex = '/(?:P+p+|P+|p+)/g';
+const formatReplacement = '/(?:P+p+|P+|p+)/';
+const format = `const longFormattingTokensRegExp = ${formatRegex};
+export function format(pattern: string) { return pattern.match(longFormattingTokensRegExp); }`;
+const timezoneRegex = '/([Z+-].*)$/';
+const timezoneReplacement = '/([Z+-].*)/';
+const parseISO = `const patterns = { timezone: ${timezoneRegex} };
+function splitDateString(input: string) { return input.match(patterns.timezone); }
+export function parseISO(input: string) { return splitDateString(input); }`;
+
+it('M5.5: maps a regex literal in a private const referenced directly by the export', () => {
+  expect(mapCandidateFault(format, 'format', undefined, regexFault(formatRegex, formatReplacement)))
+    .toBe(format.replace(formatRegex, formatReplacement));
+});
+
+it('M5.5: maps a regex literal in a private const object referenced through a module-local helper', () => {
+  expect(mapCandidateFault(parseISO, 'parseISO', 'splitDateString', regexFault(timezoneRegex, timezoneReplacement)))
+    .toBe(parseISO.replace(timezoneRegex, timezoneReplacement));
+});
+
+it.each([
+  ['unreferenced', parseISO.replace('input.match(patterns.timezone)', 'input.split(":")')],
+  ['ambiguous', parseISO.replace(`timezone: ${timezoneRegex}`, `timezone: ${timezoneRegex}, alternate: ${timezoneRegex}`)
+    .replace('input.match(patterns.timezone)', 'input.match(patterns.timezone) ?? input.match(patterns.alternate)')],
+])('M5.5: rejects a regex literal when its private const is %s', (_label, source) => {
+  expect(mapCandidateFault(source, 'parseISO', 'splitDateString', regexFault(timezoneRegex, timezoneReplacement))).toBeUndefined();
+});
