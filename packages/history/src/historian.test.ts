@@ -1,9 +1,20 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { promisify } from 'node:util';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { execSync } from 'node:child_process';
 import { searchHistory } from './historian.js';
+
+const gitLog = vi.hoisted(() => ({ stdout: undefined as string | undefined }));
+vi.mock('node:child_process', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  const run = promisify(actual.execFile);
+  return { ...actual, execFile: Object.assign(actual.execFile.bind(null), {
+    [promisify.custom]: (file: string, args: string[], options: Parameters<typeof run>[2]) =>
+      args[0] === 'log' && gitLog.stdout !== undefined ? Promise.resolve({ stdout: gitLog.stdout }) : run(file, args, options),
+  }) };
+});
 
 describe('historian', () => {
   let tmpDir: string;
@@ -36,15 +47,15 @@ describe('historian', () => {
     execSync('git add src.ts test.ts', { cwd: tmpDir, stdio: 'ignore' });
     execSync('git commit -m "Initial commit test"', { cwd: tmpDir, stdio: 'ignore' });
 
-    const baselineSha = execSync('git rev-parse HEAD', { cwd: tmpDir, encoding: 'utf-8' }).trim();
-
     // Commit 2: rename src.ts
     execSync('git mv src.ts source.ts', { cwd: tmpDir, stdio: 'ignore' });
     execSync('git commit -m "Rename source"', { cwd: tmpDir, stdio: 'ignore' });
 
-    // Commit 3: post-baseline commit
-    fs.writeFileSync(path.join(tmpDir, 'new.ts'), 'new');
-    execSync('git add new.ts', { cwd: tmpDir, stdio: 'ignore' });
+    const baselineSha = execSync('git rev-parse HEAD', { cwd: tmpDir, encoding: 'utf-8' }).trim();
+
+    // Commit 3: post-baseline change to the tracked path
+    fs.writeFileSync(path.join(tmpDir, 'source.ts'), 'export const x = 2;');
+    execSync('git add source.ts', { cwd: tmpDir, stdio: 'ignore' });
     execSync('git commit -m "Post baseline"', { cwd: tmpDir, stdio: 'ignore' });
 
     const record = await searchHistory({
@@ -54,8 +65,32 @@ describe('historian', () => {
       testPath: 'test.ts',
     });
 
-    expect(record.commits.length).toBeGreaterThan(0);
-    expect(record.commits.some(c => c.subject.includes('Post baseline'))).toBe(false);
+    expect(record.commits.map(c => c.subject).sort((a, b) => a.localeCompare(b, 'en')))
+      .toEqual(['Initial commit test', 'Rename source']);
+    const sourceOnly = await searchHistory({ repoDir: tmpDir, baselineSha, sourcePath: 'source.ts' });
+    expect(sourceOnly.commits).toEqual(record.commits);
+  });
+
+  it.each([
+    ['sha', 'b'.repeat(40)], ['authorDate', '2026-01-02T00:00:00+00:00'], ['subject', 'Changed subject'],
+  ] as const)('binds nested commit %s into the history digest', async (field, value) => {
+    initGitRepo();
+    const input = { repoDir: tmpDir, baselineSha: 'c'.repeat(40), sourcePath: 'src.ts' };
+    const commit = { sha: 'a'.repeat(40), authorDate: '2026-01-01T00:00:00+00:00', subject: 'Original subject' };
+    const read = (row: typeof commit) => {
+      gitLog.stdout = `${row.sha}\t1767225600\t${row.authorDate}\t${row.subject}\n`;
+      return searchHistory(input);
+    };
+    try {
+      const original = await read(commit);
+      const changed = { ...commit, [field]: value };
+      const updated = await read(changed);
+      expect(original.commits).toEqual([commit]);
+      expect(updated.commits).toEqual([changed]);
+      expect(updated.digest).not.toBe(original.digest);
+    } finally {
+      gitLog.stdout = undefined;
+    }
   });
 
   it('E02: supported scenarios distinguish EXISTING_TEST vs ADDITIONAL_PROBE cleanly', async () => {

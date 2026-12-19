@@ -64,6 +64,17 @@ describe("state-machine", () => {
     expect(canTransition("HELD", "PROTECTED")).toBe(true);
   });
 
+  it.each([
+    ["PROTECTED", "VERIFYING"],
+    ["HELD", "PR_PENDING"],
+    ["HELD", "READY_FOR_REVIEW"],
+    ["HELD", "MERGED_PENDING_MAIN"],
+    ["INFRA_FAILED", "READY_FOR_REVIEW"],
+    ["INFRA_FAILED", "MERGED_PENDING_MAIN"],
+  ] as const)("rejects the forward jump %s -> %s", (from, to) => {
+    expect(() => assertTransition(from, to)).toThrow(InvalidTransitionError);
+  });
+
   it("rejects out-of-order transitions with typed error", () => {
     expect(canTransition("DISCOVERED", "REFACTORING")).toBe(false);
     expect(canTransition("TESTING", "PR_PENDING")).toBe(false);
