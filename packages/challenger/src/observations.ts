@@ -9,7 +9,7 @@ const { deserialize, serialize } = require('node:v8');
 const { readFileSync } = require('node:fs');
 const vm = require('node:vm');
 const task = deserialize(readFileSync(0));
-const ctx = vm.createContext({}, { codeGeneration: { strings: false, wasm: false } });
+const ctx = vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } });
 function observe(value, seen = new Set()) {
   if (value === null || ['boolean', 'string', 'undefined', 'number', 'bigint'].includes(typeof value)) return ['primitive', value];
   if (typeof value !== 'object' || seen.has(value) || seen.size > 128) throw Error('unsupported');
@@ -28,7 +28,7 @@ function observe(value, seen = new Set()) {
 }
 (async () => {
   // Deserialize inputs into the target realm without passing host object/function references to it.
-  vm.runInContext('const exports = {}; const __decodeM4 = (wire) => {' +
+  vm.runInContext((task.moduleGraph ? '' : 'const exports = {}; ') + 'const __decodeM4 = (wire) => {' +
     'const [tag, val, entries] = wire;' +
     'if (tag === "number") return Number(val); if (tag === "bigint") return BigInt(val);' +
     'if (tag === "date") return new Date(Number(val)); if (tag === "undefined") return undefined;' +
@@ -38,18 +38,25 @@ function observe(value, seen = new Set()) {
   const entry = 'exports[' + JSON.stringify(task.symbol) + ']';
   if (!vm.runInContext('typeof ' + entry + ' === "function"', ctx)) throw Error('missing symbol');
   const outputs = [];
+  const checkImports = () => {
+    if (task.moduleGraph && vm.runInContext('__deniedM55()', ctx)) throw Error('Unsupported import');
+  };
   for (const input of task.inputs) {
     let value;
     const encoded = JSON.stringify(input);
-    try { value = await vm.runInContext(entry + '(__decodeM4(' + encoded + '))', ctx); }
+    const spread = task.callStyle === 'spread' ? '...' : '';
+    try { value = await vm.runInContext(entry + '(' + spread + '__decodeM4(' + encoded + '))', ctx); }
     catch (error) {
+      checkImports();
       if (/Error\]$/.test(Object.prototype.toString.call(error)) && typeof error.message === 'string') {
         outputs.push(['throw', error.constructor.name, error.name, error.message]);
       } else outputs.push(['throw-value', observe(error)]);
       continue;
     }
+    checkImports();
     outputs.push(['return', observe(value)]);
   }
+  checkImports();
   process.stdout.write(serialize(outputs));
 })().catch(() => { process.exitCode = 2; });
 `;
@@ -91,19 +98,22 @@ export interface ExecutionEnvironment { timezone: 'UTC'; locale: 'C.UTF-8'; isol
 export const environmentDigest = (env: ExecutionEnvironment) => sealedDigest(['node-v1', process.version, process.platform,
   process.arch, ts.version, env.timezone, env.locale, env.isolation]);
 
-export function compileSubject(source: string): string {
-  const result = ts.transpileModule(source, { fileName: 'subject.ts', reportDiagnostics: true,
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } });
+export function compileSubject(source: string, fileName = 'subject.ts'): string {
+  const result = ts.transpileModule(source, { fileName, reportDiagnostics: true,
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React } });
   if (result.diagnostics?.some(item => item.category === ts.DiagnosticCategory.Error)) throw new Error('SUBJECT_COMPILE');
   return result.outputText;
 }
 
+export type CallStyle = 'single' | 'spread';
+
 export async function observeBatch(code: string, symbol: string, inputs: readonly unknown[], env: ExecutionEnvironment,
-  timeout: number): Promise<readonly unknown[]> {
+  timeout: number, callStyle: CallStyle = 'single', moduleGraph = false): Promise<readonly unknown[]> {
   if (!inputs.length || inputs.length > 8 || !Number.isSafeInteger(timeout) || timeout < 1 || timeout > 120_000 ||
       env.timezone !== 'UTC' || env.locale !== 'C.UTF-8' || !['linux', 'local-fixture'].includes(env.isolation) ||
-      !/^[\w$]+$/.test(symbol)) throw new Error('UNSUPPORTED_EXECUTION');
-  const task = serialize({ code, symbol, inputs: inputs.map(input => encode(input, new Set(), new Set())) });
+      !/^[\w$]+$/.test(symbol) || (callStyle !== 'single' && callStyle !== 'spread') ||
+      (callStyle === 'spread' && !inputs.every(Array.isArray))) throw new Error('UNSUPPORTED_EXECUTION');
+  const task = serialize({ code, symbol, callStyle, moduleGraph, inputs: inputs.map(input => encode(input, new Set(), new Set())) });
   if (task.length > 1_048_576) throw new Error('EXECUTION_INPUT_LIMIT');
   const args = ['--max-old-space-size=96', '-e', child];
   const sandboxed = env.isolation === 'linux';

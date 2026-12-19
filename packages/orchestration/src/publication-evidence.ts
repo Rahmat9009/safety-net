@@ -31,7 +31,7 @@ export function historyProbesMatch(prover: ProverArtifact, probes: readonly Omit
 }
 
 export type ChallengeInputs = Pick<DifferentialOptions, 'revision' | 'environment' | 'requiredHistory' |
-  'comparatorVersion' | 'batchTimeoutMs' | 'shrinkVersion'> & { publicProbes: DifferentialOptions['probes'] };
+  'comparatorVersion' | 'batchTimeoutMs' | 'shrinkVersion' | 'callStyle' | 'entryPath' | 'files'> & { publicProbes: DifferentialOptions['probes'] };
 
 export interface AcceptedRepair {
   schemaVersion: 1; state: 'PR_PENDING'; caseId: string; revision: string; deadline: number;

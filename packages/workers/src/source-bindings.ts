@@ -25,16 +25,16 @@ export function exportedFunction(file: ts.SourceFile, name: string) {
   return matches.length === 1 ? matches[0] : undefined;
 }
 
-export function referencedPrivateInitializer(file: ts.SourceFile, body: ts.Block, start: number, end: number) {
+export function referencedPrivateInitializers(file: ts.SourceFile, body: ts.Block): ReadonlySet<ts.Expression> {
+  const initializers = new Set<ts.Expression>();
   const checker = localChecker(file);
   const module = checker.getSymbolAtLocation(file);
-  if (!module) return undefined;
+  if (!module) return initializers;
   const exported = new Set(checker.getExportsOfModule(module).map(symbol =>
     symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol));
   const visited = new Set<ts.Block>();
-  let initializer: ts.Expression | undefined;
   function visit(node: ts.Node): void {
-    if (initializer || ts.isTypeNode(node)) return;
+    if (ts.isTypeNode(node)) return;
     if (ts.isBlock(node)) {
       if (visited.has(node)) return;
       visited.add(node);
@@ -47,8 +47,8 @@ export function referencedPrivateInitializer(file: ts.SourceFile, body: ts.Block
       if (declaration && ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name) &&
           ts.isVariableDeclarationList(declaration.parent) && (declaration.parent.flags & ts.NodeFlags.Const) &&
           ts.isVariableStatement(declaration.parent.parent) && declaration.parent.parent.parent === file &&
-          symbol && !exported.has(symbol) && containsSpan(declaration, start, end)) {
-        initializer = declaration.initializer;
+          symbol && !exported.has(symbol) && declaration.initializer) {
+        initializers.add(declaration.initializer);
       }
       if (declaration && ts.isFunctionDeclaration(declaration) && declaration.parent === file && declaration.body &&
           ts.isCallExpression(parent) && parent.expression === node) visit(declaration.body);
@@ -56,7 +56,11 @@ export function referencedPrivateInitializer(file: ts.SourceFile, body: ts.Block
     ts.forEachChild(node, visit);
   }
   visit(body);
-  return initializer;
+  return initializers;
+}
+
+export function referencedPrivateInitializer(file: ts.SourceFile, body: ts.Block, start: number, end: number) {
+  return [...referencedPrivateInitializers(file, body)].find(initializer => containsSpan(initializer.parent, start, end));
 }
 
 export function matchingInitializer(file: ts.SourceFile, original: ts.Expression) {

@@ -1,4 +1,5 @@
 import ts from 'typescript';
+import { exportedFunction, referencedPrivateInitializers } from '../../workers/src/source-bindings.js';
 import type { SuiteRun } from '../../mutation/src/prover.js';
 import type { PublicationTree } from './publication-tree.js';
 
@@ -39,38 +40,84 @@ export function engineeringGate(evidence: EngineeringEvidence, context: {
   return undefined;
 }
 
-export interface FaultMapping {
+const operators = ['<', '<=', '>', '>=', '===', '!=='] as const;
+type Operator = typeof operators[number];
+type OperatorMapping = { operator: Operator; replacement: Operator };
+interface FaultReceipt {
   originalFaultId: string;
-  threshold: number;
-  operator: '<' | '<=' | '>' | '>=' | '===' | '!==';
-  replacement: '<' | '<=' | '>' | '>=' | '===' | '!==';
   testId: string;
   assertionId: string;
   expected: string;
   actual: string;
 }
 
-/** Map a frozen logical threshold, not a Stryker ID or a stale source offset. Ambiguity is a hold. */
-export function mapCandidateFault(source: string, symbol: string, helper: string | undefined, fault: FaultMapping) {
-  if (fault.operator === fault.replacement || !Number.isFinite(fault.threshold) || fault.expected === fault.actual) return undefined;
-  const file = ts.createSourceFile('candidate.ts', source, ts.ScriptTarget.Latest, true);
-  const spans: { start: number; end: number }[] = [];
-  for (const node of file.statements) {
-    if (!ts.isFunctionDeclaration(node) || !node.body || !node.name || ![symbol, helper].includes(node.name.text)) continue;
-    function visit(child: ts.Node) {
-      if (ts.isBinaryExpression(child) && ts.isIdentifier(child.left) && child.operatorToken.getText(file) === fault.operator) {
-        const right = child.right;
-        const value = ts.isNumericLiteral(right) ? Number(right.text) :
-          ts.isPrefixUnaryExpression(right) && right.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(right.operand)
-            ? -Number(right.operand.text) : undefined;
-        if (value === fault.threshold) spans.push({ start: child.operatorToken.getStart(file), end: child.operatorToken.end });
-      }
-      ts.forEachChild(child, visit);
-    }
-    visit(node.body);
+export type FaultMapping = FaultReceipt & (
+  | (OperatorMapping & { kind?: undefined; threshold: number })
+  | (OperatorMapping & { kind: 'binary-comparison'; leftIdentifier: string; rightIdentifier: string; threshold?: number })
+  | { kind: 'regex-literal'; originalRegex: string; replacementRegex: string; threshold?: number; operator?: Operator; replacement?: Operator }
+);
+
+function numericThreshold(node: ts.Expression) {
+  if (ts.isNumericLiteral(node)) return Number(node.text);
+  if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(node.operand)) {
+    return -Number(node.operand.text);
   }
-  const span = spans.length === 1 ? spans[0] : undefined;
-  return span ? source.slice(0, span.start) + fault.replacement + source.slice(span.end) : undefined;
+  return undefined;
+}
+
+function isRegexLiteral(text: string) {
+  const file = ts.createSourceFile('literal.ts', `const literal = ${text};`, ts.ScriptTarget.Latest, true);
+  const [statement] = file.statements;
+  const initializer = statement && ts.isVariableStatement(statement) && statement.declarationList.declarations[0]?.initializer;
+  if (!initializer || !ts.isRegularExpressionLiteral(initializer) || initializer.getText(file) !== text) return false;
+  const end = text.lastIndexOf('/');
+  if (end <= 0) return false;
+  try { new RegExp(text.slice(1, end), text.slice(end + 1)); return true; } catch { return false; }
+}
+
+function regexMatches(file: ts.SourceFile, symbol: string, fault: Extract<FaultMapping, { kind: 'regex-literal' }>) {
+  const entry = exportedFunction(file, symbol);
+  if (!entry || fault.originalRegex === fault.replacementRegex || !isRegexLiteral(fault.replacementRegex)) return [];
+  const matches: ts.Node[] = [];
+  function visit(node: ts.Node) {
+    if (ts.isRegularExpressionLiteral(node) && node.getText(file) === fault.originalRegex) matches.push(node);
+    ts.forEachChild(node, visit);
+  }
+  for (const initializer of referencedPrivateInitializers(file, entry.body)) visit(initializer);
+  return matches;
+}
+
+function comparisonMatches(file: ts.SourceFile, symbol: string, helper: string | undefined,
+  fault: Exclude<FaultMapping, { kind: 'regex-literal' }>) {
+  if (!operators.includes(fault.operator) || !operators.includes(fault.replacement) || fault.operator === fault.replacement ||
+      (fault.kind === undefined && !Number.isFinite(fault.threshold))) return [];
+  const entry = fault.kind === 'binary-comparison' ? exportedFunction(file, symbol) : undefined;
+  if (fault.kind === 'binary-comparison' && !entry) return [];
+  const matches: ts.Node[] = [];
+  function visit(child: ts.Node) {
+    if (ts.isBinaryExpression(child) && ts.isIdentifier(child.left) && child.operatorToken.getText(file) === fault.operator) {
+      const right = child.right;
+      if (fault.kind === 'binary-comparison'
+        ? child.left.text === fault.leftIdentifier && ts.isIdentifier(right) && right.text === fault.rightIdentifier
+        : numericThreshold(right) === fault.threshold) matches.push(child.operatorToken);
+    }
+    ts.forEachChild(child, visit);
+  }
+  for (const node of file.statements) {
+    if (ts.isFunctionDeclaration(node) && node.body && node.name &&
+        (node === entry || node.name.text === helper || (fault.kind === undefined && node.name.text === symbol))) visit(node.body);
+  }
+  return matches;
+}
+
+/** Map a frozen logical fault, not a Stryker ID or stale source offset. Ambiguity is a hold. */
+export function mapCandidateFault(source: string, symbol: string, helper: string | undefined, fault: FaultMapping) {
+  if (fault.expected === fault.actual) return undefined;
+  const file = ts.createSourceFile('candidate.ts', source, ts.ScriptTarget.Latest, true);
+  const matches = fault.kind === 'regex-literal' ? regexMatches(file, symbol, fault) : comparisonMatches(file, symbol, helper, fault);
+  const match = matches.length === 1 ? matches[0] : undefined;
+  const replacement = fault.kind === 'regex-literal' ? fault.replacementRegex : fault.replacement;
+  return match ? source.slice(0, match.getStart(file)) + replacement + source.slice(match.end) : undefined;
 }
 
 export interface FaultObservation {
