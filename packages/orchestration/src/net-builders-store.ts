@@ -21,6 +21,9 @@ export class NetBuildersStore {
     } finally { closeSync(fd); }
     this.db = new DatabaseSync(path);
     this.db.exec(`PRAGMA busy_timeout = 5000;
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = FULL;
+      PRAGMA foreign_keys = ON;
       CREATE TABLE IF NOT EXISTS m3_private_plans (id TEXT PRIMARY KEY, payload BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS m3_writer_receipts (id TEXT PRIMARY KEY, payload TEXT);
       CREATE TABLE IF NOT EXISTS m3_source_permissions (id TEXT PRIMARY KEY, payload TEXT NOT NULL, consumed INTEGER);

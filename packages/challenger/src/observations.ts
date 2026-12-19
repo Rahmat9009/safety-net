@@ -100,7 +100,7 @@ export function compileSubject(source: string): string {
 
 export async function observeBatch(code: string, symbol: string, inputs: readonly unknown[], env: ExecutionEnvironment,
   timeout: number): Promise<readonly unknown[]> {
-  if (!inputs.length || inputs.length > 8 || !Number.isSafeInteger(timeout) || timeout < 1 || timeout > 60_000 ||
+  if (!inputs.length || inputs.length > 8 || !Number.isSafeInteger(timeout) || timeout < 1 || timeout > 120_000 ||
       env.timezone !== 'UTC' || env.locale !== 'C.UTF-8' || !['linux', 'local-fixture'].includes(env.isolation) ||
       !/^[\w$]+$/.test(symbol)) throw new Error('UNSUPPORTED_EXECUTION');
   const task = serialize({ code, symbol, inputs: inputs.map(input => encode(input, new Set(), new Set())) });

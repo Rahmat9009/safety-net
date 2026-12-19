@@ -21,7 +21,7 @@ export function validateTestEdit(original: string, candidate: string, publicModu
   // Preserve exact original bytes, including directives and hooks. No edits before the append point.
   if (!candidate.startsWith(original) || old.statements.some((node, i) => !next.statements[i] ||
     print(node, old) !== print(next.statements[i]!, next))) deny('EXISTING_TEST_CHANGED');
-  if (/@(?:vitest|jest|ts-|tslint|eslint)|(?:istanbul|v8)\s+ignore/i.test(candidate.slice(original.length))) {
+  if (/@(?:vitest|jest|ts-|tslint|eslint)|\b(?:istanbul|v8|c8)\s+ignore\b|\bbiome-ignore\b/i.test(candidate.slice(original.length))) {
     deny('UNSUPPORTED_DIRECTIVE');
   }
   const added = next.statements.slice(old.statements.length);
@@ -64,6 +64,16 @@ export function validateTestEdit(original: string, candidate: string, publicModu
     if (print(actual, next) === print(expected, next)) deny('SELF_COMPARISON');
     if (!literal(expected) || !publicExpression(actual)) deny('UNSUPPORTED_ASSERTION');
   }
+  const existingNames = new Set<string>();
+  function collectTestNames(node: ts.Node): void {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+      const callee = vitest.get(node.expression.text) ?? node.expression.text;
+      const name = node.arguments[0];
+      if ((callee === 'test' || callee === 'it') && name && ts.isStringLiteralLike(name)) existingNames.add(name.text);
+    }
+    ts.forEachChild(node, collectTestNames);
+  }
+  collectTestNames(old);
   const names: string[] = [];
   for (const statement of added) {
     if (identifiers(statement, node => /stryker|activeMutant/i.test(node.text))) deny('MUTATION_AWARE');
@@ -82,9 +92,10 @@ export function validateTestEdit(original: string, candidate: string, publicModu
         assertion(line.expression);
       }
     } else assertion(callback.body);
+    if (existingNames.has(name.text)) deny('DUPLICATE_TEST');
+    existingNames.add(name.text);
     names.push(name.text);
   }
-  if (new Set(names).size !== names.length) deny('DUPLICATE_TEST');
   return names;
 }
 

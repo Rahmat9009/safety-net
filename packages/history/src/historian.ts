@@ -183,6 +183,9 @@ export async function searchHistory(input: SearchHistoryInput): Promise<HistoryR
 }
 
 function computeRecordDigest(record: Omit<HistoryRecord, 'digest'>): string {
-  const canonicalString = JSON.stringify(record, Object.keys(record).sort((a, b) => a.localeCompare(b, 'en')));
+  const canonicalString = JSON.stringify(record, (_key, value: unknown) => {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b, 'en')));
+  });
   return createHash('sha256').update(canonicalString).digest('hex');
 }
