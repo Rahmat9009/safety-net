@@ -119,7 +119,7 @@ export function validateTestEdit(original: string, candidate: string, publicModu
           assertion(line.expression, locals);
           assertions++;
         } else if (ts.isVariableStatement(line) && !line.modifiers?.length &&
-          (line.declarationList.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const &&
+          line.declarationList.getFirstToken(next)?.kind === ts.SyntaxKind.ConstKeyword &&
           line.declarationList.declarations.length === 1) {
           const [binding] = line.declarationList.declarations;
           if (!binding || !ts.isIdentifier(binding.name) || !binding.initializer || !publicCall(binding.initializer) ||
