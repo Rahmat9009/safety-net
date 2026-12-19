@@ -1,4 +1,4 @@
-import { caseMarker, hashIdentity, verificationCheckName, type CheckRun, type CiRun, type PullSummary,
+import { hashIdentity, isCasePull, verificationCheckName, type CheckRun, type CiRun, type PullSummary,
   type ScanArtifact, type SonarGate, type SonarIssue } from '@safety-net/integrations';
 import type { GatekeeperPolicy, GatekeeperResult, Rework, ReviewRecord, ScanBinding, VerifiedCandidate } from './gatekeeper-types.js';
 
@@ -7,9 +7,8 @@ export class GatekeeperStop extends Error {
 }
 
 export function matchingPull(pr: PullSummary, record: ReviewRecord) {
-  const { candidate, branch } = record;
-  return pr.head.ref === branch && pr.head.repo?.full_name.toLowerCase() === candidate.repo && pr.base.ref === 'main' &&
-    pr.base.repo?.full_name.toLowerCase() === candidate.repo && pr.body?.split('\n').some(line => line.trim() === caseMarker(candidate.caseId));
+  const { candidate } = record;
+  return pr.head.ref === record.branch && isCasePull(pr, candidate.repo, candidate.caseId);
 }
 
 export function validateRun(run: CiRun, record: ReviewRecord) {
@@ -42,10 +41,8 @@ export function checkFor(checks: CheckRun[], head: string, provider: GatekeeperP
   const named = checks.filter(check => check.name === provider.name && check.head_sha === head);
   const trusted = named.filter(check => check.app?.id === provider.appId && check.app.slug === provider.slug);
   if (named.length && !trusted.length) throw new GatekeeperStop('UNEXPECTED_CHECK_PROVIDER');
-  if (externalId !== undefined) {
-    const matching = trusted.filter(check => check.external_id === externalId);
-    if (matching.length > 1) throw new GatekeeperStop('AMBIGUOUS_VERIFICATION_CHECK');
-    return matching[0];
+  if (externalId !== undefined && trusted.filter(check => check.external_id === externalId).length > 1) {
+    throw new GatekeeperStop('AMBIGUOUS_VERIFICATION_CHECK');
   }
   return trusted.reduce<CheckRun | undefined>((latest, check) => !latest || latest.id < check.id ? check : latest, undefined);
 }
@@ -57,7 +54,7 @@ export function controllerProvider(policy: GatekeeperPolicy) {
 export function verificationId(record: ReviewRecord, scan: ScanBinding, analysisId: string) {
   return effectId(record, 'PUBLISH_CHECK', scan.pr, scan.baseSha, scan.headSha, scan.testedTree, scan.runId, scan.attempt,
     scan.sonarCheck.appId, scan.scanner.ceTaskId, analysisId, record.candidate.prover, record.candidate.challenger,
-    record.policy.verificationApp.appId);
+    record.policy.verificationApp.appId, ...(record.checkGeneration ? [record.checkGeneration] : []));
 }
 
 export function checkPassed(check: CheckRun | undefined) { return check?.status === 'completed' && check.conclusion === 'success'; }
@@ -70,13 +67,23 @@ export function failureRoutes(gate: SonarGate, issues: SonarIssue[], candidate: 
   const metrics = gate.conditions.filter(condition => condition.status === 'ERROR').map(condition => condition.metricKey);
   const tests = metrics.filter(metric => /^(?:new_)?(?:coverage|(?:line|branch)_coverage|(?:lines|conditions)_to_cover|uncovered_(?:lines|conditions)|test(?:s|_[a-z_]+))$/.test(metric));
   const production = metrics.filter(metric => /^(?:new_)?(?:(?:reliability|security|maintainability|sqale)_rating|(?:bugs|vulnerabilities|code_smells|violations))$/.test(metric));
-  const findings: Rework['findings'] = issues.filter(issue => issue.project === candidate.project &&
-    issue.component === `${candidate.project}:${candidate.sourcePath}` && /^[a-zA-Z0-9_.-]+:[a-zA-Z0-9_.-]+$/.test(issue.rule))
-    .slice(0, 16).map(issue => ({ rule: issue.rule, file: candidate.sourcePath,
-      ...(issue.line === undefined ? {} : { line: issue.line }) }));
+  const { project, sourcePath, testPath } = candidate;
+  if (!testPath || testPath === sourcePath || metrics.length !== tests.length + production.length || issues.length > 16) return [];
+  const sourceFindings: Rework['findings'] = [];
+  const testFindings: Rework['findings'] = [];
+  const prefix = `${project}:`;
+  for (const issue of issues) {
+    if (issue.project !== project || !issue.component.startsWith(prefix) || !/^[a-zA-Z0-9_.-]+:[a-zA-Z0-9_.-]+$/.test(issue.rule)) return [];
+    const file = issue.component.slice(prefix.length);
+    const findings = file === sourcePath ? sourceFindings : file === testPath ? testFindings : undefined;
+    if (!findings) return [];
+    findings.push({ rule: issue.rule, file, ...(issue.line === undefined ? {} : { line: issue.line }) });
+  }
+  if (production.length && !issues.length) return [];
   const routes: Rework[] = [];
-  if (tests.length) routes.push({ role: 'Net Builder', reason: 'COVERAGE_OR_TESTS', metrics: tests, findings: [] });
-  if (findings.length || production.length) routes.push({ role: 'Fixer', reason: 'PRODUCTION_RULE', metrics: production, findings });
+  if (tests.length || testFindings.length) routes.push({ role: 'Net Builder', reason: 'COVERAGE_OR_TESTS',
+    requiresOriginalSourceProof: true, metrics: sourceFindings.length ? tests : [...tests, ...production], findings: testFindings });
+  if (sourceFindings.length) routes.push({ role: 'Fixer', reason: 'PRODUCTION_RULE', metrics: production, findings: sourceFindings });
   return routes;
 }
 

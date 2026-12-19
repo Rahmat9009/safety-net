@@ -1,4 +1,4 @@
-import type { CiRun, GitHubPort, SonarPort } from '@safety-net/integrations';
+import type { CiRun, GitHubPort, MainRead, SonarPort } from '@safety-net/integrations';
 import { GatekeeperStop, validateRun } from './gatekeeper-policy.js';
 import type { ApprovalReceipt, GatekeeperPolicy, ReviewRecord } from './gatekeeper-types.js';
 
@@ -39,17 +39,20 @@ export async function assertMergeAttempt(github: GitHubPort, record: ReviewRecor
   if (!green(original)) throw new GatekeeperStop('APPROVED_CI_ATTEMPT_NOT_GREEN');
 }
 
-export async function onlyMatchingMain(github: GitHubPort, sonar: SonarPort, sha: string, expectedAnalysis?: string) {
-  // Sample GitHub first before issue reads and last after them.
-  const before = expectedAnalysis === undefined;
-  if (before && await github.branchHead('main') !== sha) throw new GatekeeperStop('MAIN_TIP_NOT_MERGE', 'WAIT');
-  const analysis = await sonar.latestMainAnalysis();
-  if (!before && await github.branchHead('main') !== sha) throw new GatekeeperStop('MAIN_TIP_CHANGED', 'WAIT');
-  if (before && analysis?.revision !== sha) throw new GatekeeperStop('MAIN_ANALYSIS_MISSING', 'WAIT');
-  if (!analysis || analysis.revision !== sha || (!before && analysis.key !== expectedAnalysis)) {
-    throw new GatekeeperStop('MAIN_ANALYSIS_CHANGED');
+export async function confirmMainSnapshot<T>(github: GitHubPort, sonar: SonarPort, policy: GatekeeperPolicy, sha: string,
+  read: MainRead<T>) {
+  if (await github.branchHead('main') !== sha) throw new GatekeeperStop('MAIN_TIP_NOT_MERGE', 'WAIT');
+  const snapshot = await sonar.readMainSnapshot<T>(sha, async (analysis, search) => {
+    const result = await read(analysis, search);
+    await assertMainCi(github, policy, sha);
+    return result;
+  });
+  if (snapshot.status === 'STABLE') {
+    if (await github.branchHead('main') !== sha) throw new GatekeeperStop('MAIN_TIP_CHANGED', 'WAIT');
+    return snapshot.value;
   }
-  return analysis;
+  if (snapshot.status === 'MISSING') throw new GatekeeperStop('MAIN_ANALYSIS_MISSING', 'WAIT');
+  throw new GatekeeperStop('MAIN_ANALYSIS_CHANGED');
 }
 
 export async function assertMainCi(github: GitHubPort, policy: GatekeeperPolicy, sha: string) {

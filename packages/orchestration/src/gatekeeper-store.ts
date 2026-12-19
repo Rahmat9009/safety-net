@@ -1,7 +1,8 @@
 import { constants, closeSync, fchmodSync, fstatSync, openSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { assertTransition } from '@safety-net/domain';
-import { hashIdentity, RemoteError } from '@safety-net/integrations';
+import { hashIdentity, RemoteError, type VerificationTarget } from '@safety-net/integrations';
+import { verificationId } from './gatekeeper-policy.js';
 import { reviewRecord, type ApprovalReceipt, type ReviewRecord } from './gatekeeper-types.js';
 
 export interface StoredReview { version: number; value: ReviewRecord }
@@ -30,6 +31,8 @@ export class GatekeeperStore {
       CREATE TABLE IF NOT EXISTS m5_effect (id TEXT PRIMARY KEY, kind TEXT NOT NULL, digest TEXT NOT NULL,
         intent_at INTEGER NOT NULL, attempt INTEGER NOT NULL DEFAULT 1, remote_id TEXT, resolved_at INTEGER, reconciled INTEGER,
         retry_at INTEGER);
+      CREATE TABLE IF NOT EXISTS m5_check_withdrawal (external_id TEXT PRIMARY KEY, case_id TEXT NOT NULL,
+        target TEXT NOT NULL, intent_at INTEGER NOT NULL, retry_at INTEGER NOT NULL, resolved_at INTEGER);
       CREATE TABLE IF NOT EXISTS m4_revocations (id TEXT PRIMARY KEY, at INTEGER NOT NULL);
       COMMIT;`);
   }
@@ -80,7 +83,8 @@ export class GatekeeperStore {
     reason: string, now: number) {
     return this.transaction(() => {
       this.assertCurrent(prior);
-      return this.update(prior, { ...prior.value, ...patch }, reason, now);
+      const current = prior.value.state !== 'CLOSED_UNMERGED' && patch.state === 'CLOSED_UNMERGED' ? this.retireCheck(prior.value, now) : prior.value;
+      return this.update(prior, { ...current, ...patch }, reason, now);
     });
   }
 
@@ -88,16 +92,67 @@ export class GatekeeperStore {
     return this.save(prior, { state: 'MERGED_PENDING_MAIN', mergeSha, approval }, 'OWNER_MERGED_EXACT_HEAD', now);
   }
 
-  resetScan(prior: StoredReview, now: number) {
-    const next = { ...prior.value, state: 'PR_PENDING' as const };
-    delete next.scan;
-    delete next.gate;
+  // Called inside the same transaction that withdraws local readiness or replaces the scan/head.
+  private retireCheck(record: ReviewRecord, now: number, retryAt = now): ReviewRecord {
+    const { candidate, scan, gate } = record;
+    if (!scan || !gate) return record;
+    const externalId = verificationId(record, scan, gate.analysisId);
+    const effect = this.db.prepare('SELECT remote_id, retry_at FROM m5_effect WHERE id = ?').get(externalId);
+    const remoteId = effect?.['remote_id'];
+    const checkId = record.verificationCheckId ?? (typeof remoteId === 'string' ? Number(remoteId) : undefined);
+    if (checkId === undefined && effect?.['retry_at'] !== null) return record;
+    const target: VerificationTarget = { head: candidate.headSha, externalId, ...record.policy.verificationApp, checkId };
+    this.db.prepare('INSERT OR IGNORE INTO m5_check_withdrawal VALUES (?, ?, ?, ?, ?, NULL)')
+      .run(externalId, candidate.caseId, JSON.stringify(target), now, retryAt);
+    const next = { ...record, checkGeneration: (record.checkGeneration ?? 0) + 1 };
     delete next.sonarCheckId;
     delete next.verificationCheckId;
+    return next;
+  }
+
+  withdraw(prior: StoredReview, reason: string, now: number, retryAt = now) {
     return this.transaction(() => {
       this.assertCurrent(prior);
+      return this.update(prior, { ...this.retireCheck(prior.value, now, retryAt), state: 'PR_PENDING' }, reason, now);
+    });
+  }
+
+  recordRework(prior: StoredReview, testProofRequired: boolean, now: number) {
+    return this.transaction(() => {
+      this.assertCurrent(prior);
+      const current = this.retireCheck(prior.value, now);
+      if (current === prior.value && current.state === 'PR_PENDING' && (!testProofRequired || current.testReworkRequired)) return prior;
+      return this.update(prior, { ...current, state: 'PR_PENDING', ...(testProofRequired ? { testReworkRequired: true } : {}) }, 'SONAR_REWORK', now);
+    });
+  }
+
+  resetScan(prior: StoredReview, now: number) {
+    return this.transaction(() => {
+      this.assertCurrent(prior);
+      const next = { ...this.retireCheck(prior.value, now), state: 'PR_PENDING' as const };
+      delete next.scan;
+      delete next.gate;
       return this.update(prior, next, 'CI_ATTEMPT_SUPERSEDED', now);
     });
+  }
+
+  pendingWithdrawals(caseId: string) {
+    return this.db.prepare(`SELECT target, retry_at FROM m5_check_withdrawal WHERE case_id = ? AND resolved_at IS NULL
+      ORDER BY intent_at, external_id`).all(caseId) as { target: string; retry_at: number }[];
+  }
+
+  deferWithdrawal(id: string, retryAt: number) {
+    this.db.prepare('UPDATE m5_check_withdrawal SET retry_at = MAX(retry_at, ?) WHERE external_id = ? AND resolved_at IS NULL')
+      .run(retryAt, id);
+  }
+
+  settleWithdrawal(id: string, now: number) {
+    this.db.prepare('UPDATE m5_check_withdrawal SET resolved_at = ? WHERE external_id = ? AND resolved_at IS NULL').run(now, id);
+  }
+
+  superseded(caseId: string, id: string | null | undefined) {
+    return typeof id === 'string' && Boolean(this.db.prepare(`SELECT 1 FROM m5_check_withdrawal
+      WHERE external_id = ? AND case_id = ? AND resolved_at IS NOT NULL`).get(id, caseId));
   }
 
   assertCurrent(prior: StoredReview) {
@@ -109,7 +164,7 @@ export class GatekeeperStore {
     if (prior.value.invalidatedAt !== undefined) return prior;
     this.db.prepare('INSERT OR IGNORE INTO m4_revocations (id, at) VALUES (?, ?)').run(prior.value.candidate.permissionId, now);
     const state = prior.value.state === 'READY_FOR_REVIEW' ? 'PR_PENDING' : prior.value.state;
-    return this.update(prior, { ...prior.value, state, invalidatedAt: now }, reason, now);
+    return this.update(prior, { ...this.retireCheck(prior.value, now), state, invalidatedAt: now }, reason, now);
   }
 
   invalidate(prior: StoredReview, reason: string, now: number) {

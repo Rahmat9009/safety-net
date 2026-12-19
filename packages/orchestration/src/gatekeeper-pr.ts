@@ -1,7 +1,8 @@
-import { branchForCase, RemoteError, renderReview, type GitHubPort, type PullRequest, type ReviewBody } from '@safety-net/integrations';
+import { branchForCase, evidenceDigest, RemoteError, renderReview, type GitHubPort, type PullRequest, type ReviewBody } from '@safety-net/integrations';
 import { effectId, GatekeeperStop, matchingPull } from './gatekeeper-policy.js';
 import type { GatekeeperStore, StoredReview } from './gatekeeper-store.js';
 import type { GatekeeperPolicy, ReviewRecord, VerifiedCandidate } from './gatekeeper-types.js';
+import { withdrawOnFailure } from './gatekeeper-withdrawal.js';
 
 export interface PullContext { github: GitHubPort; store: GatekeeperStore; now(): number }
 
@@ -14,7 +15,7 @@ async function lookup(ctx: PullContext, record: ReviewRecord): Promise<PullReque
   if (record.pr !== undefined && number !== record.pr) throw new GatekeeperStop('PR_RECEIPT_MISMATCH');
   if (!number) return undefined;
   const pr = await ctx.github.readPullRequest(number);
-  if (!matchingPull(pr, record)) throw new GatekeeperStop('PR_IDENTITY_CONFLICT');
+  if (pr.number !== number || !matchingPull(pr, record)) throw new GatekeeperStop('PR_IDENTITY_CONFLICT');
   return pr;
 }
 
@@ -22,27 +23,35 @@ function prReceipt(pr: PullRequest, record: ReviewRecord) {
   return { pr: pr.number, prUrl: `https://github.com/${record.candidate.repo}/pull/${pr.number}` };
 }
 
-export async function admit(ctx: PullContext, policy: GatekeeperPolicy, candidate: VerifiedCandidate) {
+export async function admit(ctx: PullContext, policy: GatekeeperPolicy, candidate: VerifiedCandidate, digest: string) {
   const current = ctx.store.current(candidate.caseId);
   if (current) {
     const previous = current.value.candidate;
     if (JSON.stringify(current.value.policy) !== JSON.stringify(policy) || previous.issueKey !== candidate.issueKey ||
-        previous.rule !== candidate.rule || previous.sourcePath !== candidate.sourcePath) throw new GatekeeperStop('CASE_BINDING_MISMATCH');
+        previous.rule !== candidate.rule || previous.sourcePath !== candidate.sourcePath ||
+        (previous.testPath && previous.testPath !== candidate.testPath)) throw new GatekeeperStop('CASE_BINDING_MISMATCH');
     if (previous.headSha === candidate.headSha) {
-      if (JSON.stringify(previous) !== JSON.stringify(candidate)) throw new GatekeeperStop('HEAD_BINDING_CONFLICT');
-      return current;
+      if (JSON.stringify(previous) !== JSON.stringify(candidate) || (current.value.evidenceDigest && current.value.evidenceDigest !== digest)) {
+        throw new GatekeeperStop('HEAD_BINDING_CONFLICT');
+      }
+      return current.value.state === 'PR_PENDING' && !current.value.evidenceDigest ?
+        ctx.store.save(current, { evidenceDigest: digest }, 'PR_EVIDENCE_BOUND', ctx.now()) : current;
     }
     if (current.value.state === 'CLOSED_UNMERGED') return current;
     if (!['PR_PENDING', 'READY_FOR_REVIEW'].includes(current.value.state)) throw new GatekeeperStop('CASE_ALREADY_MERGED');
     if (previous.permissionId === candidate.permissionId) throw new GatekeeperStop('STALE_SOURCE_PERMISSION');
+    if (current.value.testReworkRequired && previous.prover === candidate.prover) throw new GatekeeperStop('ORIGINAL_SOURCE_PROOF_REQUIRED');
     if (!current.value.pr) throw new GatekeeperStop('PR_RECONCILIATION_REQUIRED');
-    const live = await lookup(ctx, current.value);
-    if (!live) throw new GatekeeperStop('PR_RECEIPT_MISMATCH');
+    const live = await withdrawOnFailure(ctx, current, async () => {
+      const pr = await lookup(ctx, current.value);
+      if (!pr) throw new GatekeeperStop('PR_RECEIPT_MISMATCH');
+      if (pr.state === 'open' && await ctx.github.branchHead('main') !== candidate.baseSha) throw new GatekeeperStop('STALE_BASE');
+      return pr;
+    });
     if (live.state === 'closed') return closed(ctx, current, live);
-    if (await ctx.github.branchHead('main') !== candidate.baseSha) throw new GatekeeperStop('STALE_BASE');
   }
   const prev = current?.value;
-  return ctx.store.start(current, { schemaVersion: 1, candidate, policy, branch: branchForCase(candidate.caseId), state: 'PR_PENDING',
+  return ctx.store.start(current, { schemaVersion: 1, candidate, policy, branch: branchForCase(candidate.caseId), state: 'PR_PENDING', evidenceDigest: digest,
     ...(prev ? { previousHead: prev.candidate.headSha } : {}),
     ...(prev?.pr && prev.prUrl ? { pr: prev.pr, prUrl: prev.prUrl } : {}) }, ctx.now());
 }
@@ -76,7 +85,7 @@ export async function publishPull(ctx: PullContext, prior: StoredReview, title: 
   if (record.state !== 'PR_PENDING') return prior;
   if (record.invalidatedAt !== undefined) throw new GatekeeperStop('CERTIFICATE_INVALIDATED');
   const existing = await lookup(ctx, record);
-  const body = renderReview(candidate.caseId, review);
+  const body = renderReview(candidate.caseId, candidate.headSha, review);
   const id = effectId(record, 'CREATE_PR', branch, 'main');
   const payload = [candidate.repo, branch, 'main', candidate.caseId, candidate.baseSha, candidate.headSha, title, body];
   if (existing?.state === 'closed') {
@@ -102,11 +111,23 @@ export async function publishPull(ctx: PullContext, prior: StoredReview, title: 
   if (!existing && !claim?.created) throw new GatekeeperStop('PR_CREATE_OUTCOME_UNKNOWN');
   const pr = existing ? await ctx.github.readPullRequest(existing.number) : await ctx.store.dispatch(id, ctx.now,
     () => ctx.github.createPullRequest({ caseId: candidate.caseId, branch, baseSha: candidate.baseSha, headSha: candidate.headSha, title, review }));
-  if (!matchingPull(pr, record) || pr.head.sha !== candidate.headSha || pr.base.sha !== candidate.baseSha) {
+  if ((existing && pr.number !== existing.number) || !matchingPull(pr, record) ||
+      pr.head.sha !== candidate.headSha || pr.base.sha !== candidate.baseSha) {
     throw new GatekeeperStop('PR_CREATE_BINDING_MISMATCH');
   }
   if (claim) ctx.store.settle(id, String(pr.number), Boolean(existing), ctx.now());
   if (pr.state === 'closed') return closed(ctx, prior, pr);
+  if (evidenceDigest(pr.body ?? '') !== record.evidenceDigest) {
+    ctx.store.assertCurrent(prior);
+    const updated = await ctx.github.updatePullEvidence({ number: pr.number, caseId: candidate.caseId, baseSha: candidate.baseSha,
+      headSha: candidate.headSha, review });
+    if (updated.number !== pr.number || !matchingPull(updated, record) || updated.head.sha !== candidate.headSha ||
+        updated.base.sha !== candidate.baseSha || evidenceDigest(updated.body ?? '') !== record.evidenceDigest) {
+      throw new GatekeeperStop('PR_EVIDENCE_MISMATCH');
+    }
+    if (updated.state === 'closed') return closed(ctx, prior, updated);
+  }
+  ctx.store.assertCurrent(prior);
   if (record.pr === pr.number) return prior;
   return ctx.store.save(prior, prReceipt(pr, record), 'PR_BOUND', ctx.now());
 }
