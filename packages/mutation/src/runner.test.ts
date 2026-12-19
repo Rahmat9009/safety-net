@@ -1,8 +1,49 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, relative } from 'node:path';
-import { expect, it } from 'vitest';
-import { runStrykerWithHarness } from './runner.js';
+import { expect, it, vi } from 'vitest';
+import { buildIsolatedStrykerConfig, runStrykerWithHarness, type ExecFileFn } from './runner.js';
+
+const root = join(tmpdir(), 'safetynet-stryker-config');
+const harnessDir = join(root, 'harness');
+const targetDir = join(root, 'date-fns');
+const configPath = join(harnessDir, 'stryker.json');
+const configOptions = {
+  harnessDir, targetDir, safetyNetRoot: root,
+  mutateFiles: ['src/closestIndexTo/index.ts'],
+  tempDir: join(root, 'scratch'), jsonReportPath: join(root, 'mutations.json'),
+};
+
+it('writes the Stryker tempDirName key, not tempDir', () => {
+  const config = buildIsolatedStrykerConfig(configOptions);
+  expect.soft(config).toHaveProperty('tempDirName', configOptions.tempDir);
+  expect(config).not.toHaveProperty('tempDir');
+});
+
+it('forwards the Vitest config file for the date-fns target', () => {
+  const options = { ...configOptions, vitestConfigFile: 'vitest.config.ts' };
+  expect(buildIsolatedStrykerConfig(options)).toMatchObject({
+    testRunner: 'vitest', vitest: { configFile: options.vitestConfigFile },
+    mutate: configOptions.mutateFiles,
+  });
+});
+
+it('emits ignoreStatic: false to retain static mutants', () => {
+  const options = { ...configOptions, ignoreStatic: false };
+  expect(buildIsolatedStrykerConfig(options)).toHaveProperty('ignoreStatic', false);
+});
+
+it.each(['', '   ', 'invalid\0target'])('rejects an invalid config targetDir %j', targetDir => {
+  expect(() => buildIsolatedStrykerConfig({ ...configOptions, targetDir })).toThrow(/targetDir/i);
+});
+
+it('runs from targetDir while resolving Stryker only from the harness', async () => {
+  const exec = vi.fn<ExecFileFn>().mockResolvedValue({ stdout: 'report', stderr: '' });
+  const options = { harnessDir, targetDir, configPath, timeoutMs: 2_000, maxBuffer: 1_024 };
+  await expect(runStrykerWithHarness(options, exec)).resolves.toEqual({ success: true, stdout: 'report', stderr: '' });
+  expect(exec).toHaveBeenCalledExactlyOnceWith(join(harnessDir, 'node_modules', '.bin', 'stryker'),
+    ['run', configPath], { cwd: targetDir, timeout: 2_000, maxBuffer: 1_024 });
+});
 
 it('resolves the local runner and pins the helper PATH without invoking Stryker', async () => {
   const root = await mkdtemp(join(tmpdir(), 'safetynet-stryker-path-'));

@@ -11,6 +11,67 @@ const scope: TargetScope = { testPath: 'source.test.ts', contractId: 'label', de
   singleSmallEdit: true, baselineMs: 20, exclusions: [] };
 
 describe('Scout', () => {
+  it.each([
+    ['src/closestIndexTo/test.ts', true],
+    ['src/closestIndexTo/contest.ts', false],
+    ['src/closestIndexTo/index.ts', false],
+  ] as const)('classifies the date-fns test path %s', (testPath, accepted) => {
+    const result = rankInventory([{ ...issue, filePath: 'src/closestIndexTo/index.ts' }],
+      () => ({ sha, source }), () => ({ ...scope, testPath }));
+    if (accepted) {
+      expect(result.candidates).toMatchObject([{ scope: { testPath } }]);
+      expect(result.rejected).toEqual([]);
+    } else {
+      expect(result.candidates).toEqual([]);
+      expect(result.rejected).toMatchObject([{ state: 'OUT_OF_SCOPE' }]);
+    }
+  });
+
+  it.each([
+    {
+      symbol: 'closestIndexTo', fragment: 'isNaN(+date_)', accepted: true,
+      code: `export function closestIndexTo(dates: Date[]) {
+        let result: number | undefined;
+        dates.forEach((date, index) => {
+          const date_ = new Date(date);
+          if (isNaN(+date_)) result = NaN;
+          else if (result === undefined) result = index;
+        });
+        return result;
+      }`,
+    },
+    {
+      symbol: 'format', fragment: '/P+p+|P+|p+/g', accepted: true,
+      code: `const longFormattingTokensRegExp = /P+p+|P+|p+/g;
+        export function format(value: string) { return value.match(longFormattingTokensRegExp); }`,
+    },
+    {
+      symbol: 'parseISO', fragment: '/([Z+-].*)$/', accepted: true,
+      code: `const patterns = { timezone: /([Z+-].*)$/ };
+        function splitDateString(value: string) { return value.match(patterns.timezone); }
+        export function parseISO(value: string) { return splitDateString(value); }`,
+    },
+    {
+      symbol: 'format', fragment: '/P+p+|P+|p+/g', accepted: false,
+      code: `const longFormattingTokensRegExp = /P+p+|P+|p+/g;
+        function other(value: string) { return value.match(longFormattingTokensRegExp); }
+        export function format(value: string) { return value; }
+        export function formatOther(value: string) { return other(value); }`,
+    },
+  ])('maps $fragment to $symbol only when owned or referenced (accepted=$accepted)', ({ symbol, fragment, code, accepted }) => {
+    const start = code.indexOf(fragment);
+    const finding = { ...issue, filePath: `src/${symbol}/index.ts`, symbol, start, end: start + fragment.length,
+      sourceHash: digestText(code) };
+    // Keep an already supported test path so this isolates symbol mapping.
+    const result = rankInventory([finding], () => ({ sha, source: code }), () => scope);
+    if (accepted) {
+      expect(result.candidates).toMatchObject([finding]);
+      expect(result.rejected).toEqual([]);
+    } else {
+      expect(result.candidates).toEqual([]);
+      expect(result.rejected).toMatchObject([{ state: 'STALE' }]);
+    }
+  });
   it('A01: valid empty inventory produces zero cases without dispatch', async () => {
     const inventory = await readInventory(async () => ({ analysisId: 'a', issues: [], hasNext: false }));
     const classify = vi.fn(() => scope);

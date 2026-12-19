@@ -55,6 +55,43 @@ it.each(['v8 ignore next', 'c8 ignore next', 'istanbul ignore next', 'tslint:dis
   expect(() => validateSourceEdit(original, candidate, scope)).toThrow('ANALYZER_SUPPRESSION');
 });
 
+const privateBindingCases = [
+  {
+    symbol: 'format', fragment: '/P+p+|P+|p+/g', replacement: '/(?:P+p+|P+|p+)/g',
+    source: `const longFormattingTokensRegExp = /P+p+|P+|p+/g;
+export function format(value: string): RegExpMatchArray | null { return value.match(longFormattingTokensRegExp); }
+`,
+  },
+  {
+    symbol: 'parseISO', fragment: '/([Z+-].*)$/', replacement: '/([Z+-][^\\n]*)$/',
+    source: `const patterns = { timezone: /([Z+-].*)$/ };
+function splitDateString(value: string) { return value.match(patterns.timezone); }
+export function parseISO(value: string): RegExpMatchArray | null { return splitDateString(value); }
+`,
+  },
+].map(({ symbol, fragment, replacement, source }) => {
+  const original = `const unrelated = /x/;\n${source}`;
+  const start = original.indexOf(fragment);
+  return { symbol, original, revised: original.replace(fragment, replacement),
+    scope: { symbol, span: { start, end: start + fragment.length } } };
+});
+
+it.each(privateBindingCases)('allows a scoped private regex edit for $symbol', ({ original, revised, scope }) => {
+  expect(() => validateSourceEdit(original, revised, scope)).not.toThrow();
+});
+
+it.each(privateBindingCases)('locks other bindings, the exported body and signature for $symbol', ({ original, revised, scope }) => {
+  const signature = `export function ${scope.symbol}(value: string)`;
+  const body = revised.indexOf('{ return', revised.indexOf(signature));
+  for (const candidate of [
+    revised.replace('const unrelated = /x/', 'const unrelated = /y/'),
+    revised.replace(signature, `export function ${scope.symbol}(value: string, extra?: string)`),
+    `${revised.slice(0, body)}{ return null; }\n`,
+  ]) {
+    expect(() => validateSourceEdit(original, candidate, scope)).toThrow();
+  }
+});
+
 it('B06: admits only an explicitly authorized non-exported private helper', () => {
   const candidate = original.replace('return n < 5;', 'return helper(n);') + '\nfunction helper(n: number): boolean { return n < 5; }\n';
   expect(() => validateSourceEdit(original, candidate, scope)).toThrow();
