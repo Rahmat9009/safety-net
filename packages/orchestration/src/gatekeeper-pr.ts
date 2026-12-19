@@ -4,7 +4,7 @@ import type { GatekeeperStore, StoredReview } from './gatekeeper-store.js';
 import type { GatekeeperPolicy, ReviewRecord, VerifiedCandidate } from './gatekeeper-types.js';
 import { withdrawOnFailure } from './gatekeeper-withdrawal.js';
 
-export interface PullContext { github: GitHubPort; store: GatekeeperStore; now(): number }
+export interface PullContext { github: GitHubPort; store: GatekeeperStore; now(): number; authorize(candidate: VerifiedCandidate): void }
 
 async function lookup(ctx: PullContext, record: ReviewRecord): Promise<PullRequest | undefined> {
   const candidates = await ctx.github.listCasePulls(record.branch);
@@ -66,6 +66,7 @@ async function push(ctx: PullContext, prior: StoredReview) {
   const remote = await ctx.github.branchHead(branch);
   if (remote !== candidate.headSha && remote !== previousHead) throw new GatekeeperStop('BRANCH_HEAD_CONFLICT');
   const id = effectId(prior.value, 'PUSH', candidate.headSha);
+  ctx.authorize(candidate);
   const claim = ctx.store.claim(prior, id, 'PUSH', [branch, previousHead, candidate.headSha], ctx.now());
   if (remote === candidate.headSha) {
     ctx.store.settle(id, remote, true, ctx.now());
@@ -105,6 +106,7 @@ export async function publishPull(ctx: PullContext, prior: StoredReview, title: 
     ctx.store.invalidate(prior, 'TESTED_TREE_MISMATCH', ctx.now());
     throw new GatekeeperStop('TESTED_TREE_MISMATCH');
   }
+  ctx.authorize(candidate);
   const claim = record.pr ? undefined : ctx.store.claim(prior, id, 'CREATE_PR', payload, ctx.now());
   if (existing && claim?.remoteId && claim.remoteId !== String(existing.number)) throw new GatekeeperStop('PR_RECEIPT_MISMATCH');
   if (!existing && claim?.retryAfterMs !== undefined) throw new RemoteError('RATE_LIMITED', claim.retryAfterMs);
@@ -119,6 +121,7 @@ export async function publishPull(ctx: PullContext, prior: StoredReview, title: 
   if (pr.state === 'closed') return closed(ctx, prior, pr);
   if (evidenceDigest(pr.body ?? '') !== record.evidenceDigest) {
     ctx.store.assertCurrent(prior);
+    ctx.authorize(candidate);
     const updated = await ctx.github.updatePullEvidence({ number: pr.number, caseId: candidate.caseId, baseSha: candidate.baseSha,
       headSha: candidate.headSha, review });
     if (updated.number !== pr.number || !matchingPull(updated, record) || updated.head.sha !== candidate.headSha ||

@@ -12,6 +12,8 @@ import { gatekeeperPolicy, scanBinding, verifiedCandidate, type GatekeeperPolicy
 
 export interface GatekeeperOptions {
   store: GatekeeperStore; github: GitHubPort; sonar: SonarPort; policy: GatekeeperPolicy; clock?: Clock;
+  /** Trusted controller dependency. Throws when the candidate no longer has local publication authority. */
+  authorize(candidate: VerifiedCandidate): true;
 }
 
 /** Coordinator entry points for the durable PR_PENDING and reconcile jobs. No merge operation is exposed. */
@@ -23,7 +25,9 @@ export class Gatekeeper {
   constructor(options: GatekeeperOptions) {
     this.policy = gatekeeperPolicy.parse(options.policy);
     this.clock = options.clock ?? systemClock;
-    this.ctx = { github: options.github, store: options.store, now: this.clock.now };
+    this.ctx = { github: options.github, store: options.store, now: this.clock.now, authorize: candidate => {
+      if (options.authorize?.(candidate) !== true) throw new GatekeeperStop('PUBLICATION_AUTHORITY_REQUIRED');
+    } };
     this.sonar = options.sonar;
     if (this.policy.repo !== repository.parse(this.ctx.github.repo) || this.policy.project !== this.sonar.projectKey ||
         this.policy.sonarCheck.appId === this.policy.verificationApp.appId) throw new GatekeeperStop('INTEGRATION_POLICY_MISMATCH');
@@ -50,6 +54,7 @@ export class Gatekeeper {
     return this.guard(candidate.caseId, async () => {
       if (candidate.repo !== this.policy.repo || candidate.project !== this.policy.project) throw new GatekeeperStop('CANDIDATE_TARGET_MISMATCH');
       if (!candidate.testPath || candidate.testPath === candidate.sourcePath) throw new GatekeeperStop('TEST_PATH_NOT_AUTHORIZED');
+      this.ctx.authorize(candidate);
       const digest = hashIdentity([reviewEvidence(candidate.headSha, review)]);
       await drainWithdrawals(this.ctx, candidate.caseId);
       const prior = await admit(this.ctx, this.policy, candidate, digest);
@@ -57,6 +62,18 @@ export class Gatekeeper {
       const result = await publishPull(this.ctx, prior, title, review);
       await drainWithdrawals(this.ctx, candidate.caseId);
       return this.outcome(candidate.caseId, 'UNCHANGED', result.value.state === 'CLOSED_UNMERGED' ? 'CLOSED_UNMERGED' : 'PR_BOUND');
+    });
+  }
+
+  /** Invalidate a previously admitted local certificate; only an existing verification check can be withdrawn. */
+  invalidateLocalEvidence(caseId: string, head: string, reason: string) {
+    return this.guard(caseId, async () => {
+      const prior = this.ctx.store.current(caseId);
+      if (!prior?.value.pr || prior.value.candidate.headSha !== head ||
+          !['PR_PENDING', 'READY_FOR_REVIEW'].includes(prior.value.state)) return this.outcome(caseId, 'HOLD', reason);
+      this.ctx.store.invalidate(prior, reason, this.clock.now());
+      await drainWithdrawals(this.ctx, caseId);
+      return this.outcome(caseId, 'HOLD', reason);
     });
   }
 
@@ -236,6 +253,7 @@ export class Gatekeeper {
     let verification = this.verificationFor(checks, prior, id);
     await this.verifyCurrentAttempt(prior);
     await drainWithdrawals(this.ctx, candidate.caseId);
+    this.ctx.authorize(candidate);
     const claim = store.claim(prior, id, 'PUBLISH_CHECK', [scan, analysisId], this.clock.now());
     if (!verification) {
       if (claim.retryAfterMs !== undefined) throw new RemoteError('RATE_LIMITED', claim.retryAfterMs);
@@ -256,6 +274,7 @@ export class Gatekeeper {
     }
     if (!await github.requiredChecks(required)) throw new GatekeeperStop('BRANCH_PROTECTION_NOT_VERIFIED');
     await this.verifyCurrentAttempt(prior);
+    this.ctx.authorize(candidate);
     const alreadyReady = prior.value.state === 'READY_FOR_REVIEW';
     if (!alreadyReady || prior.value.sonarCheckId !== freshSonar.id || prior.value.verificationCheckId !== verification.id) {
       store.save(prior, { state: 'READY_FOR_REVIEW', sonarCheckId: freshSonar.id, verificationCheckId: verification.id }, 'EXACT_REVISION_GREEN', this.clock.now());

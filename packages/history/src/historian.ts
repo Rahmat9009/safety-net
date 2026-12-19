@@ -87,11 +87,11 @@ export async function searchHistory(input: SearchHistoryInput): Promise<HistoryR
   const maxCommits = parsed.maxCommits ?? 40;
   const candidates = new Map<string, { commit: HistoryCommit; timestamp: number }>();
 
+  const gitOptions = { cwd: parsed.repoDir, env: { PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_LAZY_FETCH: '1' } };
   // 1. Check if repo is shallow
   try {
-    const { stdout } = await execFileAsync('git', ['rev-parse', '--is-shallow-repository'], {
-      cwd: parsed.repoDir,
-    });
+    const { stdout } = await execFileAsync('/usr/bin/git', ['rev-parse', '--is-shallow-repository'], gitOptions);
     if (stdout.trim() === 'true') {
       limitations.add('SHALLOW_HISTORY');
     }
@@ -111,7 +111,7 @@ export async function searchHistory(input: SearchHistoryInput): Promise<HistoryR
         '--',
         filePath,
       ];
-      const { stdout } = await execFileAsync('git', args, { cwd: parsed.repoDir });
+      const { stdout } = await execFileAsync('/usr/bin/git', args, gitOptions);
       const lines = stdout.split('\n');
       for (const line of lines) {
         if (!line.trim()) continue;

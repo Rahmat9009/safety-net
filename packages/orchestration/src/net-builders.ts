@@ -2,11 +2,13 @@ import { createOmega, createWorkflowCheckpointer, defineWorkflow, inputStep, out
   SqliteWorkflowRunStore, tool, toolStep } from '@future-agi/omega-core';
 import { assertTransition, type CaseState } from '@safety-net/domain';
 import { canonicalSerialize, promoteReserve, sha256Hex, type ChallengePlan } from '../../challenger/src/plan.js';
+import { PrivateChallengeStore, sealedDigest } from '../../challenger/src/index.js';
 import type { HistoryRecord } from '../../history/src/historian.js';
 import { classifyMutantForIssue, evaluateProof, type MandatoryFault, type ProverEvidence, type SuiteRun } from '../../mutation/src/index.js';
 import { runScopedTestEdit, validateCollectedTests, type WorkerDriver } from '../../workers/src/index.js';
 import { artifactDigestSchema, validateHandoff, type Handoff } from './handoff.js';
 import { NetBuildersStore, type ScopedPermission } from './net-builders-store.js';
+import { proverKey, type ProverArtifact } from './publication-evidence.js';
 import { digestText, rankInventory, type Candidate, type Finding, type TargetScope } from './scout.js';
 
 export type FrozenFault = Omit<MandatoryFault, 'strengthenedRuns' | 'removal' | 'intendedAssertion'>;
@@ -22,6 +24,7 @@ interface ProofRuns {
 }
 export interface NetBuildersOptions {
   dbPath: string;
+  publicationTarget?: { repo: string; project: string };
   shiftId: string;
   caseId: string;
   revision: string;
@@ -94,7 +97,7 @@ function preflight(options: NetBuildersOptions, candidate: Candidate, gap: Froze
 export async function runNetBuilders(options: NetBuildersOptions) {
   const now = options.now ?? Date.now;
   const binding = digest([policyVersion, options.shiftId, options.caseId, options.revision, options.finding,
-    options.scope, options.pinnedSha, options.files, options.environment, options.deadline]);
+    options.scope, options.pinnedSha, options.files, options.environment, options.deadline, ...(options.publicationTarget ? [options.publicationTarget] : [])]);
   const secure = new NetBuildersStore(options.dbPath);
   const store = await SqliteWorkflowRunStore.open(options.dbPath).catch(error => { secure.close(); throw error; });
   const origin: Checkpoint = { state: 'DISCOVERED', transitions: ['DISCOVERED'], handoffs: [] };
@@ -215,6 +218,14 @@ export async function runNetBuilders(options: NetBuildersOptions) {
       if (savedSelection?.selectionDigest !== final.selectionDigest) throw new Error('SELECTION_CONFLICT');
       const issuedAtMs = now();
       if (issuedAtMs >= options.deadline) throw new Error('DEADLINE_EXPIRED');
+      const artifacts = new PrivateChallengeStore(options.dbPath);
+      const certificateDigest = digest(evidence);
+      const artifact: ProverArtifact = { evidence, candidate, shiftId: options.shiftId, caseId: options.caseId,
+        revision: options.revision, before: edit.before, after: edit.after, history: record.history!.status,
+        historyDigest: record.history!.digest, selection: sealedDigest(final),
+        ...(options.publicationTarget ? { target: options.publicationTarget } : {}) };
+      try { artifacts.save(proverKey(options.caseId, options.revision, certificateDigest), 'prover', artifact); }
+      finally { artifacts.close(); }
       record.permission = secure.issue({ permissionId: digest([binding, 'source-permission']), caseId: options.caseId,
         caseRevision: options.revision, baselineSha: candidate.baselineSha, testTreeDigest: edit.after,
         approvedFile: candidate.filePath, approvedSymbol: candidate.symbol, approvedSpan: { start: candidate.start, end: candidate.end },
@@ -223,7 +234,7 @@ export async function runNetBuilders(options: NetBuildersOptions) {
         testDiffDigest: digest([candidate.scope.testPath, edit.before, edit.after]), selectionRef: `${binding}:final-selection`,
         requiredFaultIds: mandatoryFaults.map(item => item.fault.fingerprint) as [string, ...string[]],
         historyDigest: record.history!.digest, challengePlanDigest: plan.planDigest, finalInputSelectionDigest: final.selectionDigest,
-        certificateDigest: digest(evidence), environmentDigest: options.environment, policyVersion,
+        certificateDigest, publicationProverDigest: sealedDigest(artifact), environmentDigest: options.environment, policyVersion,
         attempt: 1, issuedAtMs, expiresAtMs: Math.min(issuedAtMs + 1_800_000, options.deadline), consumedAtMs: null, revokedAtMs: null });
       advance(record, 'PROTECTED');
     }
