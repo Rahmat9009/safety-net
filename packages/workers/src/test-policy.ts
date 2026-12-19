@@ -1,4 +1,5 @@
 import ts from 'typescript';
+import { localChecker } from './source-bindings.js';
 
 const deny = (reason: string): never => { throw new Error(reason); };
 const printer = ts.createPrinter({ removeComments: true });
@@ -40,29 +41,50 @@ export function validateTestEdit(original: string, candidate: string, publicModu
       if (statement.moduleSpecifier.text === publicModule && exported === publicSymbol) subject.add(binding.name.text);
     }
   }
-  function publicExpression(expr: ts.Expression): boolean {
-    if (ts.isParenthesizedExpression(expr)) return publicExpression(expr.expression);
-    if (ts.isCallExpression(expr)) return ts.isIdentifier(expr.expression) && subject.has(expr.expression.text) &&
-      !expr.questionDotToken && expr.arguments.every(literal);
+  const checker = localChecker(next);
+  const builtin = (id: ts.Identifier) => !checker.getSymbolAtLocation(id)?.declarations?.length;
+  function pureValue(expr: ts.Expression): boolean {
+    if (literal(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return true;
+    if (ts.isParenthesizedExpression(expr)) return pureValue(expr.expression);
+    if (ts.isIdentifier(expr)) return ['NaN', 'undefined'].includes(expr.text) && builtin(expr);
+    if (ts.isNewExpression(expr)) return ts.isIdentifier(expr.expression) && expr.expression.text === 'Date' &&
+      builtin(expr.expression) && !!expr.arguments?.length && expr.arguments.every(pureValue);
+    if (ts.isArrayLiteralExpression(expr)) return expr.elements.every(pureValue);
+    if (ts.isObjectLiteralExpression(expr)) return expr.properties.every(property => ts.isPropertyAssignment(property) &&
+      (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name) || ts.isNumericLiteral(property.name)) &&
+      property.name.text !== '__proto__' && pureValue(property.initializer));
+    return false;
+  }
+  function publicCall(expr: ts.Expression): boolean {
+    if (ts.isParenthesizedExpression(expr)) return publicCall(expr.expression);
+    return ts.isCallExpression(expr) && ts.isIdentifier(expr.expression) && subject.has(expr.expression.text) &&
+      !expr.questionDotToken && expr.arguments.every(pureValue);
+  }
+  function publicExpression(expr: ts.Expression, locals: ReadonlySet<string>): boolean {
+    if (ts.isParenthesizedExpression(expr)) return publicExpression(expr.expression, locals);
+    if (ts.isIdentifier(expr)) return locals.has(expr.text);
+    if (ts.isCallExpression(expr)) return publicCall(expr);
     if (ts.isBinaryExpression(expr) && [ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken].includes(expr.operatorToken.kind)) {
       if (print(expr.left, next) === print(expr.right, next)) deny('SELF_COMPARISON');
-      return (literal(expr.left) && publicExpression(expr.right)) || (publicExpression(expr.left) && literal(expr.right));
+      return (pureValue(expr.left) && publicExpression(expr.right, locals)) ||
+        (publicExpression(expr.left, locals) && pureValue(expr.right));
     }
     return false;
   }
-  function assertion(expression: ts.Expression): void {
+  function assertion(expression: ts.Expression, locals: ReadonlySet<string>): void {
     if (!ts.isCallExpression(expression) || expression.questionDotToken || !ts.isPropertyAccessExpression(expression.expression)) {
       return deny('ASSERTION_REQUIRED');
     }
     const matcher = expression.expression;
     const expectCall = matcher.expression;
-    if (matcher.questionDotToken || matcher.name.text !== 'toBe' || expression.arguments.length !== 1 ||
+    const arity = matcher.name.text === 'toBeNaN' ? 0 : ['toBe', 'toEqual'].includes(matcher.name.text) ? 1 : -1;
+    if (matcher.questionDotToken || expression.arguments.length !== arity ||
       !ts.isCallExpression(expectCall) || expectCall.questionDotToken || !ts.isIdentifier(expectCall.expression) ||
       vitest.get(expectCall.expression.text) !== 'expect' || expectCall.arguments.length !== 1) deny('UNSUPPORTED_ASSERTION');
     const actual = (expectCall as ts.CallExpression).arguments[0]!;
-    const expected = expression.arguments[0]!;
-    if (print(actual, next) === print(expected, next)) deny('SELF_COMPARISON');
-    if (!literal(expected) || !publicExpression(actual)) deny('UNSUPPORTED_ASSERTION');
+    const expected = expression.arguments[0];
+    if (expected && print(actual, next) === print(expected, next)) deny('SELF_COMPARISON');
+    if ((expected && !pureValue(expected)) || !publicExpression(actual, locals)) deny('UNSUPPORTED_ASSERTION');
   }
   const existingNames = new Set<string>();
   function collectTestNames(node: ts.Node): void {
@@ -75,26 +97,47 @@ export function validateTestEdit(original: string, candidate: string, publicModu
   }
   collectTestNames(old);
   const names: string[] = [];
-  for (const statement of added) {
-    if (identifiers(statement, node => /stryker|activeMutant/i.test(node.text))) deny('MUTATION_AWARE');
-    if (identifiers(statement, node => /^(readFileSync|readFile)$/.test(node.text))) deny('SOURCE_READ');
+  function visitTest(statement: ts.Statement): void {
     if (!ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) return deny('UNSUPPORTED_TEST');
     const call = statement.expression;
-    if (call.questionDotToken || !ts.isIdentifier(call.expression) ||
-      !['test', 'it'].includes(vitest.get(call.expression.text) ?? '') || call.arguments.length !== 2) deny('UNSUPPORTED_TEST');
+    const kind = ts.isIdentifier(call.expression) ? vitest.get(call.expression.text) : undefined;
+    if (call.questionDotToken || (kind !== 'test' && kind !== 'it' && kind !== 'describe') ||
+      call.arguments.length !== 2) deny('UNSUPPORTED_TEST');
     const [name, callback] = call.arguments;
     if (!name || !ts.isStringLiteral(name) || !name.text.trim() || !callback || !ts.isArrowFunction(callback) ||
       callback.parameters.length || callback.modifiers?.length) return deny('UNSUPPORTED_TEST');
+    if (kind === 'describe') {
+      if (!ts.isBlock(callback.body) || !callback.body.statements.length) return deny('UNSUPPORTED_TEST');
+      callback.body.statements.forEach(visitTest);
+      return;
+    }
+    const locals = new Set<string>();
     if (ts.isBlock(callback.body)) {
-      if (!callback.body.statements.length) deny('ASSERTION_REQUIRED');
+      let assertions = 0;
       for (const line of callback.body.statements) {
-        if (!ts.isExpressionStatement(line)) return deny('ASSERTION_REQUIRED');
-        assertion(line.expression);
+        if (ts.isExpressionStatement(line)) {
+          assertion(line.expression, locals);
+          assertions++;
+        } else if (ts.isVariableStatement(line) && !line.modifiers?.length &&
+          (line.declarationList.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const &&
+          line.declarationList.declarations.length === 1) {
+          const [binding] = line.declarationList.declarations;
+          if (!binding || !ts.isIdentifier(binding.name) || !binding.initializer || !publicCall(binding.initializer) ||
+            locals.has(binding.name.text) || vitest.has(binding.name.text) || subject.has(binding.name.text) ||
+            ['Date', 'NaN', 'undefined'].includes(binding.name.text)) return deny('UNSUPPORTED_TEST');
+          locals.add(binding.name.text);
+        } else return deny('ASSERTION_REQUIRED');
       }
-    } else assertion(callback.body);
+      if (!assertions) deny('ASSERTION_REQUIRED');
+    } else assertion(callback.body, locals);
     if (existingNames.has(name.text)) deny('DUPLICATE_TEST');
     existingNames.add(name.text);
     names.push(name.text);
+  }
+  for (const statement of added) {
+    if (identifiers(statement, node => /stryker|activeMutant/i.test(node.text))) deny('MUTATION_AWARE');
+    if (identifiers(statement, node => /^(readFileSync|readFile)$/.test(node.text))) deny('SOURCE_READ');
+    visitTest(statement);
   }
   return names;
 }
