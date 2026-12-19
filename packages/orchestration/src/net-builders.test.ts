@@ -191,35 +191,47 @@ describe('M3/M4 to M5 publication (local fixture)', () => {
   let good: string;
   let acceptedTests: string;
 
-  function checkout(head: string) {
-    git(directory, ['read-tree', '--reset', '-u', head]);
-    git(directory, ['update-ref', 'HEAD', head]);
+  function checkout(head: string, checkoutDirectory = directory) {
+    git(checkoutDirectory, ['read-tree', '--reset', '-u', head]);
+    git(checkoutDirectory, ['update-ref', 'HEAD', head]);
   }
 
-  beforeAll(async () => {
-    root = await mkdtemp(join(tmpdir(), 'safety-net-m5-bridge-'));
-    directory = join(root, 'git');
-    dbPath = join(root, 'm4.db');
+  async function prepareRepair(fixtureRoot: string, supportedHistory = false) {
+    const directory = join(fixtureRoot, 'git');
+    const dbPath = join(fixtureRoot, 'm4.db');
     await mkdir(directory);
     git(directory, ['init']);
     const runtime = { timezone: 'UTC', locale: 'C.UTF-8', isolation: 'local-fixture' } as const;
     const source = await readFile(`fixtures/boundary/${filePath}`, 'utf8');
     const originalTests = await readFile(`fixtures/boundary/${testPath}`, 'utf8');
-    base = objectCommit(directory, { [filePath]: source, [testPath]: originalTests }).head;
+    const base = objectCommit(directory, { [filePath]: source, [testPath]: originalTests }).head;
     const local = await fixture(dbPath, { base, environment: environmentDigest(runtime), issue: 'original', rule: 'ts:S10' });
-    const tested = await runNetBuilders({ ...local.options, publicationTarget: { repo: policy.repo, project: policy.project }, challenge: async (_candidate, history) => buildChallengePlan({
-      caseId: local.options.caseId, revision: attempt, historyDigest: history.digest, generatorVersion: 'local-fixture/integer',
-      comparatorVersion: '1', seed: 798121, exhaustiveDomain: [8, 11, 'sealed-bridge-fixture-sentinel'],
-    }) });
+    const publicExamples = [{ input: '3', expected: 'short' }];
+    const tested = await runNetBuilders({ ...local.options, publicationTarget: { repo: policy.repo, project: policy.project },
+      history: async candidate => {
+        const history = await local.options.history(candidate);
+        return supportedHistory ? { ...history, status: 'SUPPORTED', scenarioDisposition: 'ADDITIONAL_PROBE', publicExamples,
+          digest: digestText(JSON.stringify(publicExamples)) } : history;
+      },
+      ...(supportedHistory ? { worker: async ({ root: workspace }: Parameters<NetBuildersOptions['worker']>[0]) => {
+        await writeFile(join(workspace, testPath), `${originalTests}\ntest('${edge}', () => expect(distanceLabel(5)).toBe('long'));\n`);
+        return success;
+      } } : {}),
+      challenge: async (_candidate, history) => buildChallengePlan({
+        caseId: local.options.caseId, revision: attempt, historyDigest: history.digest, generatorVersion: 'local-fixture/integer',
+        comparatorVersion: '1', seed: 798121, exhaustiveDomain: [8, 11, 'sealed-bridge-fixture-sentinel'],
+        publicExclusions: history.publicExamples?.map(example => example.input) ?? [],
+      }),
+    });
     expect(tested.state, tested.reason).toBe('PROTECTED');
     const p = tested.permission!;
-    permissionId = p.permissionId;
-    certificateKey = proverKey(p.caseId, p.caseRevision, p.certificateDigest);
-    acceptedTests = `${originalTests}\ntest('${edge}', () => expect(distanceLabel(5)).toBe('long'));\n`;
-    good = source.replace("return seconds < 5 ? 'short' : 'long';", "if (seconds < 5) return 'short';\n  return 'long';");
+    const permissionId = p.permissionId;
+    const certificateKey = proverKey(p.caseId, p.caseRevision, p.certificateDigest);
+    const acceptedTests = `${originalTests}\ntest('${edge}', () => expect(distanceLabel(5)).toBe('long'));\n`;
+    const good = source.replace("return seconds < 5 ? 'short' : 'long';", "if (seconds < 5) return 'short';\n  return 'long';");
     const testCommit = objectCommit(directory, { [testPath]: acceptedTests }, base).head;
-    request = { caseId: p.caseId, revision: p.caseRevision, tree: { testCommit, ...objectCommit(directory, { [filePath]: good }, testCommit) } };
-    checkout(request.tree.head);
+    const request = { caseId: p.caseId, revision: p.caseRevision, tree: { testCommit, ...objectCommit(directory, { [filePath]: good }, testCommit) } };
+    checkout(request.tree.head, directory);
     const checks = async (candidate: string, id: string, coverage = false) => {
       const { run, ...rest } = await local.run(id, acceptedTests, false, candidate, coverage);
       return { ...rest, run: { ...run, testTree: p.testTreeDigest } };
@@ -245,7 +257,22 @@ describe('M3/M4 to M5 publication (local fixture)', () => {
         };
         return { mutated: [await run('mapped-1'), await run('mapped-2')], restored: (await checks(candidate.source, 'mapped-clean')).run };
       } });
-    expect(repaired.state, JSON.stringify(repaired)).toBe('PR_PENDING');
+    return { repaired, directory, dbPath, request, base, permissionId, certificateKey, good, acceptedTests };
+  }
+
+  beforeAll(async () => {
+    root = await mkdtemp(join(tmpdir(), 'safety-net-m5-bridge-'));
+    const prepared = await prepareRepair(root);
+    ({ directory, dbPath, request, base, permissionId, certificateKey, good, acceptedTests } = prepared);
+    expect(prepared.repaired.state, JSON.stringify(prepared.repaired)).toBe('PR_PENDING');
+  }, 90_000);
+
+  it('holds M4 when M3 supported historical behavior but no historical probes are supplied', async () => {
+    const folder = await mkdtemp(join(tmpdir(), 'safety-net-missing-history-'));
+    try {
+      const { repaired } = await prepareRepair(folder, true);
+      expect(repaired.state, JSON.stringify(repaired)).toBe('HELD');
+    } finally { await rm(folder, { recursive: true, force: true }); }
   }, 90_000);
 
   afterAll(async () => { if (root) await rm(root, { recursive: true, force: true }); });

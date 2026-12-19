@@ -70,6 +70,21 @@ describe("permission", () => {
     expect(result).toEqual({ allowed: false, reasons: ["EXPIRED"] });
   });
 
+  it.each([499, 500])("rejects an invalid validity window ending at %i", expiresAtMs => {
+    expect(validateSourcePermission({ ...validPermission, expiresAtMs }, { ...validContext, currentTimeMs: 498 }))
+      .toMatchObject({ allowed: false });
+  });
+
+  it("rejects a timestamp before the permission was issued", () => {
+    expect(validateSourcePermission(validPermission, { ...validContext, currentTimeMs: 499 }))
+      .toMatchObject({ allowed: false });
+  });
+
+  it.each([NaN, Infinity, -Infinity])("rejects non-finite current time %s", currentTimeMs => {
+    expect(validateSourcePermission(validPermission, { ...validContext, currentTimeMs }))
+      .toMatchObject({ allowed: false });
+  });
+
   it("fails when TTL > 30 minutes", () => {
     const perm = { ...validPermission, issuedAtMs: 0, expiresAtMs: 31 * 60 * 1000 };
     const result = validateSourcePermission(perm, validContext);

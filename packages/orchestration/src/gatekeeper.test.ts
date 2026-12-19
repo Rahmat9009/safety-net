@@ -120,6 +120,34 @@ it.each([
   expect(f.state.publications).toBe(0);
 });
 
+it('does not promote from a cached OK after the same Sonar analysis turns ERROR', async () => {
+  const f = setup();
+  await f.publish();
+  const greenChecks = f.state.sonars.splice(0);
+  await expect(f.reconcile()).resolves.toMatchObject({ state: 'PR_PENDING', reason: 'SONAR_CHECK_NOT_GREEN' });
+  expect(f.store.current(caseId)?.value.gate).toMatchObject({ analysisId: 'exact-analysis', status: 'OK' });
+  expect(f.state.publications).toBe(0);
+  f.state.sonarGate = { status: 'ERROR', conditions: [] };
+  f.state.sonars.push(...greenChecks);
+  await expect(f.reconcile()).resolves.toMatchObject({ state: 'PR_PENDING' });
+  expect(f.state.publications).toBe(0);
+});
+
+it.each(['branch protection', 'head check-runs'])('blocks promotion when a policy-required verify check is missing from %s', async missing => {
+  const f = setup();
+  const verify = { name: 'verify', appId: 21, slug: 'github-actions' };
+  const configured = { ...policy, requiredChecks: [verify] };
+  f.github.requiredChecks = async checks => missing !== 'branch protection' || !checks.some(check => check.name === verify.name);
+  if (missing !== 'head check-runs') {
+    f.state.sonars.push({ id: 22, name: verify.name, head_sha: h1, app: { id: verify.appId, slug: verify.slug },
+      status: 'completed', conclusion: 'success' });
+  }
+  const gatekeeper = new Gatekeeper({ policy: configured, store: f.store, github: f.github, sonar: f.sonar, authorize: () => true });
+  await expect(gatekeeper.publish(h1Candidate, 'Local fixture', review)).resolves.toMatchObject({ state: 'PR_PENDING', pr: 1 });
+  await expect(gatekeeper.reconcile(caseId, { once: true })).resolves.toMatchObject({ state: 'PR_PENDING' });
+  expect(f.state.publications).toBe(0);
+});
+
 it('C08 requires the configured App, not merely a familiar green check name', async () => {
   const f = setup();
   await f.publish();
