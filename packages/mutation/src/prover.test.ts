@@ -125,6 +125,24 @@ describe('Prover', () => {
       .sourceEligible).toBe(false);
   });
 
+  it.each([
+    { isStatic: true, verdict: 'NEW_KILL' },
+    { isStatic: false, verdict: 'UNPROVEN_SURVIVOR' },
+  ])('requires coverage only for non-static mutants (static=$isStatic)', ({ isStatic, verdict }) => {
+    const input = proof();
+    const [mandatory] = input.mandatoryFaults;
+    // Construct the normalized fault directly so this tests proof policy independently of report parsing.
+    const mutant = { ...mandatory.fault.mutant, static: isStatic, coveredBy: [] };
+    const uncovered = (run: MutatedRun): MutatedRun => ({ ...run, covered: false });
+    const evidence = { ...input, mandatoryFaults: [{ ...mandatory, fault: { ...mandatory.fault, mutant },
+      originalRuns: mandatory.originalRuns.map(uncovered), strengthenedRuns: mandatory.strengthenedRuns.map(uncovered),
+      removal: uncovered(mandatory.removal!),
+    }] };
+    expect(evaluateProof(evidence)).toMatchObject({ baselinePassed: true, additivePassed: true,
+      sourceEligible: isStatic, newKills: isStatic ? 1 : 0, faults: [{ verdict }],
+    });
+  });
+
   it('A09: only removal in a disposable copy restoring survival earns credit', () => {
     const input = proof();
     const [mandatory] = input.mandatoryFaults;

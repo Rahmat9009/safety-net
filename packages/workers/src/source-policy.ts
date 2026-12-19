@@ -2,6 +2,7 @@ import ts from 'typescript';
 import { createHash } from 'node:crypto';
 import { executeScopedWorker, type WorkerDriver } from './worker.js';
 import { withSourceWorkspace } from './workspace.js';
+import { containsSpan, exportedFunction, matchingInitializer, referencedPrivateInitializer } from './source-bindings.js';
 
 export interface SourceScope { symbol: string; span: { start: number; end: number }; privateHelper?: string }
 const deny = (reason: string): never => { throw new Error(reason); };
@@ -16,6 +17,39 @@ export function validateSourceEdit(original: string, candidate: string, scope: S
   };
   // Do not allow new directives even when hidden in trivia or a newly added helper.
   if ((candidate.match(directive) ?? []).length > (original.match(directive) ?? []).length) deny('ANALYZER_SUPPRESSION');
+  const oldFile = parse(original);
+  const nextFile = parse(candidate);
+  const { start, end } = scope.span;
+  const target = exportedFunction(oldFile, scope.symbol);
+  const initializer = target && !containsSpan(target.body, start, end)
+    ? referencedPrivateInitializer(oldFile, target.body, start, end) : undefined;
+  if (initializer) {
+    const revised = matchingInitializer(nextFile, initializer);
+    if (!revised || original.slice(0, initializer.getStart()) !== candidate.slice(0, revised.getStart()) ||
+        original.slice(initializer.end) !== candidate.slice(revised.end)) return deny('SOURCE_SCOPE_OR_API_CHANGED');
+    inspectEditable(revised, nextFile);
+  } else if (project(oldFile, true).trimEnd() !== project(nextFile, false).trimEnd()) {
+    // Trimming only the outer tail admits an appended explicitly authorized helper.
+    deny('SOURCE_SCOPE_OR_API_CHANGED');
+  }
+  const printer = ts.createPrinter({ removeComments: true });
+  if (printer.printFile(oldFile) === printer.printFile(nextFile)) deny('NO_SEMANTIC_SOURCE_EDIT');
+
+  function inspectEditable(node: ts.Node, file: ts.SourceFile) {
+    directive.lastIndex = 0;
+    const suppressed = directive.test(node.getFullText(file));
+    directive.lastIndex = 0;
+    if (suppressed) deny('ANALYZER_SUPPRESSION');
+    function inspect(child: ts.Node): void {
+      if (ts.isAsExpression(child) || ts.isTypeAssertionExpression(child) || child.kind === ts.SyntaxKind.ImportKeyword ||
+          (ts.isIdentifier(child) && /^(eval|Function|globalThis|global|process|require|constructor|fetch|Bun|Deno)$/.test(child.text))) {
+        deny('UNSUPPORTED_SOURCE_ESCAPE');
+      }
+      ts.forEachChild(child, inspect);
+    }
+    inspect(node);
+  }
+
   function project(file: ts.SourceFile, prior: boolean) {
     let target = 0;
     let helpers = 0;
@@ -30,18 +64,7 @@ export function validateSourceEdit(original: string, candidate: string, scope: S
       if (prior && !helper && (!node.type || scope.span.start < node.body.getStart(file) ||
           scope.span.end > node.body.end || scope.span.start >= scope.span.end)) deny('UNBOUND_SOURCE_SPAN');
       const body = node.body;
-      if (!prior) {
-        if (directive.test(body.getFullText(file))) { directive.lastIndex = 0; deny('ANALYZER_SUPPRESSION'); }
-        directive.lastIndex = 0;
-        function inspect(child: ts.Node): void {
-          if (ts.isAsExpression(child) || ts.isTypeAssertionExpression(child) || child.kind === ts.SyntaxKind.ImportKeyword ||
-              (ts.isIdentifier(child) && /^(eval|Function|globalThis|global|process|require|constructor|fetch|Bun|Deno)$/.test(child.text))) {
-            deny('UNSUPPORTED_SOURCE_ESCAPE');
-          }
-          ts.forEachChild(child, inspect);
-        }
-        inspect(body);
-      }
+      if (!prior) inspectEditable(body, file);
       if (helper) {
         if (directive.test(node.getFullText(file))) { directive.lastIndex = 0; deny('ANALYZER_SUPPRESSION'); }
         directive.lastIndex = 0;
@@ -54,12 +77,6 @@ export function validateSourceEdit(original: string, candidate: string, scope: S
     if (target !== 1) deny('MISSING_AUTHORIZED_SYMBOL');
     return out.join('') + file.text.slice(cursor);
   }
-  const old = project(parse(original), true);
-  const next = project(parse(candidate), false);
-  // Trimming only the outer tail admits an appended explicitly authorized helper.
-  if (old.trimEnd() !== next.trimEnd()) deny('SOURCE_SCOPE_OR_API_CHANGED');
-  const printer = ts.createPrinter({ removeComments: true });
-  if (printer.printFile(parse(original)) === printer.printFile(parse(candidate))) deny('NO_SEMANTIC_SOURCE_EDIT');
 }
 
 export interface SourceEditRequest {

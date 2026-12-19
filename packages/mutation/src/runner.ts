@@ -11,11 +11,14 @@ export interface StrykerConfigOpts {
   tempDir: string;
   jsonReportPath: string;
   testRunner?: string;
+  vitestConfigFile?: string;
+  ignoreStatic?: boolean;
   timeoutMS?: number;
   safetyNetRoot?: string;
 }
 
 export function buildIsolatedStrykerConfig(opts: StrykerConfigOpts) {
+  validateTargetDir(opts.targetDir);
   const root = opts.safetyNetRoot || process.cwd();
   const resolvedHarness = path.resolve(opts.harnessDir);
   const resolvedRoot = path.resolve(root);
@@ -43,7 +46,9 @@ export function buildIsolatedStrykerConfig(opts: StrykerConfigOpts) {
       fileName: opts.jsonReportPath,
     },
     plugins: ['@stryker-mutator/vitest-runner'],
-    tempDir: opts.tempDir,
+    tempDirName: opts.tempDir,
+    ...(opts.vitestConfigFile !== undefined && { vitest: { configFile: opts.vitestConfigFile } }),
+    ...(opts.ignoreStatic !== undefined && { ignoreStatic: opts.ignoreStatic }),
     timeoutMS: opts.timeoutMS || 60000,
   };
 }
@@ -54,8 +59,13 @@ export type ExecFileFn = (
   options: { timeout?: number; maxBuffer?: number; cwd?: string }
 ) => Promise<{ stdout: string; stderr: string }>;
 
+function validateTargetDir(targetDir: string): void {
+  if (!targetDir.trim() || targetDir.includes('\0')) throw new Error('Invalid targetDir');
+}
+
 export interface RunStrykerOpts {
   harnessDir: string;
+  targetDir?: string;
   configPath: string;
   timeoutMs?: number;
   maxBuffer?: number;
@@ -70,11 +80,12 @@ export async function runStrykerWithHarness(
   }
 ): Promise<{ success: boolean; stdout: string; stderr: string }> {
   const strykerBin = path.resolve(opts.harnessDir, 'node_modules', '.bin', 'stryker');
+  if (opts.targetDir !== undefined) validateTargetDir(opts.targetDir);
   const args = ['run', opts.configPath];
 
   try {
     const result = await execFn(strykerBin, args, {
-      cwd: opts.harnessDir,
+      cwd: opts.targetDir ?? opts.harnessDir,
       timeout: opts.timeoutMs || 120000,
       maxBuffer: opts.maxBuffer || 10 * 1024 * 1024,
     });

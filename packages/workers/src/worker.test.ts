@@ -2,7 +2,7 @@ import { chmod, link, mkdir, rename, symlink, writeFile } from 'node:fs/promises
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { runScopedTestEdit, validateCollectedTests, validateTestEdit, type WorkerDriver } from './index.js';
-import { withSourceWorkspace } from './workspace.js';
+import { withSourceWorkspace, withTestWorkspace } from './workspace.js';
 
 const original = "import { expect, test } from 'vitest';\nimport { threshold } from './source.js';\ntest('old', () => expect(threshold(3)).toBe(true));\n";
 const addition = "test('edge', () => expect(threshold(5)).toBe(false));\n";
@@ -71,6 +71,88 @@ describe('source workspace path policy', () => {
   it.each(['src/source.ts', 'src/testing.ts', 'src/myconfig.ts', 'src/configuration.ts',
     'src/widget.d.tsx', 'src/widget.d.ts/source.ts'])('accepts %s', async sourcePath => {
     await expect(withSourceWorkspace(filesFor(sourcePath), sourcePath, testPath, async () => true)).resolves.toBe(true);
+  });
+});
+
+describe('date-fns workspace paths', () => {
+  const testPath = 'src/closestIndexTo/test.ts';
+  const sourcePath = 'src/closestIndexTo/index.ts';
+  const files = { [testPath]: original, [sourcePath]: 'export function closestIndexTo() { return 0; }' };
+
+  it('accepts the standalone test.ts as the writable test file', async () => {
+    const edited = original + addition;
+    const diff = await withTestWorkspace(files, testPath, async ({ root, verify }) => {
+      await writeFile(join(root, testPath), edited);
+      return verify();
+    });
+    expect(diff.test).toBe(edited);
+  });
+
+  it('accepts index.ts as writable alongside a locked standalone test.ts', async () => {
+    const edited = files[sourcePath].replace('return 0', 'return 1');
+    const diff = await withSourceWorkspace(files, sourcePath, testPath, async ({ root, verify }) => {
+      await writeFile(join(root, sourcePath), edited);
+      return verify();
+    });
+    expect(diff.test).toBe(edited);
+  });
+
+  it('rejects standalone test.ts as the source edit path', async () => {
+    await expect(async () => withSourceWorkspace(files, testPath, testPath, async () => true))
+      .rejects.toThrow('UNSAFE_SOURCE_PATH');
+  });
+});
+
+describe('date-fns additive test AST policy', () => {
+  const baseline = `import { describe, expect, it } from 'vitest';
+import { closestIndexTo } from './index.js';
+describe('closestIndexTo', () => {
+  it('returns the closest index', () => expect(closestIndexTo(0, [0])).toBe(0));
+});
+`;
+  const validate = (candidate: string) => validateTestEdit(baseline, candidate, './index.js', 'closestIndexTo');
+  const test = (body: string, name = 'date-fns edge') => `it('${name}', () => { ${body} });\n`;
+  const wrap = (body: string) => `describe('date-fns regressions', () => {\n${body}});\n`;
+
+  it('accepts an appended describe block containing an it test', () => {
+    expect(validate(baseline + wrap(test('expect(closestIndexTo(0, 0)).toBe(0);')))).toEqual(['date-fns edge']);
+  });
+
+  it.each([
+    ['Date construction', 'expect(closestIndexTo(new Date(2014, 6, 2))).toBe(0);'],
+    ['NaN argument', 'expect(closestIndexTo(NaN)).toBe(0);'],
+    ['undefined argument', 'expect(closestIndexTo(undefined)).toBe(0);'],
+    ['array argument', 'expect(closestIndexTo(0, [0, 1])).toBe(0);'],
+    ['plain object argument', 'expect(closestIndexTo(0, [0], { flag: true })).toBe(0);'],
+    ['structured expected value', 'expect(closestIndexTo(0)).toEqual({ dates: [new Date(2014, 6, 2), NaN, undefined] });'],
+    ['local result with toEqual', 'const result = closestIndexTo(0); expect(result).toEqual(0);'],
+    ['local result with toBeNaN', 'const result = closestIndexTo(0); expect(result).toBeNaN();'],
+    ['local result with toBe(undefined)', 'const result = closestIndexTo(0); expect(result).toBe(undefined);'],
+  ])('accepts %s in an appended test', (_name, body) => {
+    expect(validate(baseline + test(body))).toEqual(['date-fns edge']);
+  });
+
+  it('accepts the combined date-fns pattern inside describe', () => {
+    const body = `const result = closestIndexTo(new Date(2014, 6, 2), [new Date(2014, 6, 2), NaN]);
+      expect(result).toBeNaN();`;
+    expect(validate(baseline + wrap(test(body)))).toEqual(['date-fns edge']);
+  });
+
+  it.each([
+    ['an edit to an existing test', baseline.replace('.toBe(0)', '.toBe(1)') + test('expect(closestIndexTo(0)).toBe(0);'), 'EXISTING_TEST_CHANGED'],
+    ['a duplicate name', baseline + wrap(test('expect(closestIndexTo(0)).toBe(0);', 'returns the closest index')), undefined],
+    ['self-comparison', baseline + wrap(test('const result = closestIndexTo(0); expect(result).toBe(result);')), undefined],
+    ['a directive', baseline + wrap(test('/* c8 ignore next */ expect(closestIndexTo(0)).toBe(0);')), 'UNSUPPORTED_DIRECTIVE'],
+  ])('rejects %s', (_name, candidate, reason) => {
+    expect(() => validate(candidate)).toThrow(reason);
+  });
+
+  it.each([
+    'const result = closestIndexTo(Date.now(), [0]); expect(result).toBe(0);',
+    'const result = closestIndexTo(0, [0], { flag: sideEffect() }); expect(result).toBe(0);',
+    'const result = closestIndexTo(0, [0]); expect(result).toEqual([sideEffect()]);',
+  ])('rejects non-pure calls in an otherwise additive test: %s', body => {
+    expect(() => validate(baseline + test(body))).toThrow();
   });
 });
 

@@ -8,7 +8,7 @@ export const MutantSchema = z.object({
   id: z.string(), mutatorName: z.string().min(1), replacement: z.string(),
   location: LocationSchema, status: z.string().min(1),
   coveredBy: z.array(z.string()).optional(), killedBy: z.array(z.string()).optional(),
-  statusReason: z.string().optional(),
+  statusReason: z.string().optional(), static: z.boolean().optional(),
 });
 export const StrykerFileReportSchema = z.object({
   language: z.string().min(1), source: z.string(), mutants: z.array(MutantSchema),

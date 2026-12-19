@@ -96,7 +96,8 @@ export function evaluateProof(evidence: ProverEvidence) {
     if (fault.status !== 'Killed' && fault.status !== 'Survived') return fault.status;
     if (!baselinePassed || !validEvidence) return 'HELD';
     const bound = (run: MutatedRun, tree: string, tests: readonly string[]) =>
-      baseRun(run, tree) && collect(run, tests) && run.faultFingerprint === fault.fingerprint && run.covered;
+      baseRun(run, tree) && collect(run, tests) && run.faultFingerprint === fault.fingerprint &&
+      (fault.mutant.static === true || run.covered === true);
     const survives = (run: MutatedRun) => bound(run, oldTestTree, oldTests) &&
       classifyMutationStatus(run.status) === 'Survived' && run.outcome === 'PASS' && allIn(oldTests, run.executed);
     const kills = (run: MutatedRun, tree: string, tests: readonly string[]) =>

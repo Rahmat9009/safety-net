@@ -1,6 +1,7 @@
 import type { Arbitrary } from 'fast-check';
 import { PrivateChallengeStore } from './challenge-store.js';
-import { compileSubject, environmentDigest, observeBatch, sealedDigest, sourceDigest, type ExecutionEnvironment } from './observations.js';
+import { compileSubject, environmentDigest, observeBatch, sealedDigest, sourceDigest, type CallStyle, type ExecutionEnvironment } from './observations.js';
+import { compileModuleGraph } from './module-graph.js';
 
 export type Lane = 'historical' | 'public' | 'hidden';
 export interface Probe { id: string; lane: Lane; input: unknown; expectedObservation?: unknown }
@@ -12,6 +13,9 @@ export interface DifferentialOptions {
   original: string;
   candidate: string;
   symbol: string;
+  callStyle?: CallStyle;
+  entryPath?: string;
+  files?: Readonly<Record<string, string>>;
   environment: ExecutionEnvironment;
   probes: readonly Probe[];
   requiredHistory: readonly string[];
@@ -43,7 +47,11 @@ function identity(options: DifferentialOptions) {
   return sealedDigest(['challenge-v1', options.planDigest, options.selectionDigest, options.revision,
     sourceDigest(options.original), sourceDigest(options.candidate), options.symbol, environmentDigest(options.environment),
     options.probes, options.requiredHistory, options.comparatorVersion, options.shrinkVersion,
-    options.batchTimeoutMs, options.maxReductions ?? 100]);
+    options.batchTimeoutMs, options.maxReductions ?? 100,
+    ...(options.callStyle === undefined && options.entryPath === undefined && options.files === undefined ? [] : [
+      [options.callStyle ?? 'single', options.entryPath, options.files && Object.entries(options.files)
+        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([path, source]) => [path, sourceDigest(source)])],
+    ])]);
 }
 
 const equal = (a: unknown, b: unknown) => sealedDigest(a) === sealedDigest(b);
@@ -52,13 +60,16 @@ const failureShape = (row: Comparison) => [row.original, row.candidate].map(valu
   Array.isArray(value) && value[0] === 'throw' ? value.slice(0, 3) : Array.isArray(value) ? value[0] : undefined);
 
 function compareBatch(options: DifferentialOptions) {
-  const original = compileSubject(options.original);
-  const candidate = compileSubject(options.candidate);
+  const { entryPath, files, callStyle } = options;
+  const compile = (source: string) => entryPath !== undefined && files !== undefined
+    ? compileModuleGraph(entryPath, files, source) : compileSubject(source);
+  const original = compile(options.original);
+  const candidate = compile(options.candidate);
   return async (probes: readonly Probe[], deadline: number): Promise<Comparison[]> => {
     const timeout = Math.min(options.batchTimeoutMs, Math.floor(deadline - (options.now ?? Date.now)()));
     const inputs = probes.map(probe => probe.input);
-    const [left, right] = await Promise.all([observeBatch(original, options.symbol, inputs, options.environment, timeout),
-      observeBatch(candidate, options.symbol, inputs, options.environment, timeout)]);
+    const execution = [options.symbol, inputs, options.environment, timeout, callStyle, entryPath !== undefined] as const;
+    const [left, right] = await Promise.all([observeBatch(original, ...execution), observeBatch(candidate, ...execution)]);
     return probes.map((probe, index) => ({ id: probe.id, lane: probe.lane, input: probe.input,
       original: left[index], candidate: right[index] }));
   };
@@ -76,7 +87,12 @@ function valid(options: DifferentialOptions) {
     new Set(requiredHistory).size === requiredHistory.length && requiredHistory.length === histories.length &&
     histories.every(probe => requiredHistory.includes(probe.id) && Object.hasOwn(probe, 'expectedObservation')) &&
     Number.isSafeInteger(batchTimeoutMs) && batchTimeoutMs > 0 && batchTimeoutMs <= 120_000 &&
-    Number.isSafeInteger(max) && max >= 0 && max <= 100;
+    Number.isSafeInteger(max) && max >= 0 && max <= 100 &&
+    (options.callStyle === undefined || options.callStyle === 'single' ||
+      (options.callStyle === 'spread' && probes.every(probe => Array.isArray(probe.input)))) &&
+    ((options.entryPath === undefined && options.files === undefined) ||
+      (typeof options.entryPath === 'string' && options.files && Object.hasOwn(options.files, options.entryPath) &&
+        Object.values(options.files).every(source => typeof source === 'string')));
 }
 
 export async function runDifferential(options: DifferentialOptions): Promise<{ summary: PublicChallengeResult; replay?: PrivateReplayBundle }> {
@@ -86,7 +102,8 @@ export async function runDifferential(options: DifferentialOptions): Promise<{ s
     const frozenProbes = structuredClone(options.probes);
     if (sealedDigest(frozenProbes) !== sealedDigest(options.probes)) return { summary };
     options = { ...options, environment: { ...options.environment }, probes: frozenProbes,
-      requiredHistory: [...options.requiredHistory] };
+      requiredHistory: [...options.requiredHistory],
+      ...(options.files === undefined ? {} : { files: structuredClone(options.files) }) };
   } catch { return { summary }; }
   if (!valid(options)) return { summary };
   const now = options.now ?? Date.now;

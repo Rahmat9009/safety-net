@@ -18,6 +18,9 @@ export interface DebtSurgeonsOptions {
   current: Omit<PermissionCheckContext, 'currentTimeMs'> & { approvedSpan: { start: number; end: number } };
   files: Readonly<Record<string, string>>;
   publicContract: string;
+  callStyle?: DifferentialOptions['callStyle'];
+  /** Opt into the module graph rooted at the authorized source file. */
+  entryPath?: string;
   environment: ExecutionEnvironment;
   historyProbes: readonly Omit<Probe, 'lane'>[];
   requiredHistory: readonly string[];
@@ -70,7 +73,8 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
   const now = options.now ?? Date.now;
   const binding = sealedDigest(['m4-v1', options.permissionId, options.current, options.files,
     environmentDigest(options.environment), options.publicContract, options.historyProbes, options.publicProbes,
-    options.requiredHistory, options.mappedFaults, options.shrinkVersion, options.batchTimeoutMs, options.deadline]);
+    options.requiredHistory, options.mappedFaults, options.shrinkVersion, options.batchTimeoutMs, options.deadline,
+    ...(options.callStyle === undefined && options.entryPath === undefined ? [] : [[options.callStyle, options.entryPath]])]);
   const ctrl = new NetBuildersStore(options.dbPath);
   const privateStore = new PrivateChallengeStore(options.dbPath);
   const workflowStore = await SqliteWorkflowRunStore.open(options.dbPath).catch(error => {
@@ -160,7 +164,12 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
       environment: permit.environmentDigest, testTree: permit.testTreeDigest, acceptedAtMs: receipt.acceptedAtMs });
     const publicProbes: Probe[] = [...options.historyProbes.map(probe => ({ ...probe, lane: 'historical' as const })),
       ...options.publicProbes.map(probe => ({ ...probe, lane: 'public' as const }))];
-    const challenge: ChallengeInputs = { revision: options.environment.isolation === 'local-fixture' && permit.caseId.startsWith('local-fixture/')
+    if (options.entryPath !== undefined && options.entryPath !== permit.approvedFile) {
+      stop(record, 'CHALLENGE_ENTRY_MISMATCH'); return;
+    }
+    const graph = options.entryPath === undefined ? {} : { entryPath: options.entryPath,
+      files: Object.fromEntries(Object.entries(options.files).filter(([path]) => /\.(?:ts|tsx|js)$/.test(path) && path !== permit.lockedTestPath)) };
+    const challenge: ChallengeInputs = { ...graph, ...(options.callStyle === undefined ? {} : { callStyle: options.callStyle }), revision: options.environment.isolation === 'local-fixture' && permit.caseId.startsWith('local-fixture/')
       ? `local-fixture/${permit.caseRevision}` : permit.caseRevision,
       publicProbes, environment: options.environment, requiredHistory: options.requiredHistory,
       comparatorVersion: OBSERVATION_COMPARATOR, batchTimeoutMs: options.batchTimeoutMs, shrinkVersion: options.shrinkVersion };

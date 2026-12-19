@@ -26,6 +26,24 @@ describe('Stryker JSON', () => {
     expect(() => parseStrykerReport(reportFixture({ source: 'short' }))).toThrow('span');
   });
 
+  it('preserves static regex mutants with empty coverage in both report views', () => {
+    const path = 'src/parseISO/index.ts';
+    const regex = '/([Z+-].*)$/';
+    const prefix = 'const patterns = { timezone: ';
+    const source = `${prefix}${regex} };\n`;
+    const mutant = { id: '18', mutatorName: 'Regex', replacement: '/([Z+-].+)$/',
+      status: 'Survived', static: true, coveredBy: [],
+      location: { start: { line: 1, column: prefix.length + 1 },
+        end: { line: 1, column: prefix.length + regex.length + 1 } } };
+    const report = parseStrykerReport({ schemaVersion: '1.0', files: {
+      [path]: { language: 'typescript', source, mutants: [mutant] },
+    } });
+    expect.soft(report.files[path]?.mutants).toMatchObject([{ static: true, coveredBy: [] }]);
+    expect([...report.faults.values()]).toMatchObject([
+      { filePath: path, status: 'Survived', mutant: { static: true, coveredBy: [] } },
+    ]);
+  });
+
   it('compares stable identities, not reused or renumbered Stryker IDs', () => {
     const before = parseStrykerReport(reportFixture());
     const fingerprint = [...before.faults.keys()][0]!;

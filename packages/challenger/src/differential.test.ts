@@ -104,6 +104,104 @@ it('accepts the specified 120 second batch timeout', async () => {
   });
 });
 
+const closestIndexBody = `
+  export function closestIndexTo(dateToCompare: Date, dates: readonly Date[]) {
+    const time = toDate(dateToCompare).getTime();
+    if (Number.isNaN(time)) return NaN;
+    let closestIndex: number | undefined;
+    let minDistance = Infinity;
+    dates.forEach((date, index) => {
+      const distance = Math.abs(time - toDate(date).getTime());
+      if (distance < minDistance) {
+        closestIndex = index;
+        minDistance = distance;
+      }
+    });
+    return closestIndex;
+  }`;
+const toDateSource = 'export function toDate(date: Date) { return new Date(date.getTime()); }';
+const closestIndexSource = toDateSource + closestIndexBody;
+
+function closestIndexOptions(input: DifferentialOptions) {
+  const probes: DifferentialOptions['probes'] = [
+    { id: 'invalid-date', lane: 'historical', input: [new Date(NaN), [new Date(0)]],
+      expectedObservation: ['return', ['primitive', NaN]] },
+    { id: 'equidistant', lane: 'historical', input: [new Date(10), [new Date(0), new Date(20)]],
+      expectedObservation: ['return', ['primitive', 0]] },
+    { id: 'nearest', lane: 'hidden', input: [new Date(18), [new Date(0), new Date(20)]] },
+  ];
+  return { ...input, callStyle: 'spread' as const, symbol: 'closestIndexTo', probes,
+    requiredHistory: ['invalid-date', 'equidistant'], maxReductions: 0 };
+}
+
+it.each([
+  ['matching candidate, including Invalid Date returning NaN', closestIndexSource, 'pass', 'NONE'],
+  ['different tie-breaking candidate', closestIndexSource.replace('distance < minDistance', 'distance <= minDistance'),
+    'fail', 'BEHAVIOR_DIFFERENCE'],
+] as const)('M5.5: spread Date and Date[] arguments with %s', async (_label, candidate, verdict, category) => {
+  await withRun(async input => {
+    const options = { ...closestIndexOptions(input), original: closestIndexSource, candidate };
+    const result = await runDifferential(options);
+    expect(result.summary).toMatchObject({ verdict, category, comparisons: { historical: 2, hidden: 1 } });
+    if (verdict === 'fail') {
+      expect(result.replay?.original).toMatchObject({ id: 'equidistant', original: ['return', ['primitive', 0]],
+        candidate: ['return', ['primitive', 1]] });
+    }
+  });
+});
+
+const entryPath = 'src/closestIndexTo/index.ts';
+const entrySource = `
+  import { toDate } from '../toDate/index.js';
+  import type { DateInput } from '../types.js';
+  export function closestIndexTo(date: DateInput, dates: DateInput[]) {
+    return dates.findIndex(value => toDate(value).getTime() === toDate(date).getTime());
+  }`;
+const moduleFiles = { [entryPath]: entrySource, 'src/toDate/index.ts': toDateSource };
+
+it('M5.5: resolves a relative .js import to an in-memory .ts module and erases type-only imports', async () => {
+  await withRun(async input => {
+    // Use the default unary mode so a missing spread implementation cannot mask a loader regression.
+    const original = entrySource.replace('date: DateInput, dates: DateInput[]', '[date, dates]: [DateInput, DateInput[]]');
+    const options = { ...input, entryPath, files: { ...moduleFiles, [entryPath]: original }, original,
+      candidate: original, symbol: 'closestIndexTo', requiredHistory: ['exact'],
+      probes: [
+        { id: 'exact', lane: 'historical', input: [new Date(20), [new Date(0), new Date(20)]],
+          expectedObservation: ['return', ['primitive', 1]] },
+        { id: 'absent', lane: 'hidden', input: [new Date(10), [new Date(0)]] },
+      ] } satisfies DifferentialOptions & { entryPath: string; files: Readonly<Record<string, string>> };
+    const result = await runDifferential(options);
+    expect(result.summary).toMatchObject({ verdict: 'pass', category: 'NONE', comparisons: { historical: 1, hidden: 1 } });
+  });
+});
+
+it.each(['node:fs', 'typescript', '../../../outside.js', '../missing/index.js'])(
+  'M5.5: fails closed on an import outside the in-memory graph (%s)', async specifier => {
+    await withRun(async input => {
+      const original = `import * as dependency from ${JSON.stringify(specifier)};
+        export function check() { return typeof dependency; }`;
+      const options = { ...input, entryPath, files: { ...moduleFiles, [entryPath]: original }, original, candidate: original,
+        requiredHistory: [], probes: [{ id: 'sealed', lane: 'hidden' as const, input: null }] };
+      const result = await runDifferential(options);
+      expect(result.summary).toMatchObject({ verdict: 'insufficient', category: 'EVIDENCE_INSUFFICIENT' });
+      expect(result.replay).toBeUndefined();
+    });
+  });
+
+it('M5.5: omitting callStyle passes an array as one argument', async () => {
+  await withRun(async input => {
+    const original = 'export function check(values: number[]) { return [arguments.length, values]; }';
+    const result = await runDifferential({ ...input, original, candidate: original, requiredHistory: ['array'],
+      probes: [
+        { id: 'array', lane: 'historical', input: [3, 7],
+          expectedObservation: ['return', ['array', 2, [['0', ['primitive', 1]],
+            ['1', ['array', 2, [['0', ['primitive', 3]], ['1', ['primitive', 7]]]]]]]] },
+        { id: 'empty', lane: 'hidden', input: [] },
+      ] });
+    expect(result.summary).toMatchObject({ verdict: 'pass', category: 'NONE', comparisons: { historical: 1, hidden: 1 } });
+  });
+});
+
 it('uses WAL, foreign keys, and FULL synchronization on the private challenge connection', async () => {
   await withRun(async input => {
     const db = input.store['db'];

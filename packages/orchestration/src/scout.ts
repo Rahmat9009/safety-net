@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import ts from 'typescript';
 import { z } from 'zod';
+import { containsSpan, exportedFunction, isTypeScriptTestPath, referencedPrivateInitializer } from '@safety-net/workers';
 
 const sha = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 const text = z.string().trim().min(1);
@@ -66,7 +67,7 @@ export function rankInventory(issues: readonly Finding[], readPinned: (path: str
     const scope = scopeFor(issue);
     if (!scope || scope.exclusions.length || !scope.directPublicContract || !scope.clearDecisionLink ||
       !scope.contractId.trim() || !scope.decisionId.trim() || !repoPath(scope.testPath) ||
-      !/\.(test|spec)\.tsx?$/.test(scope.testPath) || !Number.isFinite(scope.baselineMs) || scope.baselineMs < 0) {
+      !isTypeScriptTestPath(scope.testPath) || !Number.isFinite(scope.baselineMs) || scope.baselineMs < 0) {
       deny('OUT_OF_SCOPE', scope?.exclusions[0] ?? 'UNVERIFIED_SCOPE'); continue;
     }
     candidates.push({ ...located, scope, score: 6 + 2 * Number(scope.isolatedTest) +
@@ -82,14 +83,7 @@ function mapsToSymbol(issue: LocatedFinding, source: string): boolean {
   const ast = ts.createSourceFile(issue.filePath, source, ts.ScriptTarget.Latest, true);
   if (ts.transpileModule(source, { fileName: issue.filePath, reportDiagnostics: true }).diagnostics?.some(
     diagnostic => diagnostic.category === ts.DiagnosticCategory.Error)) return false;
-  let innermost: ts.Node | undefined;
-  function visit(node: ts.Node) {
-    if (node.getStart(ast) > issue.start || node.end < issue.end) return;
-    if (ts.isFunctionLike(node)) innermost = node;
-    ts.forEachChild(node, visit);
-  }
-  visit(ast);
-  return !!innermost && ts.isFunctionDeclaration(innermost) && innermost.parent === ast &&
-    innermost.name?.text === issue.symbol && !!innermost.body && issue.start >= innermost.body.getStart(ast) &&
-    !!innermost.modifiers?.some(mod => mod.kind === ts.SyntaxKind.ExportKeyword);
+  const target = exportedFunction(ast, issue.symbol);
+  return !!target && (containsSpan(target.body, issue.start, issue.end) ||
+    referencedPrivateInitializer(ast, target.body, issue.start, issue.end) !== undefined);
 }

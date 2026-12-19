@@ -106,6 +106,10 @@ export async function verifyPublication(input: { caseId: string; revision: strin
     plan.historyDigest === p.historyDigest && environmentDigest(accepted.challenge.environment) === p.environmentDigest, 'SEALED_PLAN_MISMATCH');
   const probes = [...accepted.challenge.publicProbes,
     ...plan.privateInputs.map((input, i) => ({ id: `sealed-${i}`, input, lane: 'hidden' as const }))];
+  const { entryPath, files } = accepted.challenge;
+  requireEvidence(entryPath === undefined ? files === undefined : entryPath === p.approvedFile && files &&
+    Object.entries(files).every(([path, source]) => Object.hasOwn(accepted.files, path) && accepted.files[path] === source),
+  'CHALLENGE_GRAPH_UNVERIFIED');
   const differential = { ...accepted.challenge, store: artifacts, planDigest: plan.planDigest,
     selectionDigest: plan.selectionDigest, original: accepted.files[p.approvedFile]!, candidate, symbol: p.approvedSymbol,
     probes, deadline: now() + 120_000, now };

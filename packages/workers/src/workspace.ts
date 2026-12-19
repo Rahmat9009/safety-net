@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { isTypeScriptTestPath } from './source-bindings.js';
 
 const digest = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 const safePath = (name: string) => /^[\w.-]+(?:\/[\w.-]+)*$/.test(name) &&
@@ -47,13 +48,13 @@ type Workspace = { root: string; acceptedDigest: string; verify: () => Promise<{
 
 export function withTestWorkspace<T>(files: Readonly<Record<string, string>>, testPath: string,
   work: (workspace: Workspace) => Promise<T>): Promise<T> {
-  if (!/\.(test|spec)\.tsx?$/.test(testPath)) throw new Error('UNSAFE_PATH');
+  if (!isTypeScriptTestPath(testPath)) throw new Error('UNSAFE_PATH');
   return withOneWritableFile(files, testPath, work);
 }
 
 export function withSourceWorkspace<T>(files: Readonly<Record<string, string>>, sourcePath: string, testPath: string,
   work: (workspace: Workspace) => Promise<T>): Promise<T> {
-  if (!/\.(test|spec)\.tsx?$/.test(testPath) || !Object.hasOwn(files, testPath) ||
+  if (!isTypeScriptTestPath(testPath) || !Object.hasOwn(files, testPath) ||
       !/\.tsx?$/.test(sourcePath) || /(?:(?:^|[./-])(?:test|tests|spec|config|verifier|verification)(?:[./-]|$))|(?:\.d\.ts$)/i.test(sourcePath)) {
     throw new Error('UNSAFE_SOURCE_PATH');
   }
