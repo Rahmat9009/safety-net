@@ -1,5 +1,6 @@
-import { branchForCase, caseMarker, verificationCheckName, type CheckRun, type CiJob, type CiRun, type GitHubPort,
-  type PullRequest, type ScanArtifact, type SonarAnalysis, type SonarGate, type SonarIssue, type SonarTask } from '@safety-net/integrations';
+import { bracketMainAnalysis, branchForCase, isVerificationCheck, RemoteError, renderReview, replaceReviewEvidence, reviewEvidence,
+  verificationCheckName, type CheckRun, type CiJob, type CiRun, type GitHubPort,
+  type PullRequest, type ScanArtifact, type SonarAnalysis, type SonarGate, type SonarIssue, type SonarPort, type SonarTask } from '@safety-net/integrations';
 import { Gatekeeper } from '../../packages/orchestration/src/gatekeeper.js';
 import type { GatekeeperStore } from '../../packages/orchestration/src/gatekeeper-store.js';
 import type { GatekeeperPolicy, VerifiedCandidate } from '../../packages/orchestration/src/gatekeeper-types.js';
@@ -17,7 +18,7 @@ export const policy: GatekeeperPolicy = { repo: 'fixture/rules', project: 'fixtu
   sonarCheck: { name: 'SonarQube Cloud', appId: 15, slug: 'sonarcloud' }, verificationApp: { appId: 20, slug: 'safety-net' } };
 export const h1Candidate: VerifiedCandidate = { caseId: 'case-01', repo: policy.repo, project: policy.project,
   baseSha: base, headSha: h1, testedTree: tree, prover: 'a'.repeat(64), challenger: 'b'.repeat(64), permissionId: 'm4-permit-h1',
-  issueKey: 'original', rule: 'ts:S10', sourcePath: 'src/rule.ts' };
+  issueKey: 'original', rule: 'ts:S10', sourcePath: 'src/rule.ts', testPath: 'src/rule.test.ts' };
 export const review = { assertion: 'Equal values are included', testDiff: 'assertion patch', repairDiff: 'rule patch', history: 'No conflicting history',
   challenger: 'Executed comparisons passed', outcomes: '1 required fault detected', limitations: 'Local fixture only', replay: 'npm test' };
 const repo = { full_name: policy.repo };
@@ -25,7 +26,7 @@ export const issue: SonarIssue = { key: h1Candidate.issueKey, project: policy.pr
   rule: h1Candidate.rule, issueStatus: 'OPEN', line: 3 };
 
 export interface PlatformState {
-  branchHead?: string; mainHead: string; prs: PullRequest[]; pushes: number; creates: number; publications: number;
+  branchHead?: string; mainHead: string; prs: PullRequest[]; pushes: number; creates: number; publications: number; updates: number; supersessions: number;
   attempts: number; activeRun: number; runStatus: string; runConclusion: string | null; scopeOk: boolean;
   attemptStartedAt: string | null; earlierAttemptStarts?: Record<number, string>;
   mainCi: CiRun | undefined;
@@ -33,7 +34,7 @@ export interface PlatformState {
   sonars: CheckRun[]; verifications: CheckRun[]; prIssues: SonarIssue[]; original: SonarIssue[]; equivalents: SonarIssue[];
   main: SonarAnalysis | undefined; mainGate: SonarGate; ownerApproved: boolean; protected: boolean;
 }
-export const newState = (): PlatformState => ({ mainHead: base, prs: [], pushes: 0, creates: 0, publications: 0,
+export const newState = (): PlatformState => ({ mainHead: base, prs: [], pushes: 0, creates: 0, publications: 0, updates: 0, supersessions: 0,
   attempts: 1, activeRun: 130, runStatus: 'completed', runConclusion: 'success', scopeOk: true,
   attemptStartedAt: initialStart, mainCi: undefined,
   scan: { schemaVersion: 1, repo: policy.repo, pr: 1, headSha: h1, baseSha: base, tree, runId: 130, attempt: 1, mergeSnapshotSha: synthetic,
@@ -45,7 +46,7 @@ export const newState = (): PlatformState => ({ mainHead: base, prs: [], pushes:
 });
 
 export function fixture(store: GatekeeperStore, state = newState(), hooks: {
-  step?(name: 'push' | 'create' | 'task' | 'publish' | 'checkGate'): void | Promise<void>;
+  step?(name: 'push' | 'create' | 'task' | 'publish' | 'checkGate' | 'update' | 'supersede'): void | Promise<void>;
   persist?(): void;
 } = {}) {
   const calls = { artifact: 0, checks: 0, mainGate: 0 };
@@ -69,7 +70,7 @@ export function fixture(store: GatekeeperStore, state = newState(), hooks: {
     workflowUnchanged: async () => state.scopeOk,
     listCasePulls: async () => structuredClone(state.prs),
     createPullRequest: async input => {
-      const pr = { number: 1, state: 'open' as const, html_url: 'https://github.com/fixture/rules/pull/1', body: caseMarker(input.caseId),
+      const pr = { number: 1, state: 'open' as const, html_url: 'https://github.com/fixture/rules/pull/1', body: renderReview(input.caseId, input.headSha, input.review),
         head: { sha: input.headSha, ref: branchForCase(input.caseId), repo }, base: { sha: input.baseSha, ref: 'main', repo },
         merged: false, merge_commit_sha: null, merged_by: null };
       state.creates++;
@@ -79,6 +80,17 @@ export function fixture(store: GatekeeperStore, state = newState(), hooks: {
       return structuredClone(pr);
     },
     readPullRequest: async number => structuredClone(state.prs.find(item => item.number === number)!),
+    updatePullEvidence: async input => {
+      const pr = state.prs.find(item => item.number === input.number)!;
+      const body = replaceReviewEvidence(pr.body!, reviewEvidence(input.headSha, input.review));
+      if (pr.body !== body) {
+        pr.body = body;
+        state.updates++;
+        hooks.persist?.();
+        await hooks.step?.('update');
+      }
+      return structuredClone(pr);
+    },
     latestCi: async (_workflow, head) => prRun(head),
     ciRuns: async (_workflow, head, _branch, event) => event === 'pull_request' ? [prRun(head)] : state.mainCi ? [state.mainCi] : [],
     ciAttempt: async (id, attempt) => {
@@ -101,11 +113,23 @@ export function fixture(store: GatekeeperStore, state = newState(), hooks: {
       await hooks.step?.('publish');
       return check;
     },
+    supersedeVerificationCheck: async target => {
+      const check = state.verifications.find(check => isVerificationCheck(check, target) &&
+        (target.checkId === undefined || target.checkId === check.id));
+      if (!check) throw new RemoteError('MISSING');
+      if (check.conclusion !== 'failure') {
+        check.status = 'completed';
+        check.conclusion = 'failure';
+        state.supersessions++;
+        hooks.persist?.();
+        await hooks.step?.('supersede');
+      }
+    },
     ownerApprovalAt: async (pr, head, ownerId, cutoff) => state.ownerApproved && pr === 1 && head === h1 &&
       ownerId === policy.ownerId && Date.parse(reviewTime) < Date.parse(cutoff) ? { id: 71, ownerId, headSha: head, submittedAt: reviewTime } : undefined,
     requiredChecks: async () => state.protected,
   };
-  const sonar = { projectKey: policy.project, host: 'https://sonarcloud.io',
+  const sonar: SonarPort = { projectKey: policy.project, host: 'https://sonarcloud.io',
     readTask: async (scanner: { ceTaskId: string }) => {
       state.reads.push(scanner.ceTaskId);
       hooks.persist?.();
@@ -119,6 +143,7 @@ export function fixture(store: GatekeeperStore, state = newState(), hooks: {
       return state.sonarGate;
     },
     latestMainAnalysis: async () => state.main,
+    readMainSnapshot: (revision, read) => bracketMainAnalysis(revision, () => sonar.latestMainAnalysis(), query => sonar.searchIssues(query), read),
     findMainAnalysis: async (revision: string) => state.main?.revision === revision ? state.main : undefined,
     searchIssues: async (params: { pullRequest?: number; rule?: string }) => params.pullRequest ? state.prIssues : params.rule ? state.equivalents : state.original,
   };

@@ -21,9 +21,9 @@ it('rejects unapproved and upstream targets before HTTP, and deterministically r
   expect(() => new GitHubClient({ repo: 'outside/project', allowlist: [repo], upstream: [], token: 'fixture-token', fetch: transport }))
     .toThrow('UNAPPROVED_TARGET');
   expect(branch).toMatch(/^safety-net\/[a-f0-9]{16}$/);
-  expect(renderReview(caseId, body)).toContain(caseMarker(caseId));
+  expect(renderReview(caseId, head, body)).toContain(caseMarker(caseId));
   for (const title of ['Public assertion', 'Diff A', 'Diff B', 'History disposition', 'Challenger verdict', 'Measured outcomes', 'Limitations', 'Replay command']) {
-    expect(renderReview(caseId, body)).toContain(`## ${title}`);
+    expect(renderReview(caseId, head, body)).toContain(`## ${title}`);
   }
   expect(transport).not.toHaveBeenCalled();
 });

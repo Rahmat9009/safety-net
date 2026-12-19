@@ -1,7 +1,9 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
+import { SonarClient } from '@safety-net/integrations';
+import { Gatekeeper } from './gatekeeper.js';
 import { fixture, h1Candidate, h2, issue, merge, mergedAt, ownerMerge, policy, review } from '../../../tests/fixtures/gatekeeper-platform.js';
 import { GatekeeperStore } from './gatekeeper-store.js';
 
@@ -23,12 +25,6 @@ it('C11 keeps green PR and fixed main separate, requiring owner approval of the 
   await expect(f.reconcile()).resolves.toMatchObject({ state: 'READY_FOR_REVIEW' });
   expect(f.calls.mainGate).toBe(0);
   ownerMerge(f.state);
-  f.state.ownerApproved = false;
-  await expect(f.reconcile()).resolves.toMatchObject({ state: 'READY_FOR_REVIEW', reason: 'OWNER_APPROVAL_MISSING' });
-  f.state.ownerApproved = true;
-  f.state.prs[0]!.head.sha = h2;
-  await expect(f.reconcile()).resolves.toMatchObject({ reason: 'UNVERIFIED_MERGE' });
-  f.state.prs[0]!.head.sha = h1Candidate.headSha;
   const exact = f.state.main;
   f.state.main = { key: 'other-analysis', revision: h2 };
   await expect(f.reconcile()).resolves.toMatchObject({ state: 'MERGED_PENDING_MAIN', reason: 'MAIN_ANALYSIS_MISSING' });
@@ -40,6 +36,20 @@ it('C11 keeps green PR and fixed main separate, requiring owner approval of the 
   f.state.original = [{ ...issue, issueStatus: 'FIXED' }];
   await expect(f.reconcile()).resolves.toMatchObject({ state: 'CONFIRMED_FIXED', reason: 'MAIN_EXPLICITLY_FIXED' });
   expect(f.store.current(h1Candidate.caseId)?.value).toMatchObject({ mainAnalysisId: 'main-analysis', confirmedIssueStatus: 'FIXED' });
+});
+
+it.each(['missing approval', 'different head'])('C11 withdraws readiness after a merge with %s', async scenario => {
+  const f = await pending();
+  await expect(f.reconcile()).resolves.toMatchObject({ state: 'READY_FOR_REVIEW' });
+  ownerMerge(f.state);
+  if (scenario === 'missing approval') f.state.ownerApproved = false;
+  else f.state.prs[0]!.head.sha = h2;
+  await expect(f.reconcile()).resolves.toMatchObject({ state: 'PR_PENDING', disposition: 'HOLD',
+    reason: scenario === 'missing approval' ? 'OWNER_APPROVAL_MISSING' : 'UNVERIFIED_MERGE' });
+  expect(f.state.verifications[0]?.conclusion).toBe('failure');
+  f.state.ownerApproved = true;
+  f.state.prs[0]!.head.sha = h1Candidate.headSha;
+  await expect(f.reconcile()).resolves.toMatchObject({ state: 'PR_PENDING', reason: 'UNVERIFIED_MERGE' });
 });
 
 it('C08/C09/C11 does not confirm a merge after a failed CI attempt supersedes the green attempt', async () => {
@@ -201,6 +211,28 @@ it('C12 rejects conflicting dispositions, reintroduced findings and a main issue
     return read(query);
   };
   await expect(f.reconcile()).resolves.toMatchObject({ reason: 'MAIN_ANALYSIS_CHANGED' });
+});
+
+it.each(['stable', 'new revision', 'new analysis on same revision'])('C11/C12 uses one five-read HTTP bracket (%s)', async scenario => {
+  const f = await pending();
+  await f.reconcile();
+  ownerMerge(f.state);
+  const page = { pageIndex: 1, pageSize: 100, total: 1 };
+  const fixed = { ...issue, issueStatus: 'FIXED' };
+  const analysis = { key: 'main-analysis', revision: merge };
+  const later = scenario === 'stable' ? analysis : { key: 'later-analysis', revision: scenario === 'new revision' ? h2 : merge };
+  const transport = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ paging: page, analyses: [analysis] }))
+    .mockResolvedValueOnce(Response.json({ projectStatus: { status: 'OK', conditions: [] } }))
+    .mockResolvedValueOnce(Response.json({ paging: page, issues: [fixed] }))
+    .mockResolvedValueOnce(Response.json({ paging: page, issues: [fixed] }))
+    .mockResolvedValueOnce(Response.json({ paging: page, analyses: [later] }));
+  const sonar = new SonarClient({ projectKey: policy.project, token: 'fixture', fetch: transport });
+  const gatekeeper = new Gatekeeper({ store: f.store, github: f.github, sonar, policy });
+  await expect(gatekeeper.reconcile(h1Candidate.caseId)).resolves.toMatchObject(scenario === 'stable'
+    ? { state: 'CONFIRMED_FIXED' } : { state: 'MERGED_PENDING_MAIN', disposition: 'HOLD', reason: 'MAIN_ANALYSIS_CHANGED' });
+  expect(transport.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+    '/api/project_analyses/search', '/api/qualitygates/project_status', '/api/issues/search', '/api/issues/search', '/api/project_analyses/search',
+  ]);
 });
 
 it('C13 preserves a closed unmerged PR and holds on ambiguous matches', async () => {

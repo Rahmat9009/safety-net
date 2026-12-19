@@ -68,6 +68,37 @@
     "E11": { "file": "packages/orchestration/src/debt-surgeons.test.ts", "result": "PASS" },
     "E12": { "file": "packages/orchestration/src/debt-surgeons.test.ts", "result": "PASS", "scope": "Local public counts, redaction and retry accounting" }
   },
+  "m5HardeningBatch2": {
+    "level": "local-only",
+    "baseRevision": "e8f333fac674",
+    "testedRevision": "Uncommitted platform worktree on baseRevision",
+    "toolVersions": { "node": "22.23.3", "vitest": "5.1.2" },
+    "startedAtUtc": "2026-12-19T09:44:57Z",
+    "finishedAtUtc": "2026-12-19T09:46:13Z",
+    "checks": {
+      "npm run typecheck": "PASS",
+      "npm run lint": "PASS",
+      "npm test": { "result": "PASS", "files": 26, "passed": 365, "failed": 0 },
+      "npm run coverage": { "result": "PASS", "files": 26, "passed": 365, "failed": 0,
+        "lines": { "covered": 2041, "total": 2205, "percent": 92.56 },
+        "branches": { "covered": 2161, "total": 2528, "percent": 85.48 },
+        "artifacts": ["coverage/lcov.info", "coverage/coverage-summary.json"] },
+      "live GitHub and SonarQube": "NOT_RUN"
+    },
+    "acceptance": {
+      "C07": { "result": "PASS", "file": "packages/orchestration/src/gatekeeper.test.ts", "assertion": "First-read rate limits withdraw readiness; an exact-check withdrawal survives SQLite restart and a lost PATCH response." },
+      "C08": { "result": "PASS", "file": "packages/orchestration/src/gatekeeper.test.ts", "assertion": "Removed case markers, new attempts, mismatched CI evidence and stale heads cannot keep or earn readiness." },
+      "C09": { "result": "PASS", "file": "packages/orchestration/src/gatekeeper.test.ts", "assertion": "Newer same-App failure and queued checks both block the old matching success." },
+      "C10": { "result": "PASS", "file": "packages/orchestration/src/gatekeeper.test.ts", "assertion": "A mid-search attempt change discards routes; routes are path-bound and test rework rejects a reused Prover receipt." },
+      "C11": { "result": "PASS", "file": "packages/orchestration/src/gatekeeper-main.test.ts", "assertion": "Missing owner approval withdraws readiness. Exact main confirmation needs five mocked Sonar HTTP reads on the one-page happy path." },
+      "C12": { "result": "PASS", "file": "packages/orchestration/src/gatekeeper-main.test.ts", "assertion": "A changed Sonar revision or analysis ID blocks confirmation after the issue reads." },
+      "D01": { "result": "PASS", "file": "packages/orchestration/src/durable-case-workflow.test.ts", "assertion": "Real SIGKILL follows the committed baseline; the same run finishes after restart with the exact baseline digest and baseline execution count of one." },
+      "D05": { "result": "PASS", "file": "packages/orchestration/src/gatekeeper.test.ts", "assertion": "A pushed H2 with stale PR evidence holds; recovery after an applied update preserves reviewer notes and does not duplicate the evidence block." }
+    },
+    "limitations": ["GitHub and Sonar responses were mocked; deployed permissions, branch protection, completed-check updates, and live quality gates were not checked.",
+      "GitHub PR body replacement preserves the notes it reads but is not a conditional compare-and-swap against simultaneous human edits.",
+      "Neon provided one advisory design review; local tests, not Neon, verified behavior."]
+  },
   "limitations": [
     "Package A Prover unit tests exercise local evidence evaluation. Package B runs real Omega and fresh Vitest processes with a synthetic fault, normalized inventory and an offline writer double.",
     "M4 uses actual local Omega, Node child processes, Vitest and LCOV with an offline writer double and the synthetic boundary fixture. The production kernel sandbox and real Tirion/model execution were not calibrated.",

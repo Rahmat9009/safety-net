@@ -43,6 +43,7 @@ async function main() {
     },
   };
 
+  console.log("WORKER_READY");
   if (mode === "start") {
     const result = await startDurableCaseRun({
       dbPath,

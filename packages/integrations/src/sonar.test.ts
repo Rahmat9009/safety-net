@@ -95,3 +95,68 @@ it('restarts a changed main snapshot, holds if it moves again, and rejects malfo
   await expect(sonar.readTask(scanner)).rejects.toThrow('INVALID_RESPONSE');
   await expect(sonar.qualityGate('a1')).rejects.toThrow('INVALID_RESPONSE');
 });
+
+it.each([
+  ['oversize', 'x'.repeat(16_385)], ['duplicate', `${report}ceTaskId=other\n`],
+  ['malformed', `${report}not-an-entry\n`], ['missing ID', `projectKey=${projectKey}\nserverUrl=${host}\n`],
+  ['untrusted host', `projectKey=${projectKey}\nceTaskId=task\n`],
+])('rejects %s scanner metadata before making any request', (kind, metadata) => {
+  expect(() => parseScannerReport(metadata)).toThrow(kind === 'untrusted host' ? 'UNAPPROVED_TARGET' : 'INVALID_RESPONSE');
+});
+
+it('rejects a task from another configured region or project without sending credentials', async () => {
+  const transport = vi.fn<typeof fetch>();
+  const sonar = new SonarClient({ projectKey, token, fetch: transport });
+  await expect(sonar.readTask({ ...scanner, serverUrl: 'https://sonarqube.us' })).rejects.toThrow('UNAPPROVED_TARGET');
+  await expect(sonar.readTask({ ...scanner, projectKey: 'Fixture_project' })).rejects.toThrow('UNAPPROVED_TARGET');
+  expect(transport).not.toHaveBeenCalled();
+});
+
+it('accepts a legacy reopened active issue and refuses closed or misclassified records', async () => {
+  const row = { key: 'case', project: projectKey, rule: 'ts:S1', component: `${projectKey}:a.ts` };
+  const page = (issues: unknown[]) => Response.json({ paging: { pageIndex: 1, pageSize: 100, total: issues.length }, issues });
+  const transport = vi.fn<typeof fetch>().mockResolvedValueOnce(page([{ ...row, status: 'REOPENED' }]))
+    .mockResolvedValueOnce(page([{ ...row, issueStatus: 'REOPENED' }]))
+    .mockResolvedValueOnce(page([{ ...row, issueStatus: 'FIXED' }]))
+    .mockResolvedValueOnce(page([{ ...row, issueStatus: 'OPEN', project: 'foreign-project' }]))
+    .mockResolvedValueOnce(page([{ ...row, issueStatus: 'OPEN', key: 'wrong-key' }]))
+    .mockResolvedValueOnce(page([{ ...row, issueStatus: 'OPEN', rule: 'ts:S2' }]))
+    .mockResolvedValueOnce(page([row]));
+  const sonar = new SonarClient({ projectKey, token, fetch: transport });
+  await expect(sonar.searchIssues({ pullRequest: 2 })).resolves.toMatchObject([{ status: 'REOPENED' }]);
+  for (let i = 0; i < 6; i++) {
+    await expect(sonar.searchIssues({ pullRequest: 2, issueKey: 'case', rule: 'ts:S1' })).rejects.toThrow('INVALID_RESPONSE');
+  }
+});
+
+it.each(['duplicate key', 'changed total', 'wrong page', 'wrong page size', 'incomplete', 'oversized'])('refuses unsafe Sonar pagination (%s)', async variant => {
+  const rows = Array.from({ length: 100 }, (_, i) => ({ key: `row${i}`, project: projectKey, rule: 'ts:S1', component: `${projectKey}:a.ts`, issueStatus: 'OPEN' }));
+  const first = { pageIndex: variant === 'wrong page' ? 2 : 1, pageSize: variant === 'wrong page size' ? 99 : 100, total: variant === 'oversized' ? 10_001 : 101 };
+  const transport = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ paging: first, issues: variant === 'incomplete' ? rows.slice(1) : rows }))
+    .mockResolvedValueOnce(Response.json({ paging: { pageIndex: 2, pageSize: 100, total: variant === 'changed total' ? 102 : 101 }, issues: [rows[0]] }));
+  const sonar = new SonarClient({ projectKey, token, fetch: transport });
+  await expect(sonar.searchIssues({ pullRequest: 4 })).rejects.toThrow('INVALID_RESPONSE');
+  expect(transport).toHaveBeenCalledTimes(['duplicate key', 'changed total'].includes(variant) ? 2 : 1);
+});
+
+it('keeps the main search bracket for general inventory and refuses to search a missing snapshot', async () => {
+  const revision = 'f'.repeat(40);
+  const analyses = (...rows: unknown[]) => Response.json({ paging: { pageIndex: 1, pageSize: 100, total: rows.length }, analyses: rows });
+  const transport = vi.fn<typeof fetch>().mockResolvedValueOnce(analyses({ key: 'main', revision }))
+    .mockResolvedValueOnce(Response.json({ paging: { pageIndex: 1, pageSize: 100, total: 0 }, issues: [] }))
+    .mockResolvedValueOnce(analyses({ key: 'main', revision })).mockResolvedValueOnce(analyses()).mockResolvedValueOnce(analyses());
+  const sonar = new SonarClient({ projectKey, token, fetch: transport });
+  await expect(sonar.searchIssues({})).resolves.toEqual([]);
+  await expect(sonar.searchIssues({})).rejects.toThrow('MISSING');
+  await expect(sonar.findMainAnalysis(revision)).resolves.toBeUndefined();
+});
+
+it.each([{ pageIndex: 2, pageSize: 100, total: 1 }, { pageIndex: 1, pageSize: 50, total: 1 }, { pageIndex: 1, pageSize: 100, total: 2 }])(
+  'rejects a malformed latest-analysis page before exposing a snapshot (%j)', async paging => {
+    const revision = 'e'.repeat(40);
+    const transport = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ paging, analyses: [{ key: 'main', revision }] }));
+    const sonar = new SonarClient({ projectKey, token, fetch: transport });
+    const read = vi.fn();
+    await expect(sonar.readMainSnapshot(revision, read)).rejects.toThrow('INVALID_RESPONSE');
+    expect(read).not.toHaveBeenCalled();
+  });
