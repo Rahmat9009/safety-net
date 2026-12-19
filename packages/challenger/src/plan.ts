@@ -91,7 +91,7 @@ export interface ChallengePlan {
 export async function buildChallengePlan(input: ChallengePlanInput): Promise<ChallengePlan> {
   const targetCount = input.targetCount ?? 32;
   const reserveCount = input.reserveCount ?? 16;
-  const publicExclusions = input.publicExclusions ?? [];
+  const publicExclusions = [...new Set(input.publicExclusions)].sort(compareCanonicalText);
 
   const privateInputs: unknown[] = [];
   const privateHashes: string[] = [];
@@ -135,7 +135,7 @@ export async function buildChallengePlan(input: ChallengePlanInput): Promise<Cha
     String(reserveCount),
     finalStatus,
     String(finiteDomainExhausted),
-    JSON.stringify([...publicExclusions].sort(compareCanonicalText)),
+    JSON.stringify(publicExclusions),
     privateHashes.join(','),
     reserveHashes.join(','),
   ].join('|');
@@ -167,11 +167,11 @@ export async function buildChallengePlan(input: ChallengePlanInput): Promise<Cha
   };
 }
 
-export function redactPlanForWriter(plan: ChallengePlan): Omit<ChallengePlan, 'privateInputs' | 'reserveInputs' | 'seed'> {
+export function redactPlanForWriter(plan: ChallengePlan): Omit<ChallengePlan, 'privateInputs' | 'privateHashes' | 'reserveInputs' | 'reserveHashes' | 'seed'> {
   const { caseId, revision, historyDigest, generatorVersion, comparatorVersion, targetCount, reserveCount, publicExclusions,
-    privateHashes, reserveHashes, publicInputs, publicHashes, status, finiteDomainExhausted, planDigest, selectionDigest } = plan;
+    publicInputs, publicHashes, status, finiteDomainExhausted, planDigest, selectionDigest } = plan;
   return { caseId, revision, historyDigest, generatorVersion, comparatorVersion, targetCount, reserveCount, publicExclusions,
-    privateHashes, reserveHashes, publicInputs, publicHashes, status, finiteDomainExhausted, planDigest, selectionDigest };
+    publicInputs, publicHashes, status, finiteDomainExhausted, planDigest, selectionDigest };
 }
 
 export function promoteReserve(
@@ -183,7 +183,9 @@ export function promoteReserve(
   const newPrivateHashes = [...plan.privateHashes];
   const newReserveInputs = [...plan.reserveInputs];
   const newReserveHashes = [...plan.reserveHashes];
-  const newPublicExclusions = [...plan.publicExclusions];
+  const exclusions = new Set(plan.publicExclusions);
+  const newPublicInputs = [...plan.publicInputs];
+  const newPublicHashes = [...plan.publicHashes];
 
   let promotedCount = 0;
   let insufficientReserves = false;
@@ -191,7 +193,16 @@ export function promoteReserve(
   for (let i = 0; i < newPrivateHashes.length; i++) {
     const hash = newPrivateHashes[i];
     if (hash !== undefined && exposedSet.has(hash)) {
-      newPublicExclusions.push(canonicalSerialize(newPrivateInputs[i]));
+      const input = newPrivateInputs[i];
+      exclusions.add(canonicalSerialize(input));
+      if (!newPublicHashes.includes(hash)) {
+        newPublicInputs.push(input);
+        newPublicHashes.push(hash);
+      }
+      while (newReserveHashes.length && exposedSet.has(newReserveHashes[0]!)) {
+        newReserveInputs.shift();
+        newReserveHashes.shift();
+      }
       if (newReserveInputs.length > 0) {
         const promotedInput = newReserveInputs.shift()!;
         const promotedHash = newReserveHashes.shift()!;
@@ -204,7 +215,8 @@ export function promoteReserve(
     }
   }
 
-  const selectionDigestInput = [plan.planDigest, newPublicExclusions.sort(compareCanonicalText).join(','), newPrivateHashes.join(',')].join('|');
+  const newPublicExclusions = [...exclusions].sort(compareCanonicalText);
+  const selectionDigestInput = [plan.planDigest, newPublicExclusions.join(','), newPrivateHashes.join(',')].join('|');
   const selectionDigest = sha256Hex(selectionDigestInput);
 
   const updatedPlan: ChallengePlan = {
@@ -214,6 +226,8 @@ export function promoteReserve(
     reserveInputs: newReserveInputs,
     reserveHashes: newReserveHashes,
     publicExclusions: newPublicExclusions,
+    publicInputs: newPublicInputs,
+    publicHashes: newPublicHashes,
     selectionDigest,
     status: insufficientReserves && !plan.finiteDomainExhausted ? 'INSUFFICIENT' : plan.status,
   };

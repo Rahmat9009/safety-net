@@ -19,7 +19,7 @@ export class GatekeeperStore {
       fchmodSync(fd, 0o600);
     } finally { closeSync(fd); }
     this.db = new DatabaseSync(path);
-    this.db.exec(`PRAGMA busy_timeout = 5000; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;
+    this.db.exec(`PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;
       BEGIN IMMEDIATE;
       CREATE TABLE IF NOT EXISTS m5_review (case_id TEXT NOT NULL, head TEXT NOT NULL,
         version INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(case_id, head));

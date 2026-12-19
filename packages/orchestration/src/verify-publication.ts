@@ -7,7 +7,7 @@ import { evaluateProof } from '../../mutation/src/index.js';
 import { validateSourceEdit } from '../../workers/src/index.js';
 import { withSourceWorkspace } from '../../workers/src/workspace.js';
 import type { NetBuildersStore, ScopedPermission } from './net-builders-store.js';
-import { proverKey, repairKey, type AcceptedRepair, type ProverArtifact } from './publication-evidence.js';
+import { historyProbesMatch, proverKey, repairKey, type AcceptedRepair, type ProverArtifact } from './publication-evidence.js';
 import { readPublicationTree, type PublicationTree } from './publication-tree.js';
 import { engineeringGate, mapCandidateFault, mappedFaultPassed } from './repair-gates.js';
 
@@ -83,6 +83,8 @@ export async function verifyPublication(input: { caseId: string; revision: strin
   requireEvidence(same(permissions.readWriterReceipt(accepted.writerReceiptKey), { edit: accepted.scope, acceptedAtMs: accepted.acceptedAtMs }),
     'AST_SCOPE_UNVERIFIED');
   const prover = verifyProver(artifacts.read<ProverArtifact>(proverKey(caseId, revision, p.certificateDigest), 'prover'), p);
+  requireEvidence(historyProbesMatch(prover, accepted.challenge.publicProbes.filter(probe => probe.lane === 'historical'),
+    accepted.challenge.requiredHistory), 'HISTORY_PROBES_UNVERIFIED');
   await verifyScope(directory, tree, accepted, p, prover);
   const tested = accepted.engineering.gitTree;
   requireEvidence(tested && tested.base === p.baselineSha && tested.testCommit === tree.testCommit &&

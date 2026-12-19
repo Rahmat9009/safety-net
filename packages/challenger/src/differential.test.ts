@@ -2,14 +2,15 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { integer, record, constant } from 'fast-check';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { OBSERVATION_COMPARATOR, PrivateChallengeStore, runDifferential, verifyPrivateReplay,
   type DifferentialOptions } from './index.js';
 
 const hidden = 'NEVER-PUBLIC-CHALLENGER-SENTINEL';
-async function withRun(test: (input: DifferentialOptions) => Promise<void>) {
+async function withRun(test: (input: DifferentialOptions, dbPath: string) => Promise<void>) {
   const folder = await mkdtemp(join(tmpdir(), 'local-fixture-challenger-'));
-  const store = new PrivateChallengeStore(join(folder, 'private.db'));
+  const dbPath = join(folder, 'private.db');
+  const store = new PrivateChallengeStore(dbPath);
   try {
     const original = await readFile('fixtures/boundary/boundary.ts', 'utf8');
     const candidate = await readFile('fixtures/boundary/wrong-refactor.ts', 'utf8');
@@ -20,7 +21,7 @@ async function withRun(test: (input: DifferentialOptions) => Promise<void>) {
       comparatorVersion: OBSERVATION_COMPARATOR, shrinkVersion: 'record-v1', batchTimeoutMs: 20_000,
       probes: [{ id: 'old', lane: 'historical', input: { seconds: -1 }, expectedObservation: ['return', ['primitive', 'reverse']] },
         { id: 'visible', lane: 'public', input: { seconds: 1 } }, { id: hidden, lane: 'hidden', input: { seconds: 0, padding: 999 } }],
-      requiredHistory: ['old'], shrink: record({ seconds: constant(0), padding: integer() }) });
+      requiredHistory: ['old'], shrink: record({ seconds: constant(0), padding: integer() }) }, dbPath);
   } finally { store.close(); await rm(folder, { recursive: true, force: true }); }
 }
 
@@ -67,6 +68,48 @@ it('E09: missing historical check, unavailable comparison, timeout and unknown c
         input: { seconds: 10 } }], requiredHistory: [] }]) {
       expect((await runDifferential({ ...input, ...change })).summary.verdict).toBe('insufficient');
     }
+  });
+});
+
+it('E10: resumes a persisted mismatch after the batch timeout but before the overall deadline', async () => {
+  await withRun(async (input, dbPath) => {
+    let time = 1_000;
+    const options = { ...input, now: () => time, deadline: time + 3 * input.batchTimeoutMs, maxReductions: 0 };
+    const save = vi.spyOn(input.store, 'save');
+    const crash = new Error('controller interrupted after batch receipt');
+    await expect(runDifferential({ ...options, afterReceipt(phase) {
+      if (phase === 'batch') throw crash;
+    } })).rejects.toBe(crash);
+    const receipts = save.mock.calls;
+    expect(receipts.map(([, name]) => name)).toEqual(['batch:0']);
+
+    const resumedStore = new PrivateChallengeStore(dbPath);
+    try {
+      const receipt = resumedStore.read<{ deadline: number }>(receipts[0]![0], 'batch:0');
+      expect(receipt).toMatchObject({ deadline: time + input.batchTimeoutMs, historyConflict: false,
+        mismatch: { id: hidden } });
+      time += input.batchTimeoutMs + 5_000;
+      expect(time).toBeGreaterThan(receipt!.deadline);
+      expect(time).toBeLessThan(options.deadline);
+      const result = await runDifferential({ ...options, store: resumedStore });
+      expect(result.summary).toMatchObject({ verdict: 'fail', category: 'BEHAVIOR_DIFFERENCE' });
+    } finally { resumedStore.close(); }
+  });
+});
+
+it('accepts the specified 120 second batch timeout', async () => {
+  await withRun(async input => {
+    const result = await runDifferential({ ...input, candidate: input.original, batchTimeoutMs: 120_000 });
+    expect(result.summary.verdict).toBe('pass');
+  });
+});
+
+it('uses WAL, foreign keys, and FULL synchronization on the private challenge connection', async () => {
+  await withRun(async input => {
+    const db = input.store['db'];
+    expect(db.prepare('PRAGMA foreign_keys').get()).toEqual({ foreign_keys: 1 });
+    expect(db.prepare('PRAGMA synchronous').get()).toEqual({ synchronous: 2 });
+    expect(db.prepare('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'wal' });
   });
 });
 

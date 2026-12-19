@@ -21,6 +21,9 @@ export class NetBuildersStore {
     } finally { closeSync(fd); }
     this.db = new DatabaseSync(path);
     this.db.exec(`PRAGMA busy_timeout = 5000;
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = FULL;
+      PRAGMA foreign_keys = ON;
       CREATE TABLE IF NOT EXISTS m3_private_plans (id TEXT PRIMARY KEY, payload BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS m3_writer_receipts (id TEXT PRIMARY KEY, payload TEXT);
       CREATE TABLE IF NOT EXISTS m3_source_permissions (id TEXT PRIMARY KEY, payload TEXT NOT NULL, consumed INTEGER);
@@ -99,11 +102,13 @@ export class NetBuildersStore {
   }
   /** Exactly one successor can be derived from a rejected first permit. */
   retry(id: string, now: number, deadline: number): ScopedPermission {
-    const prior = this.get(id);
-    if (!prior || prior.attempt !== 1 || prior.consumedAtMs === null || !Number.isSafeInteger(now) ||
-        now < prior.consumedAtMs || now >= deadline || now >= prior.expiresAtMs) throw new Error('RETRY_NOT_ALLOWED');
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      const prior = this.get(id);
+      if (!prior || prior.attempt !== 1 || prior.consumedAtMs === null || prior.revokedAtMs !== null ||
+          !Number.isSafeInteger(now) || now < prior.consumedAtMs || now >= deadline || now >= prior.expiresAtMs) {
+        throw new Error('RETRY_NOT_ALLOWED');
+      }
       this.revoke(id, now);
       const permit = this.issue({ ...prior, permissionId: `${id}:retry`, attempt: 2, issuedAtMs: now,
         expiresAtMs: Math.min(deadline, prior.expiresAtMs), consumedAtMs: null, revokedAtMs: null });

@@ -141,7 +141,7 @@ export async function runNetBuilders(options: NetBuildersOptions) {
     }
     const candidate = record.candidate!;
     if (phase[0] === 'history') {
-      const history = await options.history(candidate);
+      const history = structuredClone(await options.history(candidate));
       if (history.baselineSha !== candidate.baselineSha || history.sourcePath !== candidate.filePath ||
           history.testPath !== candidate.scope.testPath || history.status === 'CONFLICT' || !artifactDigestSchema.safeParse(history.digest).success ||
           (history.status === 'SUPPORTED' && !history.publicExamples?.length) || (history.publicExamples?.length ?? 0) > 3) {
@@ -160,7 +160,7 @@ export async function runNetBuilders(options: NetBuildersOptions) {
       record.gap = gap;
       advance(record, 'GAP_CONFIRMED');
     } else if (phase[0] === 'challenge') {
-      const plan = secure.readPlan(planKey) ?? secure.seal(planKey, await options.challenge(candidate, record.history!));
+      const plan = secure.readPlan(planKey) ?? secure.seal(planKey, await options.challenge(candidate, structuredClone(record.history!)));
       if (!plan || plan.status !== 'READY' || plan.caseId !== options.caseId || plan.revision !== options.revision ||
           plan.historyDigest !== record.history?.digest || !artifactDigestSchema.safeParse(plan.planDigest).success ||
           !artifactDigestSchema.safeParse(plan.selectionDigest).success || !plan.privateInputs.length ||
@@ -223,6 +223,7 @@ export async function runNetBuilders(options: NetBuildersOptions) {
       const artifact: ProverArtifact = { evidence, candidate, shiftId: options.shiftId, caseId: options.caseId,
         revision: options.revision, before: edit.before, after: edit.after, history: record.history!.status,
         historyDigest: record.history!.digest, selection: sealedDigest(final),
+        historyExamples: record.history!.publicExamples ?? [],
         ...(options.publicationTarget ? { target: options.publicationTarget } : {}) };
       try { artifacts.save(proverKey(options.caseId, options.revision, certificateDigest), 'prover', artifact); }
       finally { artifacts.close(); }

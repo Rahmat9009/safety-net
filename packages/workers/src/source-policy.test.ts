@@ -49,6 +49,12 @@ it.each([
   expect(() => validateSourceEdit(original, candidate, scope)).toThrow();
 });
 
+it.each(['v8 ignore next', 'c8 ignore next', 'istanbul ignore next', 'tslint:disable',
+  'biome-ignore lint/suspicious/noExplicitAny: fixture'])('rejects source analyzer suppression %s', directive => {
+  const candidate = replacement.replace('if (', `/* ${directive} */ if (`);
+  expect(() => validateSourceEdit(original, candidate, scope)).toThrow('ANALYZER_SUPPRESSION');
+});
+
 it('B06: admits only an explicitly authorized non-exported private helper', () => {
   const candidate = original.replace('return n < 5;', 'return helper(n);') + '\nfunction helper(n: number): boolean { return n < 5; }\n';
   expect(() => validateSourceEdit(original, candidate, scope)).toThrow();

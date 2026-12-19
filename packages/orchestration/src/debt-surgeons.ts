@@ -6,7 +6,7 @@ import { environmentDigest, OBSERVATION_COMPARATOR, PrivateChallengeStore, runDi
 import { canonicalSerialize, sha256Hex } from '../../challenger/src/plan.js';
 import { runScopedSourceEdit, type WorkerDriver } from '../../workers/src/index.js';
 import { NetBuildersStore, type ScopedPermission } from './net-builders-store.js';
-import { repairKey, type AcceptedRepair, type ChallengeInputs } from './publication-evidence.js';
+import { historyProbesMatch, proverKey, repairKey, type AcceptedRepair, type ChallengeInputs, type ProverArtifact } from './publication-evidence.js';
 import { engineeringGate, mapCandidateFault, mappedFaultPassed, type EngineeringEvidence, type FaultMapping,
   type FaultObservation } from './repair-gates.js';
 
@@ -97,6 +97,13 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
     return plan;
   }
 
+  function historyVerified(permit: ScopedPermission) {
+    const prover = privateStore.read<ProverArtifact>(proverKey(permit.caseId, permit.caseRevision, permit.certificateDigest), 'prover');
+    if (!prover && permit.publicationProverDigest === undefined) return true;
+    return prover !== undefined && sealedDigest(prover) === permit.publicationProverDigest &&
+      prover.historyDigest === permit.historyDigest && historyProbesMatch(prover, options.historyProbes, options.requiredHistory);
+  }
+
   async function fix(record: RepairResult, attempt: number) {
     if (record.state !== 'PROTECTED') return;
     const permit = ctrl.get(permitId(attempt));
@@ -109,6 +116,7 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
     const testPath = permit.lockedTestPath;
     const testDiffDigest = permit.testDiffDigest;
     try { loadPlan(permit); } catch { ctrl.revoke(permit.permissionId, now()); stop(record, 'SEALED_PLAN_MISMATCH'); return; }
+    if (!historyVerified(permit)) { stop(record, 'HISTORY_PROBES_UNVERIFIED'); return; }
     transition(record, 'REFACTORING');
     const receipt = await ctrl.writeOnce(receiptKey(attempt), async (): Promise<EditReceipt | null> => {
       if (!ctrl.consume(permit.permissionId, { ...options.current, currentTimeMs: now() })) {
@@ -145,6 +153,7 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
         entry.candidateDigest !== sourceDigest(receipt.edit.source) || now() >= options.deadline) {
       stop(record, 'CANDIDATE_UNVERIFIED'); return;
     }
+    if (!historyVerified(permit)) { stop(record, 'HISTORY_PROBES_UNVERIFIED'); return; }
     const plan = loadPlan(permit);
     const snapshot: CandidateSnapshot = Object.freeze({ source: receipt.edit.source, digest: entry.candidateDigest,
       files: Object.freeze({ ...options.files, [permit.approvedFile]: receipt.edit.source }),

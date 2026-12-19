@@ -62,6 +62,46 @@ describe('Prover', () => {
       faults: [{ verdict: 'INELIGIBLE' }] });
   });
 
+  it('rejects a forged fingerprint even when the coupling and all runs repeat it', () => {
+    const input = proof();
+    const [mandatory] = input.mandatoryFaults;
+    const fingerprint = 'f'.repeat(64);
+    expect(mandatory.fault.fingerprint).not.toBe(fingerprint);
+    const fault = { ...mandatory.fault, fingerprint };
+    const coupling = { ...mandatory.coupling!, faultFingerprint: fingerprint };
+    const rebind = (run: MutatedRun): MutatedRun => ({ ...run, faultFingerprint: fingerprint });
+    const evidence = { ...input, mandatoryFaults: [{ ...mandatory, fault, coupling,
+      originalRuns: mandatory.originalRuns.map(rebind), strengthenedRuns: mandatory.strengthenedRuns.map(rebind),
+      removal: rebind(mandatory.removal!),
+    }] };
+    expect.soft(classifyMutantForIssue(fault, input.issue, coupling)).toBe('INELIGIBLE');
+    expect(evaluateProof(evidence)).toMatchObject({ sourceEligible: false, faults: [{ verdict: 'INELIGIBLE' }] });
+  });
+
+  it.each([`./${filePath}`, `src/../${filePath}`])('rejects a matching but uncanonical path %s', path => {
+    const input = proof();
+    const [mandatory] = input.mandatoryFaults;
+    expect(classifyMutantForIssue({ ...mandatory.fault, filePath: path }, { ...input.issue, filePath: path },
+      { ...mandatory.coupling!, filePath: path })).toBe('INELIGIBLE');
+  });
+
+  it('rejects a coupling bound to different original text', () => {
+    const input = proof();
+    const [mandatory] = input.mandatoryFaults;
+    const coupling = { ...mandatory.coupling!, originalTextHash: 'f'.repeat(64), sourceTree: input.sourceTree };
+    expect.soft(classifyMutantForIssue(mandatory.fault, input.issue, coupling)).toBe('INELIGIBLE');
+    expect(evaluateProof({ ...input, mandatoryFaults: [{ ...mandatory, coupling }] }))
+      .toMatchObject({ sourceEligible: false, faults: [{ verdict: 'INELIGIBLE' }] });
+  });
+
+  it('rejects proof when the coupling is bound to a different source tree', () => {
+    const input = proof();
+    const [mandatory] = input.mandatoryFaults;
+    const coupling = { ...mandatory.coupling!, originalTextHash: mandatory.fault.originalTextHash, sourceTree: 'different-tree' };
+    expect(evaluateProof({ ...input, mandatoryFaults: [{ ...mandatory, coupling }] }))
+      .toMatchObject({ sourceEligible: false, faults: [{ verdict: 'INELIGIBLE' }] });
+  });
+
   it('A06: two distinct nonempty passing baseline runs are mandatory', () => {
     const input = proof();
     const failed = { ...suite('fail'), outcome: 'FAIL' as const };

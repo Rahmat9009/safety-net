@@ -75,7 +75,7 @@ function valid(options: DifferentialOptions) {
     new Set(probes.map(probe => probe.id)).size === probes.length &&
     new Set(requiredHistory).size === requiredHistory.length && requiredHistory.length === histories.length &&
     histories.every(probe => requiredHistory.includes(probe.id) && Object.hasOwn(probe, 'expectedObservation')) &&
-    Number.isSafeInteger(batchTimeoutMs) && batchTimeoutMs > 0 && batchTimeoutMs <= 60_000 &&
+    Number.isSafeInteger(batchTimeoutMs) && batchTimeoutMs > 0 && batchTimeoutMs <= 120_000 &&
     Number.isSafeInteger(max) && max >= 0 && max <= 100;
 }
 
@@ -118,13 +118,15 @@ export async function runDifferential(options: DifferentialOptions): Promise<{ s
     if (receipt.historyConflict) return { summary };
     if (!receipt.mismatch) continue;
     const original = receipt.mismatch;
+    // The persisted batch deadline is diagnostic only; replay gets a fresh budget on each invocation.
+    const replayDeadline = Math.min(options.deadline ?? Infinity, now() + options.batchTimeoutMs);
     let progress: Reduction;
     const probe = (input: unknown): Probe => ({ id: original.id, lane: original.lane, input });
     try {
       progress = options.store.read<Reduction>(key, 'reduction') ?? { best: original, attempts: 0, reproduced: false, done: false };
       if (!progress.reproduced) {
         for (let i = 0; i < 2; i++) {
-          const [again] = await compare([probe(original.input)], receipt.deadline);
+          const [again] = await compare([probe(original.input)], replayDeadline);
           if (!again || !equal(original, again)) return { summary };
         }
         progress = { ...progress, reproduced: true };
@@ -136,7 +138,7 @@ export async function runDifferential(options: DifferentialOptions): Promise<{ s
     const limit = options.maxReductions ?? 100;
     const shrink = options.shrink;
     if (shrink && !progress.done) {
-      while (progress.attempts < limit && now() < receipt.deadline) {
+      while (progress.attempts < limit && now() < replayDeadline) {
         let candidates: Iterator<{ value: unknown }>;
         try {
           if (!shrink.canShrinkWithoutContext(progress.best.input)) break;
@@ -144,16 +146,16 @@ export async function runDifferential(options: DifferentialOptions): Promise<{ s
         } catch { break; }
         let improved = false;
         let unsettled = false;
-        while (progress.attempts < limit && now() < receipt.deadline) {
+        while (progress.attempts < limit && now() < replayDeadline) {
           let next: IteratorResult<{ value: unknown }>;
           try { next = candidates.next(); } catch { break; }
-          if (next.done || now() >= receipt.deadline) break;
+          if (next.done || now() >= replayDeadline) break;
           progress.attempts++;
           options.store.save(key, 'reduction', progress, true);
           try {
-            const [row] = await compare([probe(next.value.value)], receipt.deadline);
+            const [row] = await compare([probe(next.value.value)], replayDeadline);
             if (row && different(row) && equal(failureShape(row), failureShape(original))) {
-              const [check] = await compare([probe(next.value.value)], receipt.deadline);
+              const [check] = await compare([probe(next.value.value)], replayDeadline);
               if (check && equal(row, check)) { progress.best = row; improved = true; }
             }
           } catch { unsettled = true; }

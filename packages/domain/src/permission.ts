@@ -42,6 +42,9 @@ export type PermissionDenyReason =
   | "ALREADY_REVOKED"
   | "ALREADY_CONSUMED"
   | "EXPIRED"
+  | "NON_FINITE_TIMESTAMP"
+  | "INVALID_VALIDITY_WINDOW"
+  | "NOT_YET_VALID"
   | "TTL_EXCEEDED"
   | "BASELINE_MISMATCH"
   | "TEST_TREE_MISMATCH"
@@ -76,7 +79,14 @@ export function validateSourcePermission(
   if (permission.consumedAtMs !== null) {
     reasons.push("ALREADY_CONSUMED");
   }
-  if (context.currentTimeMs >= permission.expiresAtMs) {
+  if (![context.currentTimeMs, permission.issuedAtMs, permission.expiresAtMs,
+    permission.consumedAtMs ?? 0, permission.revokedAtMs ?? 0].every(Number.isFinite)) {
+    reasons.push("NON_FINITE_TIMESTAMP");
+  } else if (permission.expiresAtMs <= permission.issuedAtMs) {
+    reasons.push("INVALID_VALIDITY_WINDOW");
+  } else if (context.currentTimeMs < permission.issuedAtMs) {
+    reasons.push("NOT_YET_VALID");
+  } else if (context.currentTimeMs >= permission.expiresAtMs) {
     reasons.push("EXPIRED");
   }
   if (permission.expiresAtMs - permission.issuedAtMs > 30 * 60 * 1000) {

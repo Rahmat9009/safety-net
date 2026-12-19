@@ -6,7 +6,7 @@ import { withSourceWorkspace } from './workspace.js';
 export interface SourceScope { symbol: string; span: { start: number; end: number }; privateHelper?: string }
 const deny = (reason: string): never => { throw new Error(reason); };
 const digest = (text: string) => createHash('sha256').update(text).digest('hex');
-const directive = /NOSONAR|@ts-(?:ignore|expect-error|nocheck)|eslint-disable/gi;
+const directive = /NOSONAR|@ts-(?:ignore|expect-error|nocheck)|eslint-disable|\b(?:v8|c8|istanbul)\s+ignore\b|\btslint\s*:\s*disable\b|\bbiome-ignore\b/gi;
 
 export function validateSourceEdit(original: string, candidate: string, scope: SourceScope) {
   const parse = (source: string) => {

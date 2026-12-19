@@ -76,6 +76,14 @@ describe('source workspace path policy', () => {
 
 describe('test AST policy', () => {
   const validate = (candidate: string, baseline = original) => validateTestEdit(baseline, candidate, './source.js', 'threshold');
+
+  it.each(['c8 ignore next', 'biome-ignore lint/suspicious/noExplicitAny: fixture'])('rejects appended %s', directive => {
+    expect(() => validate(`${original}/* ${directive} */\n${addition}`)).toThrow('UNSUPPORTED_DIRECTIVE');
+  });
+
+  it('rejects an added test that reuses an original test name', () => {
+    expect(() => validate(original + addition.replace("'edge'", "'old'"))).toThrow('DUPLICATE_TEST');
+  });
   it.each([
     ['removed assertion', original.replace('expect(threshold(3)).toBe(true)', '{}')],
     ['weakened assertion', original.replace('.toBe(true)', '.toBeTruthy()')],

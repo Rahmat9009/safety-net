@@ -59,6 +59,10 @@ export function verificationId(record: ReviewRecord, scan: ScanBinding, analysis
 
 export function checkPassed(check: CheckRun | undefined) { return check?.status === 'completed' && check.conclusion === 'success'; }
 
+export function policyChecksPassed(policy: GatekeeperPolicy, checks: CheckRun[], head: string) {
+  return (policy.requiredChecks ?? []).every(provider => checkPassed(checkFor(checks, head, provider)));
+}
+
 export function gatePassed(gate: SonarGate) {
   return gate.status === 'OK' && gate.conditions.every(condition => condition.status === 'OK' || condition.status === 'NONE');
 }

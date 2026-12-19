@@ -13,7 +13,11 @@ export class PrivateChallengeStore {
       fchmodSync(fd, 0o600);
     } finally { closeSync(fd); }
     this.db = new DatabaseSync(path);
-    this.db.exec(`PRAGMA busy_timeout = 5000; CREATE TABLE IF NOT EXISTS m4_challenge_receipts (
+    this.db.exec(`PRAGMA busy_timeout = 5000;
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = FULL;
+      PRAGMA foreign_keys = ON;
+      CREATE TABLE IF NOT EXISTS m4_challenge_receipts (
       run TEXT NOT NULL, name TEXT NOT NULL, digest TEXT NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (run, name));`);
   }
   close() { this.db.close(); }
