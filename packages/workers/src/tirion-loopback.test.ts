@@ -1,10 +1,10 @@
 import { spawn as spawnChild, spawnSync, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { accessSync, constants, lstatSync, realpathSync } from 'node:fs';
-import { chmod, link, lstat, mkdir, mkdtemp, open, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { accessSync, constants, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { chmod, link, lstat, mkdtemp, open, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { startOllamaBridge } from './ollama-bridge.js';
 import { runScopedSourceEdit, validateSourceEdit } from './source-policy.js';
@@ -86,7 +86,6 @@ function writebackFixture<T>(work: (fixture: { path: string; journalDir: string;
     const path = join(dir, 'subject.ts');
     const journalDir = join(dir, 'journal');
     const originalBytes = Buffer.from([0x00, 0xff, 0x0d, 0x0a, 0xc3, 0xa9, 0x00, 0xfe]);
-    await mkdir(journalDir);
     await writeFile(path, originalBytes, { mode: 0o640 });
     return work({ path, journalDir, originalBytes, baseline: { ...await identity(path), sha256: sha256(originalBytes) } });
   });
@@ -138,6 +137,8 @@ describe('in-place writeback', () => {
       const onPartialWrite = vi.fn(() => { throw crash; });
       await expect(commitWriteback({ path, journalDir, baseline, output }, { onPartialWrite })).rejects.toBe(crash);
       expect(onPartialWrite).toHaveBeenCalledOnce();
+      expect((await lstat(journalDir)).mode & 0o7777).toBe(0o700);
+      expect((await lstat(join(journalDir, `${sha256(path)}.writeback.json`))).mode & 0o7777).toBe(0o600);
       const partial = await readFile(path);
       expect(partial).not.toEqual(originalBytes);
       expect(partial).not.toEqual(output);
@@ -362,7 +363,9 @@ function withBridge<T>(handler: UpstreamHandler, work: (socketPath: string, call
     const socketPath = join(dir, 'ollama.sock');
     const bridge = await startOllamaBridge({ socketPath, target, model, maxRequestBytes: 256, maxResponseBytes: 256, timeoutMs: 150 });
     try {
-      expect((await lstat(socketPath)).isSocket()).toBe(true);
+      const stat = await lstat(socketPath);
+      expect(stat.isSocket()).toBe(true);
+      expect(stat.mode & 0o7777).toBe(0o600);
       return await work(socketPath, calls);
     } finally {
       await bridge.close();
@@ -609,6 +612,12 @@ describe('loopback driver with Node child processes', () => {
       // Substitute only the executable; keep the driver's real cwd, pipes, and child lifecycle.
       const spawn = vi.fn<NonNullable<TirionLoopbackOptions['spawn']>>((_file, _argv, opts) => {
         expect(lstatSync(socketPath).isSocket()).toBe(true);
+        const staging = dirname(String(opts.cwd));
+        expect(lstatSync(staging).mode & 0o7777).toBe(0o700);
+        for (const name of ['passwd', 'settings.toml', 'instructions']) {
+          expect(lstatSync(join(staging, name)).mode & 0o7777).toBe(0o600);
+        }
+        expect(readFileSync(join(staging, 'passwd'), 'utf8')).toContain(':/sandbox/home:/bin/false\n');
         const child = spawnChild(process.execPath, ['--input-type=commonjs', '-e', script], opts);
         if (abort) child.stdout!.once('data', () => abort.abort());
         return child;
@@ -628,11 +637,27 @@ describe('loopback driver with Node child processes', () => {
           }
         });
         expect(spawn).toHaveBeenCalledOnce();
-        const [file, argv, { cwd }] = spawn.mock.calls[0]!;
+        const [file, argv, { cwd, env }] = spawn.mock.calls[0]!;
         expect(file).toBe(bwrap);
         expect(typeof cwd).toBe('string');
-        expect(argv).toContain('--unshare-all');
+        const staging = dirname(String(cwd));
+        expect(argv.slice(0, 5)).toEqual(['--unshare-all', '--cap-drop', 'ALL', '--die-with-parent', '--new-session']);
         expect(argv).not.toContain('--share-net');
+        const privateMounts = [
+          '--tmpfs', '/sandbox', '--chmod', '0700', '/sandbox',
+          '--dir', '/sandbox/home', '--chmod', '0700', '/sandbox/home',
+          '--dir', '/sandbox/scratch', '--chmod', '0700', '/sandbox/scratch',
+          '--ro-bind', join(staging, 'passwd'), '/etc/passwd',
+          '--ro-bind', join(staging, 'settings.toml'), '/sandbox/home/.tirion/config/user-settings.toml',
+          '--ro-bind', join(staging, 'instructions'), '/sandbox/instructions',
+          '--ro-bind', socketPath, '/sandbox/ollama.sock',
+        ];
+        const mountStart = argv.indexOf('--tmpfs');
+        expect(argv.slice(mountStart, mountStart + privateMounts.length)).toEqual(privateMounts);
+        expect(argv[argv.indexOf('--instructions-file') + 1]).toBe('/sandbox/instructions');
+        expect(argv[argv.indexOf('-c') + 1]).toContain("upstream.connect('/sandbox/ollama.sock')");
+        expect(env).toMatchObject({ HOME: '/sandbox/home', TMPDIR: '/sandbox/scratch',
+          TIRION_HOME: '/sandbox/home/.tirion', TIRION_OFFLINE: '1' });
         expect(argv.some((arg, index) => arg === '--ro-bind' &&
           argv[index + 1] === join(String(cwd), lockedPath) && argv[index + 2] === `/work/${lockedPath}`)).toBe(true);
         expect(spawn.mock.results[0]!.value).toMatchObject(typeof exit === 'number'

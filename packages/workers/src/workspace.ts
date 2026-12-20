@@ -70,11 +70,12 @@ async function withOneWritableFile<T>(files: Readonly<Record<string, string>>, t
         part.startsWith('.') || /^(node_modules|__snapshots__|credentials|secrets)$/i.test(part)))) {
     throw new Error('UNSAFE_PATH');
   }
+  // mkdtemp creates the workspace root atomically with owner-only permissions (0700).
   const root = await realpath(await mkdtemp(join(tmpdir(), 'safety-net-writer-')));
   try {
     for (const [name, text] of Object.entries(files)) {
       const path = join(root, name);
-      await mkdir(dirname(path), { recursive: true });
+      await mkdir(dirname(path), { recursive: true, mode: 0o700 });
       const mode = name === testPath ? 0o644 : 0o444;
       await writeFile(path, text, { flag: 'wx', mode: 0o600 });
       await chmod(path, mode);

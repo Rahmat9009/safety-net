@@ -127,6 +127,7 @@ async function stageEdit<T>(invocation: WorkerInvocation, tree: Tree,
   const { root, testPath } = invocation;
   const baseline = tree.get(testPath);
   if (!baseline?.bytes) throw new Error('UNSAFE_PATH');
+  // mkdtemp creates the private (0700) parent atomically; the staged tree retains baseline modes.
   const dir = await mkdtemp(join(tmpdir(), 'safety-net-staged-'));
   const staged = join(dir, 'work');
   try {
@@ -159,7 +160,7 @@ class Relay(socketserver.BaseRequestHandler):
     def handle(self):
         try:
             with socket.socket(socket.AF_UNIX) as upstream:
-                upstream.connect('/tmp/ollama.sock')
+                upstream.connect('/sandbox/ollama.sock')
                 peers = {self.request: upstream, upstream: self.request}
                 readers = list(peers)
                 while readers:
@@ -201,8 +202,8 @@ function runChild(argv: string[], invocation: WorkerInvocation, options: TirionL
   checkAbort(signal);
   const child = (options.spawn ?? spawn)('/usr/bin/bwrap', argv, {
     cwd: root, shell: false, stdio: ['pipe', 'pipe', 'ignore'],
-    env: { PATH: '/usr/bin:/bin', HOME: '/tmp/home', USER: 'worker', LOGNAME: 'worker', TMPDIR: '/tmp',
-      LANG: 'C.UTF-8', TZ: 'UTC', TIRION_HOME: '/tmp/home/.tirion', TIRION_OFFLINE: '1' },
+    env: { PATH: '/usr/bin:/bin', HOME: '/sandbox/home', USER: 'worker', LOGNAME: 'worker', TMPDIR: '/sandbox/scratch',
+      LANG: 'C.UTF-8', TZ: 'UTC', TIRION_HOME: '/sandbox/home/.tirion', TIRION_OFFLINE: '1' },
   });
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -240,7 +241,7 @@ async function launchLoopback(invocation: WorkerInvocation, tree: Tree, options:
   const passwd = join(dir, 'passwd');
   const settings = join(dir, 'settings.toml');
   const instructions = join(dir, 'instructions');
-  await writeFile(passwd, `worker:x:${process.getuid!()}:${process.getgid!()}:Scoped worker:/tmp/home:/bin/false\n`, { mode: 0o600 });
+  await writeFile(passwd, `worker:x:${process.getuid!()}:${process.getgid!()}:Scoped worker:/sandbox/home:/bin/false\n`, { flag: 'wx', mode: 0o600 });
   await writeFile(settings, `[service]
 in_process = true
 [provider_profiles.ollama]
@@ -254,18 +255,19 @@ base_model = "${options.model}"
 stream_idle_timeout_ms = 600000
 [roles]
 build = "loopback"
-`, { mode: 0o600 });
+`, { flag: 'wx', mode: 0o600 });
   await writeFile(instructions, `Edit only ${testPath} in /work. Available tools are ONLY read_slice, write_file, and apply_patch; NEVER call shell or any other tool.\n` +
-    'Read the file with read_slice first. For short files prefer write_file with ONLY path and content (omit expected_sha256 and then_run). If using apply_patch, set expected_sha256 to null and omit then_run. After the edit succeeds, stop immediately with a short reply.\n', { mode: 0o600 });
+    'Read the file with read_slice first. For short files prefer write_file with ONLY path and content (omit expected_sha256 and then_run). If using apply_patch, set expected_sha256 to null and omit then_run. After the edit succeeds, stop immediately with a short reply.\n', { flag: 'wx', mode: 0o600 });
   checkAbort(options.signal);
   const bridge = await startOllamaBridge({ socketPath, target, model: options.model, timeoutMs });
   try {
     const argv = ['--unshare-all', '--cap-drop', 'ALL', '--die-with-parent', '--new-session',
       '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib',
-      '--symlink', 'usr/lib64', '/lib64', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp',
-      '--dir', '/tmp/home', '--chmod', '0700', '/tmp/home', '--ro-bind', passwd, '/etc/passwd',
-      '--ro-bind', settings, '/tmp/home/.tirion/config/user-settings.toml', '--ro-bind', instructions, '/tmp/instructions',
-      '--ro-bind', socketPath, '/tmp/ollama.sock', '--ro-bind', bin, '/tirion', '--bind', root, '/work'];
+      '--symlink', 'usr/lib64', '/lib64', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/sandbox', '--chmod', '0700', '/sandbox',
+      '--dir', '/sandbox/home', '--chmod', '0700', '/sandbox/home',
+      '--dir', '/sandbox/scratch', '--chmod', '0700', '/sandbox/scratch', '--ro-bind', passwd, '/etc/passwd',
+      '--ro-bind', settings, '/sandbox/home/.tirion/config/user-settings.toml', '--ro-bind', instructions, '/sandbox/instructions',
+      '--ro-bind', socketPath, '/sandbox/ollama.sock', '--ro-bind', bin, '/tirion', '--bind', root, '/work'];
     for (const name of tree.keys()) {
       const parent = dirname(name);
       if (name !== '.' && name !== testPath && !testPath.startsWith(`${name}/`) &&
@@ -274,7 +276,7 @@ build = "loopback"
       }
     }
     argv.push('--chdir', '/work', '--', '/usr/bin/python3', '-I', '-B', '-S', '-c', relay, '/tirion',
-      '--prompt', '-', '--cd', '/work', '--instructions-file', '/tmp/instructions', '--in-process',
+      '--prompt', '-', '--cd', '/work', '--instructions-file', '/sandbox/instructions', '--in-process',
       '--access', 'workspace', '--allow-tool', 'read_slice',
       '--allow-tool', 'apply_patch', '--allow-tool', 'write_file', '--no-subagents', '--no-memory-auto-save',
       '--max-model-requests', '8', '--max-output-tokens', '1024', '--format', 'result-json',
