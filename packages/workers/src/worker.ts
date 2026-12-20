@@ -11,6 +11,25 @@ export type WorkerDriver = (invocation: WorkerInvocation) => Promise<WorkerExit>
 const result = z.object({ schema_version: z.literal(1), exit_code: z.literal(0),
   outcome: z.object({ status: z.literal('completed') }), session_id: z.string().min(1).max(200) });
 const maxOutput = 256 * 1024;
+const nonBlank = z.string().refine(value => value.trim().length > 0);
+const productionResult = result.extend({
+  sandbox_degraded: z.literal(false), approval_bypass: z.literal(false),
+  tools: z.object({ denials: z.literal(0) }),
+  permissions: z.object({ mode: z.literal('fail-on-ask') }),
+  provider: nonBlank, effective_model: nonBlank,
+});
+
+export function validateProductionWorkerResult(exit: WorkerExit): string {
+  if (exit.code !== 0) throw new Error('WORKER_EXIT');
+  let decoded: unknown;
+  try {
+    if (Buffer.byteLength(exit.stdout) > maxOutput) throw new Error();
+    decoded = JSON.parse(exit.stdout);
+  } catch { throw new Error('MALFORMED_WORKER_RESULT'); }
+  const parsed = productionResult.safeParse(decoded);
+  if (!parsed.success) throw new Error('MALFORMED_WORKER_RESULT');
+  return parsed.data.session_id;
+}
 
 /** Offline Linux transport. No home, host credentials, external network or writable verifier state. */
 export function createTirionDriver(executable: string): WorkerDriver {

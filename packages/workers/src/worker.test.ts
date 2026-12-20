@@ -1,4 +1,4 @@
-import { chmod, link, mkdir, rename, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, rename, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { runScopedTestEdit, validateCollectedTests, validateTestEdit, type WorkerDriver } from './index.js';
@@ -82,6 +82,11 @@ describe('date-fns workspace paths', () => {
   it('accepts the standalone test.ts as the writable test file', async () => {
     const edited = original + addition;
     const diff = await withTestWorkspace(files, testPath, async ({ root, verify }) => {
+      for (const path of [root, join(root, 'src'), join(root, 'src/closestIndexTo')]) {
+        expect((await lstat(path)).mode & 0o7777).toBe(0o700);
+      }
+      expect((await lstat(join(root, testPath))).mode & 0o7777).toBe(0o644);
+      expect((await lstat(join(root, sourcePath))).mode & 0o7777).toBe(0o444);
       await writeFile(join(root, testPath), edited);
       return verify();
     });

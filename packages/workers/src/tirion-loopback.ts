@@ -1,0 +1,378 @@
+import { spawn, type SpawnOptions } from 'node:child_process';
+import { constants } from 'node:fs';
+import { access, chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { z } from 'zod';
+import { startOllamaBridge, validateOllamaModel, validateOllamaTarget } from './ollama-bridge.js';
+import { validateProductionWorkerResult, type WorkerDriver, type WorkerExit, type WorkerInvocation } from './worker.js';
+import { validateWorkspaceRoot } from './workspace.js';
+import { commitWriteback, isMissing, persistRecord, recoverWriteback, sha256, type WritebackHooks } from './writeback.js';
+
+const maxTreeBytes = 8 * 1024 * 1024;
+const safeTreePath = (name: string) => name.split('/').every(part =>
+  part.length > 0 && !/[^\w.-]/.test(part) && !part.startsWith('.') &&
+  !/^(node_modules|__snapshots__|credentials|secrets)$/i.test(part));
+const unauthorized = () => new Error('UNAUTHORIZED_DIFF');
+const under = (path: string, root: string) => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
+const checkAbort = (signal?: AbortSignal) => { if (signal?.aborted) throw new Error('WORKER_ABORTED'); };
+
+type Identity = { dev: number; ino: number; mode: number; nlink: number };
+type Entry = Identity & { hash: string; bytes?: Buffer };
+type Tree = Map<string, Entry>;
+
+async function snapshot(root: string): Promise<Tree> {
+  const tree: Tree = new Map();
+  let total = 0;
+  async function walk(name: string) {
+    if (tree.size >= 4096 || (name !== '.' && !safeTreePath(name))) throw unauthorized();
+    const path = join(root, name);
+    const stat = await lstat(path);
+    const { dev, ino, mode, nlink } = stat;
+    const identity = { dev, ino, mode, nlink };
+    if (stat.isDirectory()) {
+      tree.set(name, { ...identity, hash: 'directory' });
+      // Match workspace.ts: depth-first, with each directory sorted by UTF-16 code units.
+      for (const child of (await readdir(path)).sort()) await walk(name === '.' ? child : `${name}/${child}`);
+      return;
+    }
+    if (!stat.isFile() || nlink !== 1 || (total += stat.size) > maxTreeBytes) throw unauthorized();
+    const fd = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const opened = await fd.stat();
+      if (!opened.isFile() || opened.dev !== dev || opened.ino !== ino || opened.mode !== mode || opened.nlink !== 1 ||
+          opened.size !== stat.size) throw unauthorized();
+      const bytes = Buffer.alloc(stat.size);
+      for (let offset = 0; offset < bytes.length;) {
+        const { bytesRead } = await fd.read(bytes, offset, bytes.length - offset, offset);
+        if (!bytesRead) throw unauthorized();
+        offset += bytesRead;
+      }
+      const last = await fd.stat();
+      if (last.size !== stat.size || last.nlink !== 1 || last.mode !== mode || last.ctimeMs !== stat.ctimeMs) throw unauthorized();
+      tree.set(name, { ...identity, hash: sha256(bytes), bytes });
+    } finally { await fd.close(); }
+  }
+  await walk('.');
+  return tree;
+}
+
+const treeDigest = (tree: Tree) => sha256(JSON.stringify([...tree].map(([name, { mode, hash }]) => [name, mode & 0o7777, hash])));
+
+async function copyTree(root: string, tree: Tree) {
+  for (const [name, { mode, bytes }] of tree) {
+    const path = join(root, name);
+    if (bytes) await writeFile(path, bytes, { flag: 'wx', mode: 0o600 });
+    else await mkdir(path, { mode: 0o700 });
+    if (bytes) await chmod(path, mode & 0o7777);
+  }
+  // Work top down while creating entries, then set directory modes from the leaves up.
+  for (const [name, { mode, bytes }] of [...tree].reverse()) {
+    if (!bytes) await chmod(join(root, name), mode & 0o7777);
+  }
+}
+
+function verifyTree(before: Tree, after: Tree, target?: string) {
+  if (before.size !== after.size) throw unauthorized();
+  for (const [name, first] of before) {
+    const last = after.get(name);
+    if (!last || first.mode !== last.mode || Boolean(first.bytes) !== Boolean(last.bytes) ||
+        (name !== target && (first.hash !== last.hash || first.dev !== last.dev || first.ino !== last.ino || first.nlink !== last.nlink))) {
+      throw unauthorized();
+    }
+  }
+}
+
+async function checkedSnapshot(root: string) {
+  try { return await snapshot(root); }
+  catch (cause) { throw new Error('UNAUTHORIZED_DIFF', { cause }); }
+}
+
+async function validateInvocation({ root, testPath, timeoutMs, prompt }: WorkerInvocation, stateDir: string) {
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 900_000 || prompt.length > 32_768) {
+    throw new Error('INVALID_WORKER_BUDGET');
+  }
+  if (!safeTreePath(testPath)) throw new Error('UNSAFE_PATH');
+  await validateWorkspaceRoot(root);
+  if (under(resolve(stateDir), root)) throw new Error('UNSAFE_WORKER_STATE');
+}
+
+interface StagingHooks extends WritebackHooks {
+  signal?: AbortSignal;
+  onBeforeStagingVerification?: (root: string) => void | Promise<void>;
+}
+
+async function removeStaging(dir: string) {
+  const remove = () => rm(dir, { recursive: true, force: true });
+  try { await remove(); }
+  catch (error) {
+    if (!['EACCES', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+    // Verification can reject a staging tree whose directory permissions prevent disposal.
+    async function unlock(path: string) {
+      const stat = await lstat(path).catch(error => { if (!isMissing(error)) throw error; });
+      if (!stat?.isDirectory()) return;
+      if ((stat.mode & 0o700) !== 0o700) await chmod(path, 0o700);
+      for (const entry of await readdir(path, { withFileTypes: true })) {
+        if (entry.isDirectory()) await unlock(join(path, entry.name));
+      }
+    }
+    await unlock(dir);
+    await remove();
+  }
+}
+
+async function stageEdit<T>(invocation: WorkerInvocation, tree: Tree,
+  launch: (invocation: WorkerInvocation, stagedTree: Tree) => Promise<WorkerExit>, hooks: StagingHooks,
+  accept: (session: string, output: Buffer, digest: string) => Promise<T>) {
+  const { root, testPath } = invocation;
+  const baseline = tree.get(testPath);
+  if (!baseline?.bytes) throw new Error('UNSAFE_PATH');
+  // mkdtemp creates the private (0700) parent atomically; the staged tree retains baseline modes.
+  const dir = await mkdtemp(join(tmpdir(), 'safety-net-staged-'));
+  const staged = join(dir, 'work');
+  try {
+    await copyTree(staged, tree);
+    const before = await snapshot(staged);
+    checkAbort(hooks.signal);
+    const exit = await launch({ ...invocation, root: staged }, before);
+    checkAbort(hooks.signal);
+    const session = validateProductionWorkerResult(exit);
+    await hooks.onBeforeStagingVerification?.(staged);
+    checkAbort(hooks.signal);
+    const after = await checkedSnapshot(staged);
+    verifyTree(before, after, testPath);
+    const target = after.get(testPath)!;
+    if (baseline.hash === target.hash) throw new Error('EMPTY_DIFF');
+    // Fail here, not after writeback in workspace.verify(), if the edit is not valid UTF-8.
+    new TextDecoder('utf-8', { fatal: true }).decode(target.bytes!);
+    verifyTree(tree, await checkedSnapshot(root));
+    checkAbort(hooks.signal);
+    return { exit, accepted: await accept(session, target.bytes!, treeDigest(after)) };
+  } finally { await removeStaging(dir); }
+}
+
+// The TCP listener exists only inside bwrap's network namespace. The only peer
+// the relay can reach is the mounted Unix socket, which enforces the HTTP policy.
+const relay = `
+import select, socket, socketserver, subprocess, sys, threading
+
+class Relay(socketserver.BaseRequestHandler):
+    def handle(self):
+        try:
+            with socket.socket(socket.AF_UNIX) as upstream:
+                upstream.connect('/sandbox/ollama.sock')
+                peers = {self.request: upstream, upstream: self.request}
+                readers = list(peers)
+                while readers:
+                    for source in select.select(readers, [], [])[0]:
+                        data = source.recv(65536)
+                        if data:
+                            peers[source].sendall(data)
+                        else:
+                            readers.remove(source)
+                            peers[source].shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+with socketserver.ThreadingTCPServer(('127.0.0.1', 11434), Relay) as server:
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    sys.exit(subprocess.call(sys.argv[1:]))
+`;
+
+export interface TirionLoopbackOptions extends StagingHooks {
+  executable: string; model: string; ollamaTarget?: string; socketPath?: string; stateDir: string;
+  spawn?: (file: string, argv: readonly string[], options: SpawnOptions) => ReturnType<typeof spawn>;
+}
+
+async function resolveExecutable(executable: string) {
+  if (!isAbsolute(executable) || resolve(executable) !== executable || basename(executable) !== 'tirion' ||
+      /[^\w./-]/.test(executable)) throw new Error('UNSAFE_LAUNCH');
+  try {
+    const resolved = await realpath(executable);
+    if (basename(resolved) !== 'tirion' || !(await lstat(resolved)).isFile()) throw new Error();
+    await access(resolved, constants.X_OK);
+    return resolved;
+  } catch { throw new Error('UNSAFE_LAUNCH'); }
+}
+
+function runChild(argv: string[], invocation: WorkerInvocation, options: TirionLoopbackOptions): Promise<WorkerExit> {
+  const { root, prompt, timeoutMs } = invocation;
+  const { signal } = options;
+  checkAbort(signal);
+  const child = (options.spawn ?? spawn)('/usr/bin/bwrap', argv, {
+    cwd: root, shell: false, stdio: ['pipe', 'pipe', 'ignore'],
+    env: { PATH: '/usr/bin:/bin', HOME: '/sandbox/home', USER: 'worker', LOGNAME: 'worker', TMPDIR: '/sandbox/scratch',
+      LANG: 'C.UTF-8', TZ: 'UTC', TIRION_HOME: '/sandbox/home/.tirion', TIRION_OFFLINE: '1' },
+  });
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let length = 0;
+    let failure: Error | undefined;
+    const stop = (reason: string) => { failure ??= new Error(reason); child.kill('SIGKILL'); };
+    const abort = () => stop('WORKER_ABORTED');
+    const timer = setTimeout(() => stop('WORKER_TIMEOUT'), timeoutMs);
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) abort();
+    child.stdout?.on('data', (chunk: Buffer) => {
+      length += chunk.length;
+      if (length > 256 * 1024) stop('MALFORMED_WORKER_RESULT');
+      else chunks.push(chunk);
+    });
+    // A child that exited before reading stdin can report EPIPE. Its exit status is authoritative.
+    child.stdin?.on('error', error => { if ((error as NodeJS.ErrnoException).code !== 'EPIPE') stop('WORKER_EXIT'); });
+    child.once('error', cause => { failure ??= new Error('WORKER_EXIT', { cause }); });
+    child.once('close', code => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+      if (signal?.aborted) reject(new Error('WORKER_ABORTED'));
+      else if (failure) reject(failure);
+      else if (code === 143) reject(new Error('WORKER_TIMEOUT'));
+      else resolve({ code, stdout: Buffer.concat(chunks).toString('utf8') });
+    });
+    child.stdin?.end(prompt, 'utf8');
+  });
+}
+
+async function launchLoopback(invocation: WorkerInvocation, tree: Tree, options: TirionLoopbackOptions, bin: string, target: string) {
+  const { root, testPath, timeoutMs } = invocation;
+  const dir = dirname(root);
+  const socketPath = options.socketPath ?? join(dir, 'ollama.sock');
+  const passwd = join(dir, 'passwd');
+  const settings = join(dir, 'settings.toml');
+  const instructions = join(dir, 'instructions');
+  await writeFile(passwd, `worker:x:${process.getuid!()}:${process.getgid!()}:Scoped worker:/sandbox/home:/bin/false\n`, { flag: 'wx', mode: 0o600 });
+  await writeFile(settings, `[service]
+in_process = true
+[provider_profiles.ollama]
+service = "ollama"
+base_url = "http://127.0.0.1:11434/api"
+num_ctx = 16384
+keep_alive = "30m"
+[model_profiles.loopback]
+provider_profile = "ollama"
+base_model = "${options.model}"
+stream_idle_timeout_ms = 600000
+[roles]
+build = "loopback"
+`, { flag: 'wx', mode: 0o600 });
+  await writeFile(instructions, `Edit only ${testPath} in /work. Available tools are ONLY read_slice, write_file, and apply_patch; NEVER call shell or any other tool.\n` +
+    'Read the file with read_slice first. For short files prefer write_file with ONLY path and content (omit expected_sha256 and then_run). If using apply_patch, set expected_sha256 to null and omit then_run. After the edit succeeds, stop immediately with a short reply.\n', { flag: 'wx', mode: 0o600 });
+  checkAbort(options.signal);
+  const bridge = await startOllamaBridge({ socketPath, target, model: options.model, timeoutMs });
+  try {
+    const argv = ['--unshare-all', '--cap-drop', 'ALL', '--die-with-parent', '--new-session',
+      '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib',
+      '--symlink', 'usr/lib64', '/lib64', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/sandbox', '--chmod', '0700', '/sandbox',
+      '--dir', '/sandbox/home', '--chmod', '0700', '/sandbox/home',
+      '--dir', '/sandbox/scratch', '--chmod', '0700', '/sandbox/scratch', '--ro-bind', passwd, '/etc/passwd',
+      '--ro-bind', settings, '/sandbox/home/.tirion/config/user-settings.toml', '--ro-bind', instructions, '/sandbox/instructions',
+      '--ro-bind', socketPath, '/sandbox/ollama.sock', '--ro-bind', bin, '/tirion', '--bind', root, '/work'];
+    for (const name of tree.keys()) {
+      const parent = dirname(name);
+      if (name !== '.' && name !== testPath && !testPath.startsWith(`${name}/`) &&
+          (parent === '.' || testPath.startsWith(`${parent}/`))) {
+        argv.push('--ro-bind', join(root, name), `/work/${name}`);
+      }
+    }
+    argv.push('--chdir', '/work', '--', '/usr/bin/python3', '-I', '-B', '-S', '-c', relay, '/tirion',
+      '--prompt', '-', '--cd', '/work', '--instructions-file', '/sandbox/instructions', '--in-process',
+      '--access', 'workspace', '--allow-tool', 'read_slice',
+      '--allow-tool', 'apply_patch', '--allow-tool', 'write_file', '--no-subagents', '--no-memory-auto-save',
+      '--max-model-requests', '8', '--max-output-tokens', '1024', '--format', 'result-json',
+      '--prompt-permission-mode', 'fail-on-ask', '--timeout', String(Math.ceil(timeoutMs / 1000)), '--ephemeral');
+    return await runChild(argv, invocation, options);
+  } finally { await bridge.close(); }
+}
+
+export function createTirionLoopbackDriver(options: TirionLoopbackOptions): WorkerDriver {
+  // Freeze the controller's selection across asynchronous launch validation.
+  const config = { ...options };
+  const target = config.ollamaTarget ?? 'http://127.0.0.1:11434';
+  validateOllamaTarget(target);
+  validateOllamaModel(config.model);
+  return async invocation => {
+    checkAbort(config.signal);
+    const bin = await resolveExecutable(config.executable);
+    await validateInvocation(invocation, config.stateDir);
+    if (config.socketPath && under(resolve(config.socketPath), invocation.root)) throw new Error('UNSAFE_WORKER_STATE');
+    const location = { path: join(invocation.root, invocation.testPath), journalDir: config.stateDir };
+    await recoverWriteback(location);
+    const tree = await snapshot(invocation.root);
+    const entry = tree.get(invocation.testPath);
+    if (!entry?.bytes) throw new Error('UNSAFE_PATH');
+    const { exit } = await stageEdit(invocation, tree, (staged, stagedTree) => launchLoopback(staged, stagedTree, config, bin, target),
+      config, async (_session, output) => {
+        await commitWriteback({ ...location, baseline: { dev: entry.dev, ino: entry.ino, mode: entry.mode,
+          nlink: entry.nlink, sha256: entry.hash }, output }, config);
+      });
+    return exit;
+  };
+}
+
+const digestSchema = z.string().length(64).regex(/^[a-f0-9]+$/);
+const receiptSchema = z.object({ session_id: z.string().min(1).max(200), attemptId: z.string(),
+  inputDigest: digestSchema, acceptedOutputDigest: digestSchema });
+const attemptSchema = receiptSchema.extend({ root: z.string(), testPath: z.string(),
+  dev: z.number().int().nonnegative(), ino: z.number().int().nonnegative(), receipt: receiptSchema.optional() });
+export type TirionAttemptReceipt = z.infer<typeof receiptSchema>;
+export type TirionAttempt = z.infer<typeof attemptSchema>;
+
+export interface TirionAttemptLocation { stateDir: string; attemptId: string }
+export interface DurableTirionEditInput extends TirionAttemptLocation { inputDigest: string; invocation: WorkerInvocation }
+export interface DurableTirionEditOptions extends StagingHooks { launch: WorkerDriver }
+const attemptPath = ({ stateDir, attemptId }: TirionAttemptLocation) => {
+  if (!attemptId.trim() || attemptId.length > 200) throw new Error('INVALID_TIRION_ATTEMPT');
+  return join(stateDir, `${sha256(attemptId)}.attempt.json`);
+};
+
+export async function readTirionAttempt(location: TirionAttemptLocation): Promise<TirionAttempt | undefined> {
+  const path = attemptPath(location);
+  let text: string;
+  try { text = await readFile(path, 'utf8'); }
+  catch (error) { if (isMissing(error)) return undefined; throw error; }
+  const attempt = attemptSchema.parse(JSON.parse(text));
+  if (attempt.attemptId !== location.attemptId || (attempt.receipt &&
+      (['session_id', 'attemptId', 'inputDigest', 'acceptedOutputDigest'] as const).some(key => attempt[key] !== attempt.receipt?.[key]))) {
+    throw new Error('INVALID_TIRION_ATTEMPT');
+  }
+  return attempt;
+}
+
+export async function runDurableTirionEdit(input: DurableTirionEditInput, options: DurableTirionEditOptions): Promise<TirionAttemptReceipt> {
+  const { invocation, inputDigest, attemptId, stateDir } = input;
+  const { root, testPath } = invocation;
+  const statePath = attemptPath(input);
+  const previous = await readTirionAttempt(input);
+  if (previous && (previous.inputDigest !== inputDigest || previous.root !== root || previous.testPath !== testPath)) {
+    throw new Error('TIRION_ATTEMPT_MISMATCH');
+  }
+  if (previous?.receipt) return previous.receipt;
+  checkAbort(options.signal);
+  await validateInvocation(invocation, stateDir);
+  const location = { path: join(root, testPath), journalDir: stateDir };
+  await recoverWriteback(location);
+  const tree = await snapshot(root);
+  const actual = treeDigest(tree);
+  const entry = tree.get(testPath);
+  if (!entry?.bytes) throw new Error('UNSAFE_PATH');
+  const complete = async (checkpoint: TirionAttempt) => {
+    const { session_id, acceptedOutputDigest } = checkpoint;
+    const receipt = { session_id, attemptId, inputDigest, acceptedOutputDigest };
+    await persistRecord(statePath, { ...checkpoint, receipt });
+    return receipt;
+  };
+  // Writeback was synced and its journal removed, but the controller stopped before the receipt.
+  if (previous?.acceptedOutputDigest === actual && previous.dev === entry.dev && previous.ino === entry.ino) return complete(previous);
+  if (actual !== inputDigest) throw new Error('WORKER_INPUT_DIGEST_MISMATCH');
+
+  const { accepted } = await stageEdit(invocation, tree, options.launch, options, async (session_id, output, acceptedOutputDigest) => {
+    const { dev, ino, mode, nlink, hash } = entry;
+    const checkpoint: TirionAttempt = { session_id, attemptId, inputDigest, acceptedOutputDigest, root, testPath, dev, ino };
+    await persistRecord(statePath, checkpoint);
+    checkAbort(options.signal);
+    await commitWriteback({ ...location, baseline: { dev, ino, mode, nlink, sha256: hash }, output }, options);
+    return complete(checkpoint);
+  });
+  return accepted;
+}
