@@ -1,23 +1,44 @@
-import { spawn as spawnChild, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import { spawn as spawnChild, spawnSync, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
+import { accessSync, constants, lstatSync, realpathSync } from 'node:fs';
 import { chmod, link, lstat, mkdir, mkdtemp, open, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { startOllamaBridge } from './ollama-bridge.js';
 import { runScopedSourceEdit, validateSourceEdit } from './source-policy.js';
 import { validateTestEdit } from './test-policy.js';
-import { createTirionLoopbackDriver, readTirionAttempt, runDurableTirionEdit } from './tirion-loopback.js';
+import { createTirionLoopbackDriver, readTirionAttempt, runDurableTirionEdit, type TirionLoopbackOptions } from './tirion-loopback.js';
 import { runScopedTestEdit, validateProductionWorkerResult, type WorkerDriver, type WorkerInvocation } from './worker.js';
 import { withTestWorkspace } from './workspace.js';
 import { commitWriteback, recoverWriteback } from './writeback.js';
 
 // Batch 3 RED contracts. No fixture here relies on the relaxed fixture-worker result parser.
 const model = 'qwen3:8b';
-const tirion = '/home/ru765/.local/bin/tirion';
 const bwrap = '/usr/bin/bwrap';
+
+function findTirion() {
+  const override = process.env.TIRION_BIN;
+  const candidates = override === undefined
+    ? [join(homedir(), '.local/bin/tirion'), '/usr/local/bin/tirion', '/usr/bin/tirion'] : [override];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      accessSync(candidate, constants.X_OK);
+      const executable = realpathSync(candidate);
+      if (lstatSync(executable).isFile()) return executable;
+    } catch { /* This candidate cannot be used. */ }
+  }
+  return undefined;
+}
+
+const tirion = findTirion();
+const canRunRealBwrap = tirion !== undefined && spawnSync(bwrap, [
+  '--unshare-all', '--ro-bind', '/usr', '/usr', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
+  '--', '/usr/bin/true',
+], { stdio: 'ignore', timeout: 2000 }).status === 0;
+
 const testPath = 'subject.test.ts';
 const sourcePath = 'subject.ts';
 const source = 'export function threshold(n: number): boolean { return n <= 5; }\n';
@@ -33,6 +54,13 @@ async function withTemp<T>(work: (dir: string) => Promise<T>): Promise<T> {
   const dir = await mkdtemp(join(tmpdir(), 'sn-b3-'));
   try { return await work(dir); }
   finally { await rm(dir, { recursive: true, force: true }); }
+}
+
+async function fakeTirion(dir: string) {
+  const executable = join(dir, 'tirion');
+  await writeFile(executable, '');
+  await chmod(executable, 0o755);
+  return executable;
 }
 
 async function identity(path: string) {
@@ -517,6 +545,8 @@ type RealDriverFixture = {
 
 function withRealDriver<T>(handler: UpstreamHandler, run: (fixture: RealDriverFixture) => Promise<T>,
   options: { signal?: AbortSignal; onBeforeStagingVerification?: (root: string) => Promise<void> } = {}) {
+  const executable = tirion;
+  if (!executable) throw new Error('Tirion executable not found');
   return withTemp(dir => withOllama(handler, async (ollamaTarget, calls) => {
     const socketPath = join(dir, 'ollama.sock');
     const stateDir = join(dir, 'state');
@@ -531,13 +561,13 @@ function withRealDriver<T>(handler: UpstreamHandler, run: (fixture: RealDriverFi
       expect(launched).toHaveLength(1);
       return launched[0]!;
     };
-    const driver = createTirionLoopbackDriver({ executable: tirion, model, ollamaTarget, stateDir, socketPath, spawn, ...options });
+    const driver = createTirionLoopbackDriver({ executable, model, ollamaTarget, stateDir, socketPath, spawn, ...options });
     try {
       return await run({ driver,
         killWorker: () => { expect(workerProcess().child.kill('SIGKILL')).toBe(true); },
         assertStopped: async () => {
           const { argv } = workerProcess();
-          expect(argv).toEqual(expect.arrayContaining(['--unshare-all', tirion]));
+          expect(argv).toEqual(expect.arrayContaining(['--unshare-all', executable]));
           expect(argv).not.toContain('--share-net');
           expect(calls.some(call => call.method === 'POST' && call.path === '/api/chat')).toBe(true);
           for (const { child } of children) {
@@ -569,7 +599,165 @@ function checkUnchanged(driver: WorkerDriver, paths: Readonly<Record<string, str
   };
 }
 
-describe('real bwrap + Tirion against mock Ollama (no cloud or live Ollama)', () => {
+describe('loopback driver with Node child processes', () => {
+  function withNodeDriver(script: string, run: (driver: WorkerDriver) => Promise<void>,
+    { lockedPath = sourcePath, abort, exit = 0 }: { lockedPath?: string; abort?: AbortController; exit?: number | 'SIGKILL' } = {}) {
+    return withTemp(async dir => {
+      const executable = await fakeTirion(dir);
+      const stateDir = join(dir, 'state');
+      const socketPath = join(dir, 'ollama.sock');
+      // Substitute only the executable; keep the driver's real cwd, pipes, and child lifecycle.
+      const spawn = vi.fn<NonNullable<TirionLoopbackOptions['spawn']>>((_file, _argv, opts) => {
+        expect(lstatSync(socketPath).isSocket()).toBe(true);
+        const child = spawnChild(process.execPath, ['--input-type=commonjs', '-e', script], opts);
+        if (abort) child.stdout!.once('data', () => abort.abort());
+        return child;
+      });
+      const driver = createTirionLoopbackDriver({ executable, model, stateDir, socketPath, spawn,
+        ...(abort ? { signal: abort.signal } : {}),
+      });
+      try {
+        await run(async invocation => {
+          try { return await driver(invocation); }
+          finally {
+            const stagedRoot = spawn.mock.calls[0]?.[2].cwd;
+            if (typeof stagedRoot === 'string') {
+              expect(stagedRoot).not.toBe(invocation.root);
+              await expect(lstat(stagedRoot)).rejects.toMatchObject({ code: 'ENOENT' });
+            }
+          }
+        });
+        expect(spawn).toHaveBeenCalledOnce();
+        const [file, argv, { cwd }] = spawn.mock.calls[0]!;
+        expect(file).toBe(bwrap);
+        expect(typeof cwd).toBe('string');
+        expect(argv).toContain('--unshare-all');
+        expect(argv).not.toContain('--share-net');
+        expect(argv.some((arg, index) => arg === '--ro-bind' &&
+          argv[index + 1] === join(String(cwd), lockedPath) && argv[index + 2] === `/work/${lockedPath}`)).toBe(true);
+        expect(spawn.mock.results[0]!.value).toMatchObject(typeof exit === 'number'
+          ? { exitCode: exit, signalCode: null } : { exitCode: null, signalCode: exit });
+        await expectSocketGone(socketPath);
+      } finally {
+        for (const result of spawn.mock.results) {
+          if (result.type === 'return' && result.value.exitCode === null && result.value.signalCode === null) {
+            result.value.kill('SIGKILL');
+          }
+        }
+      }
+    });
+  }
+
+  function nodeEdit(path: string, text: string, prompt: string, extra = '') {
+    return `const { chmodSync, readFileSync, writeFileSync, symlinkSync } = require('node:fs');
+      if (readFileSync(0, 'utf8') !== ${JSON.stringify(prompt)}) throw new Error('incorrect prompt');
+      writeFileSync(${JSON.stringify(path)}, ${JSON.stringify(text)});
+      ${extra}
+      process.stdout.write(${JSON.stringify(workerExit(production).stdout)});`;
+  }
+
+  function checkWriteback(driver: WorkerDriver, output: string): WorkerDriver {
+    return async invocation => {
+      const path = join(invocation.root, invocation.testPath);
+      const metadata = await identity(path);
+      const result = await driver(invocation);
+      await expectFile(path, Buffer.from(output), metadata);
+      return result;
+    };
+  }
+
+  it('writes an additive test edit back in place and preserves the locked source', async () => {
+    await withNodeDriver(nodeEdit(testPath, edited, testRequest.prompt), async driver => {
+      const result = await runScopedTestEdit(testRequest,
+        checkWriteback(checkUnchanged(driver, { [sourcePath]: source }), edited));
+      expect(result.test).toBe(edited);
+      expect(result.addedTests).toEqual(['boundary']);
+      expect(result.sessionId).toBe(production.session_id);
+      expect(result.after).not.toBe(result.before);
+    });
+  });
+
+  it('writes a scoped source edit back in place and preserves the accepted test', async () => {
+    const lockedFiles = { ...files, [testPath]: edited };
+    const acceptedTreeDigest = await withTestWorkspace(lockedFiles, testPath, async workspace => workspace.acceptedDigest);
+    const testDiffDigest = sha256(edited);
+    const start = source.indexOf('n <= 5');
+    const scope = { symbol: 'threshold', span: { start, end: start + 'n <= 5'.length } };
+    const prompt = 'Fix the threshold boundary without editing the locked test.';
+    await withNodeDriver(nodeEdit(sourcePath, fixed, prompt), async driver => {
+      const result = await runScopedSourceEdit({ files: lockedFiles, sourcePath, testPath, acceptedTreeDigest,
+        testDiffDigest, scope, timeoutMs: testRequest.timeoutMs, prompt,
+      }, checkWriteback(checkUnchanged(driver, { [testPath]: edited }), fixed));
+      expect(result.source).toBe(fixed);
+      expect(result.testDiffDigest).toBe(testDiffDigest);
+      expect(result.repairDiffDigest).toMatch(/^[0-9a-f]{64}$/);
+      expect(result.sessionId).toBe(production.session_id);
+      expect(result.after).not.toBe(result.before);
+    }, { lockedPath: testPath });
+  });
+
+  it.each([
+    ['a stray staging file', "writeFileSync('stray.ts', 'stray file');"],
+    ['a stray staging symlink', `symlinkSync(${JSON.stringify(testPath)}, 'stray.ts');`],
+    ['a staging edit to the locked sibling', `chmodSync(${JSON.stringify(sourcePath)}, 0o644);
+      writeFileSync(${JSON.stringify(sourcePath)}, ${JSON.stringify(fixed)});
+      chmodSync(${JSON.stringify(sourcePath)}, 0o444);`],
+  ])('rejects %s without writing back', async (_kind, extra) => {
+    await withNodeDriver(nodeEdit(testPath, edited, testRequest.prompt, extra), async driver => {
+      await expect(runScopedTestEdit(testRequest, checkUnchanged(driver, files))).rejects.toThrow('UNAUTHORIZED_DIFF');
+    });
+  });
+
+  it('rejects a successful child that left the target unchanged', async () => {
+    await withNodeDriver(nodeEdit(testPath, original, testRequest.prompt), async driver => {
+      await expect(runScopedTestEdit(testRequest, checkUnchanged(driver, files))).rejects.toThrow('EMPTY_DIFF');
+    });
+  });
+
+  it.each([
+    { reason: 'a socket inside the canonical root', inside: 'socket', error: 'UNSAFE_WORKER_STATE' },
+    { reason: 'a state directory inside the canonical root', inside: 'state', error: 'UNSAFE_WORKER_STATE' },
+    { reason: 'an invalid timeout', override: { timeoutMs: 0 }, error: 'INVALID_WORKER_BUDGET' },
+    { reason: 'an unsafe target path', override: { testPath: '../subject.test.ts' }, error: 'UNSAFE_PATH' },
+    { reason: 'a missing target', override: { testPath: 'missing.test.ts' }, error: 'UNSAFE_PATH' },
+  ])('rejects $reason before spawning', async ({ inside, override, error }) => {
+    await withTemp(async dir => {
+      const executable = await fakeTirion(dir);
+      const spawn = vi.fn<NonNullable<TirionLoopbackOptions['spawn']>>();
+      await withTestWorkspace(files, testPath, async ({ root }) => {
+        const socketPath = join(inside === 'socket' ? root : dir, 'ollama.sock');
+        const stateDir = join(inside === 'state' ? root : dir, 'state');
+        const driver = createTirionLoopbackDriver({ executable, model, socketPath, stateDir, spawn });
+        const invocation = { root, testPath, prompt: testRequest.prompt, timeoutMs: testRequest.timeoutMs, ...override };
+        await expect(checkUnchanged(driver, files)(invocation)).rejects.toThrow(error);
+        expect(spawn).not.toHaveBeenCalled();
+        await expectSocketGone(socketPath);
+      });
+    });
+  });
+
+  it('aborts a running child after it signals readiness and removes the socket', async () => {
+    const abort = new AbortController();
+    await withNodeDriver("process.stdout.write('ready'); setInterval(() => {}, 1000);", async driver => {
+      await expect(runScopedTestEdit(testRequest, checkUnchanged(driver, files))).rejects.toThrow('WORKER_ABORTED');
+    }, { abort, exit: 'SIGKILL' });
+  });
+
+  it.each([
+    { reason: 'timer expiry', script: 'setInterval(() => {}, 1000);', timeoutMs: 150, exit: 'SIGKILL', error: 'WORKER_TIMEOUT' },
+    { reason: 'exit 143', script: 'process.exitCode = 143;', exit: 143, error: 'WORKER_TIMEOUT' },
+    { reason: 'oversized stdout', script: "process.stdout.write('x'.repeat(256 * 1024 + 1)); setInterval(() => {}, 1000);",
+      exit: 'SIGKILL', error: 'MALFORMED_WORKER_RESULT' },
+    { reason: 'nonzero exit', script: 'process.exitCode = 7;', exit: 7, error: 'WORKER_EXIT' },
+  ] as const)('reports $error on $reason and removes the socket', async ({ script, timeoutMs, exit, error }) => {
+    await withNodeDriver(script, async driver => {
+      await expect(runScopedTestEdit({ ...testRequest, timeoutMs: timeoutMs ?? testRequest.timeoutMs }, checkUnchanged(driver, files)))
+        .rejects.toThrow(error);
+    }, { exit });
+  });
+});
+
+describe.runIf(canRunRealBwrap)('real bwrap + Tirion against mock Ollama (no cloud or live Ollama)', () => {
   it('runs an additive test edit through workspace.verify and validateTestEdit', async () => {
     const mock = scriptedEdit(testPath, original, edited);
     await withRealDriver(mock.handler, async ({ driver, assertStopped }) => {
@@ -652,22 +840,23 @@ describe('real bwrap + Tirion against mock Ollama (no cloud or live Ollama)', ()
 
 describe('loopback launch validation', () => {
   it.each([
-    ['relative executable', { executable: 'tirion' }],
-    ['unapproved executable', { executable: '/usr/bin/true' }],
-    ['executable control characters', { executable: `${tirion}\n` }],
-    ['cloud model', { model: 'qwen3:8b-cloud' }],
-    ['remote model URI', { model: 'https://example.invalid/model' }],
-    ['model TOML injection', { model: `${model}"\n[fixture]\nvalue = "x` }],
-    ['endpoint TOML injection', { ollamaTarget: 'http://127.0.0.1:11434/"\n[fixture]\nvalue = "x' }],
-  ] as const)('rejects %s before spawning anything', async (_name, override) => {
+    ['relative executable', { executable: 'tirion' }, 'UNSAFE_LAUNCH'],
+    ['unapproved executable', { executable: '/usr/bin/true' }, 'UNSAFE_LAUNCH'],
+    ['executable control characters', { executable: '/tmp/invalid\n/tirion' }, 'UNSAFE_LAUNCH'],
+    ['cloud model', { model: 'qwen3:8b-cloud' }, 'UNSAFE_OLLAMA_MODEL'],
+    ['remote model URI', { model: 'https://example.invalid/model' }, 'UNSAFE_OLLAMA_MODEL'],
+    ['model TOML injection', { model: `${model}"\n[fixture]\nvalue = "x` }, 'UNSAFE_OLLAMA_MODEL'],
+    ['endpoint TOML injection', { ollamaTarget: 'http://127.0.0.1:11434/"\n[fixture]\nvalue = "x' }, 'UNSAFE_OLLAMA_TARGET'],
+  ] as const)('rejects %s before spawning anything', async (_name, override, error) => {
     await withTemp(dir => withOllama(respondJson, async (ollamaTarget, calls) => {
+      const executable = await fakeTirion(dir);
       const socketPath = join(dir, 'ollama.sock');
       const spawn = vi.fn(() => { throw new Error('unexpected spawn'); });
       await expect(async () => {
-        const driver = createTirionLoopbackDriver({ executable: tirion, model, ollamaTarget,
+        const driver = createTirionLoopbackDriver({ executable, model, ollamaTarget,
           stateDir: join(dir, 'state'), socketPath, spawn, ...override });
         await runScopedTestEdit(testRequest, driver);
-      }).rejects.toThrow(/UNSAFE_(LAUNCH|OLLAMA_(MODEL|TARGET))/);
+      }).rejects.toThrow(error);
       expect(spawn).not.toHaveBeenCalled();
       expect(calls).toEqual([]);
       await expectSocketGone(socketPath);
