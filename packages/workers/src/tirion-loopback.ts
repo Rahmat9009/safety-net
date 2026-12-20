@@ -255,8 +255,8 @@ stream_idle_timeout_ms = 600000
 [roles]
 build = "loopback"
 `, { mode: 0o600 });
-  await writeFile(instructions, `Edit only ${testPath} in /work. Read that file with read_slice before editing.\n` +
-    'After read_slice, omit expected_sha256 instead of guessing it. Never pass then_run.\n', { mode: 0o600 });
+  await writeFile(instructions, `Edit only ${testPath} in /work. Available tools are ONLY read_slice, write_file, and apply_patch; NEVER call shell or any other tool.\n` +
+    'Read the file with read_slice first. For short files prefer write_file with ONLY path and content (omit expected_sha256 and then_run). If using apply_patch, set expected_sha256 to null and omit then_run. After the edit succeeds, stop immediately with a short reply.\n', { mode: 0o600 });
   checkAbort(options.signal);
   const bridge = await startOllamaBridge({ socketPath, target, model: options.model, timeoutMs });
   try {
