@@ -1,6 +1,6 @@
-import { createOmega, createWorkflowCheckpointer, defineWorkflow, inputStep, outputStep,
-  SqliteWorkflowRunStore, tool, toolStep } from '@future-agi/omega-core';
-import { assertTransition, type CaseState } from '@safety-net/domain';
+import { defineWorkflow, inputStep, outputStep, SqliteWorkflowRunStore, tool, toolStep } from '@future-agi/omega-core';
+import { runJournaledWorkflow } from './durable-tool-journal.js';
+import { assertTransition, type AgentRole, type CaseState } from '@safety-net/domain';
 import { canonicalSerialize, promoteReserve, sha256Hex, type ChallengePlan } from '../../challenger/src/plan.js';
 import { PrivateChallengeStore, sealedDigest } from '../../challenger/src/index.js';
 import type { HistoryRecord } from '../../history/src/historian.js';
@@ -37,10 +37,16 @@ export interface NetBuildersOptions {
   now?: () => number;
   history(candidate: Candidate): Promise<PublicHistory>;
   freeze(candidate: Candidate): Promise<FrozenGap>;
-  challenge(candidate: Candidate, history: PublicHistory): Promise<ChallengePlan>;
+  /** Undefined is an explicit hold before sealing or launching a writer. */
+  challenge(candidate: Candidate, history: PublicHistory): Promise<ChallengePlan | undefined>;
   worker: WorkerDriver;
+  /** Optional unified-controller intake of evidence produced inside this workflow. */
+  coordination?: { key: string; recordArtifact(producer: AgentRole, kind: string, digest: string): void;
+    handoff(proposed: NetBuildersHandoff): Handoff };
   verify(candidate: Candidate, gap: FrozenGap, test: string, added: readonly string[]): Promise<ProofRuns>;
 }
+
+export type NetBuildersHandoff = Pick<Handoff, 'receiver' | 'requestedAction' | 'artifactDigests'> & { state: CaseState; sender: AgentRole };
 
 interface Checkpoint {
   state: CaseState;
@@ -51,6 +57,7 @@ interface Checkpoint {
   gap?: FrozenGap;
   planDigest?: string;
   edit?: Awaited<ReturnType<typeof runScopedTestEdit>>;
+  testReceiptKey?: string;
   permission?: ScopedPermission;
   reason?: string;
 }
@@ -97,7 +104,8 @@ function preflight(options: NetBuildersOptions, candidate: Candidate, gap: Froze
 export async function runNetBuilders(options: NetBuildersOptions) {
   const now = options.now ?? Date.now;
   const binding = digest([policyVersion, options.shiftId, options.caseId, options.revision, options.finding,
-    options.scope, options.pinnedSha, options.files, options.environment, options.deadline, ...(options.publicationTarget ? [options.publicationTarget] : [])]);
+    options.scope, options.pinnedSha, options.files, options.environment, options.deadline,
+    ...(options.publicationTarget ? [options.publicationTarget] : []), ...(options.coordination ? [options.coordination.key] : [])]);
   const secure = new NetBuildersStore(options.dbPath);
   const store = await SqliteWorkflowRunStore.open(options.dbPath).catch(error => { secure.close(); throw error; });
   const origin: Checkpoint = { state: 'DISCOVERED', transitions: ['DISCOVERED'], handoffs: [] };
@@ -114,6 +122,13 @@ export async function runNetBuilders(options: NetBuildersOptions) {
 
   function handoff(record: Checkpoint, phase: Phase, index: number, artifacts: readonly unknown[]) {
     const references = artifacts.map(digest);
+    if (options.coordination) {
+      // Register evidence at the producer, independently of envelope intake. Scout was registered by the case controller.
+      if (phase[0] !== 'scout') for (const reference of references) options.coordination.recordArtifact(phase[1], phase[3], reference);
+      record.handoffs.push(options.coordination.handoff({ state: record.state, sender: phase[1], receiver: phase[2],
+        requestedAction: phase[3], artifactDigests: references }));
+      return;
+    }
     const context = { shiftId: options.shiftId, caseId: options.caseId, revision: options.revision,
       jobKey: `${binding}:${phase[0]}`, state: record.state, now: now(), deadline: options.deadline,
       remainingBudget: phases.length - index, allowedArtifacts: new Set(references) };
@@ -160,7 +175,12 @@ export async function runNetBuilders(options: NetBuildersOptions) {
       record.gap = gap;
       advance(record, 'GAP_CONFIRMED');
     } else if (phase[0] === 'challenge') {
-      const plan = secure.readPlan(planKey) ?? secure.seal(planKey, await options.challenge(candidate, structuredClone(record.history!)));
+      let plan = secure.readPlan(planKey);
+      if (!plan) {
+        const proposed = await options.challenge(candidate, structuredClone(record.history!));
+        if (!proposed) { advance(record, 'HELD', 'CHALLENGE_PLAN_HOLD'); return; }
+        plan = secure.seal(planKey, proposed);
+      }
       if (!plan || plan.status !== 'READY' || plan.caseId !== options.caseId || plan.revision !== options.revision ||
           plan.historyDigest !== record.history?.digest || !artifactDigestSchema.safeParse(plan.planDigest).success ||
           !artifactDigestSchema.safeParse(plan.selectionDigest).success || !plan.privateInputs.length ||
@@ -180,15 +200,21 @@ export async function runNetBuilders(options: NetBuildersOptions) {
       if (testDir !== candidate.filePath.split('/').slice(0, -1).join('/')) throw new Error('UNSUPPORTED_TEST_LOCATION');
       const publicModule = `./${candidate.filePath.split('/').at(-1)!.replace(/\.tsx?$/, '.js')}`;
       // Explicit public-field projection: no inventory message, hidden plan, seeds, private hashes or logs.
-      const prompt = JSON.stringify({ action: 'Append tests only; preserve original bytes', file: candidate.scope.testPath,
-        symbol: candidate.symbol, contract: candidate.scope.contractId, decision: candidate.scope.decisionId,
+      const prompt = JSON.stringify({ action: 'Append tests only; preserve original bytes. ' +
+        'First use read_slice to inspect the target test file. ' +
+        'Then use apply_patch with a single search_replace operation and expected_sha256: null. ' +
+        'Match only the exact tail of the file; replace it with the same bytes followed by the new test. ' +
+        'Do not use write_file, touch any other file, or call shell tools.',
+        file: candidate.scope.testPath, symbol: candidate.symbol, contract: candidate.scope.contractId, decision: candidate.scope.decisionId,
         sourceHash: candidate.sourceHash, examples: gap.faults.flatMap(item => item.witness ? [{
           input: item.witness.input, expected: item.witness.original }] : []).concat(record.history?.publicExamples ?? []) });
-      const edit = await secure.writeOnce(`${binding}:test-writer`, () => runScopedTestEdit({
+      const testReceiptKey = `${binding}:test-writer`;
+      const edit = await secure.writeOnce(testReceiptKey, () => runScopedTestEdit({
         files: options.files, testPath: candidate.scope.testPath, publicModule, publicSymbol: candidate.symbol, prompt,
         timeoutMs: Math.min(900_000, options.deadline - now()) }, options.worker));
       handoff(record, phase, index, [{ before: edit.before, after: edit.after, sessionId: edit.sessionId }]);
       record.edit = edit;
+      record.testReceiptKey = testReceiptKey;
     } else {
       const gap = record.gap!;
       const edit = record.edit!;
@@ -246,6 +272,8 @@ export async function runNetBuilders(options: NetBuildersOptions) {
       inputStep('start'),
       ...phases.map((phase, index) => toolStep(phase[0], tool({
         name: `net_builders_${phase[0]}`, description: `Execute ${phase[0]} stage`, inputSchema: { snapshot: 'string' },
+        // The controller's plan decision and the test write have independent durable fences.
+        ...(options.coordination ? { annotations: { idempotent: true } } : {}),
         execute: async args => {
           const record: Checkpoint = index === 0 ? structuredClone(origin) : JSON.parse(String(args.snapshot));
           try { await step(record, phase, index); }
@@ -255,7 +283,7 @@ export async function runNetBuilders(options: NetBuildersOptions) {
               'MALFORMED_WORKER_RESULT', 'NO_ADDITIVE_TEST', 'UNSUPPORTED_ASSERTION', 'UNSUPPORTED_TEST',
               'EXISTING_TEST_CHANGED', 'PLAN_NOT_SEALED', 'WRITER_RECONCILIATION_REQUIRED', 'COLLECTION_CHANGED',
               'UNKNOWN_ARTIFACT', 'HANDOFF_ROUTE_DENIED', 'HANDOFF_CONTEXT_MISMATCH', 'HANDOFF_BUDGET_EXHAUSTED',
-              'INVALID_WORKER_BUDGET', 'INVALID_TEST_SYNTAX', 'ASSERTION_REQUIRED', 'SOURCE_READ', 'MUTATION_AWARE'];
+              'INVALID_WORKER_BUDGET', 'INVALID_TEST_SYNTAX', 'ASSERTION_REQUIRED', 'SOURCE_READ', 'MUTATION_AWARE', 'BUDGET_EXHAUSTED'];
             advance(record, 'HELD', error instanceof Error && known.includes(error.message) ? error.message :
               `${phase[0].toUpperCase()}_REJECTED`);
           }
@@ -267,8 +295,7 @@ export async function runNetBuilders(options: NetBuildersOptions) {
     const threadId = `m3:${binding}`;
     const head = (await store.listByThread(threadId, { limit: 1 }))[0];
     if (head?.status === 'succeeded') return decodeOutput(head.run.output);
-    const result = await createOmega().runWorkflow(workflow, { binding }, { threadId,
-      checkpointer: createWorkflowCheckpointer({ store, durability: 'sync' }) });
+    const result = await runJournaledWorkflow(options.dbPath, store, threadId, workflow, { binding });
     if (result.status !== 'succeeded') throw new Error('NET_BUILDERS_WORKFLOW_FAILED');
     return decodeOutput(result.output);
   } finally { await store.close(); secure.close(); }

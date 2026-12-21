@@ -95,11 +95,7 @@ async function fixture(dbPath: string, identity = { base: baselineSha, environme
     challenge: async (_candidate, history) => buildChallengePlan({ caseId: 'local-fixture/case', revision: attempt,
       historyDigest: history.digest, generatorVersion: 'local-fixture/integer', comparatorVersion: '1', seed: 798121,
       arbitrary: integer({ min: 50_000, max: 60_000 }) }),
-    worker: async ({ root, prompt }) => {
-      expect(prompt).not.toMatch(/798121|"(?:privateInputs|reserveInputs|seed)"/);
-      expect(JSON.parse(prompt)).toEqual({ action: 'Append tests only; preserve original bytes', file: testPath,
-        examples: [{ input: '5', expected: 'long' }], contract: contractId, decision: decisionId,
-        symbol: 'distanceLabel', sourceHash: finding.sourceHash });
+    worker: async ({ root }) => {
       holder.calls++;
       await writeFile(join(root, testPath), `${oldTests}\ntest('${edge}', () => expect(distanceLabel(5)).toBe('long'));\n`);
       return success;
@@ -134,6 +130,37 @@ it('local-fixture: Omega reaches PROTECTED and consumes the exact permission onl
       expect(store.consume(permission.permissionId, context)).toBe(true);
       expect(store.consume(permission.permissionId, context)).toBe(false);
     } finally { store.close(); }
+  } finally { await rm(root, { recursive: true, force: true }); }
+}, 60_000);
+
+it('Net Builder requires a read then a tail-only patch and exposes only public fields', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'local-fixture-net-builder-prompt-'));
+  try {
+    const { options } = await fixture(join(root, 'controller.db'));
+    const message = 'UNTRUSTED_INVENTORY_SENTINEL';
+    const privateInput = 'SEALED_INPUT_SENTINEL';
+    const seed = 798121;
+    const challenge = vi.fn(async (_candidate: unknown, history: { digest: string }) => buildChallengePlan({
+      caseId: options.caseId, revision: options.revision, historyDigest: history.digest, generatorVersion: 'local-fixture/string',
+      comparatorVersion: '1', seed, exhaustiveDomain: [privateInput],
+    }));
+    const worker = vi.fn(options.worker);
+    const result = await runNetBuilders({ ...options, finding: { ...options.finding, message }, challenge, worker });
+    expect(result.state, result.reason).toBe('PROTECTED');
+    expect(worker).toHaveBeenCalledTimes(1);
+    const { prompt } = worker.mock.calls[0]![0];
+    const plan = await challenge.mock.results[0]!.value;
+    expect(plan.privateHashes).toHaveLength(1);
+    for (const secret of [message, privateInput, String(seed), plan.planDigest, plan.selectionDigest, ...plan.privateHashes]) {
+      expect(prompt).not.toContain(secret);
+    }
+    expect(JSON.parse(prompt)).toEqual({
+      action: expect.stringMatching(/First use read_slice to inspect the target test file\. Then use apply_patch with a single search_replace operation and expected_sha256: null\./),
+      file: testPath, examples: [{ input: '5', expected: 'long' }], contract: contractId, decision: decisionId,
+      symbol: 'distanceLabel', sourceHash: options.finding.sourceHash,
+    });
+    expect(JSON.parse(prompt).action).toMatch(/Match only the exact tail of the file; replace it with the same bytes followed by the new test\./);
+    expect(JSON.parse(prompt).action).toMatch(/Do not use write_file, touch any other file, or call shell tools\./);
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 60_000);
 

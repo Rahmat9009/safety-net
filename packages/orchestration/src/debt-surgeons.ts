@@ -1,5 +1,5 @@
-import { createOmega, createWorkflowCheckpointer, defineWorkflow, inputStep, outputStep,
-  SqliteWorkflowRunStore, tool, toolStep } from '@future-agi/omega-core';
+import { defineWorkflow, inputStep, outputStep, SqliteWorkflowRunStore, tool, toolStep } from '@future-agi/omega-core';
+import { runJournaledWorkflow } from './durable-tool-journal.js';
 import { assertTransition, type CaseState, type PermissionCheckContext } from '@safety-net/domain';
 import { environmentDigest, OBSERVATION_COMPARATOR, PrivateChallengeStore, runDifferential, sealedDigest,
   sourceDigest, type DifferentialOptions, type ExecutionEnvironment, type Probe, type PublicChallengeResult } from '../../challenger/src/index.js';
@@ -27,7 +27,10 @@ export interface DebtSurgeonsOptions {
   publicProbes: readonly Omit<Probe, 'lane'>[];
   mappedFaults: readonly FaultMapping[];
   deadline: number;
-  worker: WorkerDriver;
+  worker(invocation: Parameters<WorkerDriver>[0], attempt: number): ReturnType<WorkerDriver>;
+  /** Optional unified-controller intake, before the independent comparison begins. */
+  coordination?: { key: string; caseId: string; revision: string;
+    handoff(attempt: number, candidateDigest: string, repairDiffDigest: string): void };
   engineering(candidate: CandidateSnapshot): Promise<EngineeringEvidence>;
   mapped(candidate: CandidateSnapshot, mutatedSource: string, mapping: FaultMapping): Promise<FaultObservation>;
   reviewer(input: { candidateDigest: string; challenge: PublicChallengeResult }): Promise<'pass' | 'veto' | 'insufficient'>;
@@ -74,7 +77,8 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
   const binding = sealedDigest(['m4-v1', options.permissionId, options.current, options.files,
     environmentDigest(options.environment), options.publicContract, options.historyProbes, options.publicProbes,
     options.requiredHistory, options.mappedFaults, options.shrinkVersion, options.batchTimeoutMs, options.deadline,
-    ...(options.callStyle === undefined && options.entryPath === undefined ? [] : [[options.callStyle, options.entryPath]])]);
+    ...(options.callStyle === undefined && options.entryPath === undefined ? [] : [[options.callStyle, options.entryPath]]),
+    ...(options.coordination ? [options.coordination.key] : [])]);
   const ctrl = new NetBuildersStore(options.dbPath);
   const privateStore = new PrivateChallengeStore(options.dbPath);
   const workflowStore = await SqliteWorkflowRunStore.open(options.dbPath).catch(error => {
@@ -103,7 +107,7 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
 
   function historyVerified(permit: ScopedPermission) {
     const prover = privateStore.read<ProverArtifact>(proverKey(permit.caseId, permit.caseRevision, permit.certificateDigest), 'prover');
-    if (!prover && permit.publicationProverDigest === undefined) return true;
+    if (!options.coordination && !prover && permit.publicationProverDigest === undefined) return true;
     return prover !== undefined && sealedDigest(prover) === permit.publicationProverDigest &&
       prover.historyDigest === permit.historyDigest && historyProbesMatch(prover, options.historyProbes, options.requiredHistory);
   }
@@ -111,7 +115,9 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
   async function fix(record: RepairResult, attempt: number) {
     if (record.state !== 'PROTECTED') return;
     const permit = ctrl.get(permitId(attempt));
-    if (!permit || permit.attempt !== attempt || !permit.lockedTestPath || !permit.lockedTestIds?.length ||
+    if (!permit || permit.attempt !== attempt || (options.coordination &&
+        (permit.caseId !== options.coordination.caseId || permit.caseRevision !== options.coordination.revision)) ||
+        !permit.lockedTestPath || !permit.lockedTestIds?.length ||
         !permit.testDiffDigest || environmentDigest(options.environment) !== options.current.environmentDigest ||
         !Number.isSafeInteger(options.deadline) || now() >= options.deadline) {
       if (permit) ctrl.revoke(permit.permissionId, now());
@@ -134,7 +140,8 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
         acceptedTreeDigest: permit.testTreeDigest, testDiffDigest, prompt,
         scope: { symbol: permit.approvedSymbol, span: permit.approvedSpan,
           ...(permit.privateHelper ? { privateHelper: permit.privateHelper } : {}) },
-        timeoutMs: Math.min(900_000, permit.expiresAtMs - now(), options.deadline - now()) }, options.worker);
+        timeoutMs: Math.min(900_000, permit.expiresAtMs - now(), options.deadline - now()) },
+      invocation => options.worker(invocation, attempt));
       return { edit, acceptedAtMs: now() };
     });
     if (!receipt) { stop(record, 'PERMISSION_DENIED'); return; }
@@ -145,6 +152,13 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
     if (permit.priorTests !== undefined) record.priorTests = permit.priorTests;
     if (permit.newTestKills !== undefined) record.newTestKills = permit.newTestKills;
     record.attempts.push({ attempt, testDiffDigest, repairDiffDigest: receipt.edit.repairDiffDigest, candidateDigest, mappedFaultsDetected: 0 });
+    try { options.coordination?.handoff(attempt, candidateDigest, receipt.edit.repairDiffDigest); }
+    catch (error) {
+      ctrl.revoke(permit.permissionId, now());
+      stop(record, error instanceof Error && error.message === 'HANDOFF_BUDGET_EXHAUSTED'
+        ? 'BUDGET_EXHAUSTED' : 'FIXER_HANDOFF_DENIED');
+      return;
+    }
     transition(record, 'VERIFYING');
   }
 
@@ -230,20 +244,26 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
     const phases = ['fix1', 'verify1', 'fix2', 'verify2'] as const;
     const workflow = defineWorkflow({ id: 'safety-net-m4-debt-surgeons', name: 'M4 Debt Surgeons', steps: [inputStep('start'),
       ...phases.map((phase, index) => toolStep(phase, tool({ name: `debt_surgeons_${phase}`, description: phase,
-        inputSchema: { snapshot: 'string' }, execute: async args => {
+        inputSchema: { snapshot: 'string' },
+        // In a coordinated run, writes, review dispatch and acceptance are independently fenced.
+        ...(options.coordination ? { annotations: { idempotent: true } } : {}), execute: async args => {
           const record: RepairResult = index === 0 ? structuredClone(initial) : JSON.parse(String(args.snapshot));
           try {
             if (phase.startsWith('fix')) await fix(record, index < 2 ? 1 : 2);
             else await verify(record, index < 2 ? 1 : 2);
-          } catch { stop(record, phase.startsWith('fix') ? 'SOURCE_EDIT_REJECTED' : 'VERIFICATION_INSUFFICIENT'); }
+          } catch (error) {
+            stop(record, error instanceof Error && error.message === 'BUDGET_EXHAUSTED' ? error.message :
+              phase.startsWith('fix') ? 'SOURCE_EDIT_REJECTED' : 'VERIFICATION_INSUFFICIENT');
+          }
           return { snapshot: JSON.stringify(record) };
         } }), { arguments: { snapshot: index === 0 ? '{}' : `{{nodes.${phases[index - 1]}.content.snapshot}}` } })),
       outputStep('done', { inputFrom: 'nodes.verify2.content' }),
     ] });
     const threadId = `m4:${binding}`;
     const head = (await workflowStore.listByThread(threadId, { limit: 1 }))[0];
-    const result = head?.status === 'succeeded' ? head.run : await createOmega().runWorkflow(workflow, { binding },
-      { threadId, checkpointer: createWorkflowCheckpointer({ store: workflowStore, durability: 'sync' }) });
+    const result = head?.status === 'succeeded' ? head.run :
+      await runJournaledWorkflow(options.dbPath, workflowStore, threadId, workflow, { binding });
+    if (result.status !== 'succeeded') throw new Error('DEBT_SURGEONS_WORKFLOW_FAILED');
     if (!result.output || typeof result.output !== 'object' || !('snapshot' in result.output) || typeof result.output.snapshot !== 'string') {
       throw new Error('DEBT_SURGEONS_WORKFLOW_FAILED');
     }
