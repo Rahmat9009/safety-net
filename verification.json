@@ -116,12 +116,12 @@
     "C01-omega-contract": { "file": "packages/orchestration/src/omega-model-roles.test.ts", "result": "PASS", "scope": "Genuine Omega runs with offline provider doubles, persisted Scout budget, isolated Challenger contexts and deterministic veto authority" },
     "C02-schema-contract": { "file": "packages/orchestration/src/omega-model-roles.test.ts", "result": "PASS", "scope": "One charged schema correction, validated evidence references and fail-closed decisions; not a live queue test" },
     "C03": {
-      "file": "packages/orchestration/src/shift-queue.test.ts", "result": "PASS",
-      "scope": "Local SQLite: duplicate repo/date/policy/mode ticks and exact job replay reuse existing records; simultaneous worker-thread coordinators return one active lease."
+      "file": "packages/orchestration/src/shift-queue.test.ts", "result": "PARTIAL",
+      "scope": "Offline unit/contract tests pass: duplicate repo/date/policy/mode ticks and exact job replay reuse local SQLite records; simultaneous worker-thread coordinators return one active lease. Production runCaseController integration and shift-level coordinator locking are pending Sub-Batch 1B-3."
     },
     "C04": {
-      "file": "packages/orchestration/src/shift-queue.test.ts", "result": "PASS",
-      "scope": "Local dispatcher: higher-priority case throws, uses both attempts and dead-letters; healthy sibling succeeds and is not replayed."
+      "file": "packages/orchestration/src/shift-queue.test.ts", "result": "PARTIAL",
+      "scope": "Offline unit/contract tests pass: a higher-priority case exhausts both local dispatcher attempts and dead-letters; a healthy sibling succeeds and is not replayed. Production runCaseController integration and shift-level coordinator locking are pending Sub-Batch 1B-3."
     },
     "C05-loopback-contract": { "file": "packages/orchestration/src/omega-agents.test.ts", "result": "PASS", "scope": "Eight versioned agent definitions, deterministic Gatekeeper, and redirect-disabled loopback-only Ollama configuration with simulated HTTP" },
     "C05-budget-contract": { "file": "packages/orchestration/src/budget-store.test.ts", "result": "PASS", "scope": "Offline provider doubles prove pre-dispatch reservations, composite provider refusal and no fallback on exhaustion or failure" },
@@ -135,8 +135,8 @@
     "C12": { "file": "packages/orchestration/src/gatekeeper-main.test.ts", "result": "PASS", "scope": "Local non-fix states, absent issue, equivalent finding and changing main analysis are rejected" },
     "C13": { "file": "packages/orchestration/src/gatekeeper-main.test.ts", "result": "PASS", "scope": "Local closed unmerged PR preserved; ambiguous matches held" },
     "C14": {
-      "file": "packages/orchestration/src/shift-queue.test.ts", "result": "PASS",
-      "scope": "Local Omega with offline provider and writer doubles: injected text cannot add tools or artifact digests to Scout or Challenger, reverse a deterministic veto, or authorize a Net Builder scope escape. No live model, sandbox qualification or PR was exercised."
+      "file": "packages/orchestration/src/shift-queue.test.ts", "result": "PARTIAL",
+      "scope": "Offline unit/contract tests pass: with Omega and provider/writer doubles, injected text cannot grant tools or artifacts, reverse a deterministic veto, or authorize out-of-scope edits. No live model, sandbox qualification or PR was exercised. Production runCaseController integration and shift-level coordinator locking are pending Sub-Batch 1B-3."
     },
     "D01": { "file": "packages/orchestration/src/durable-tool-journal.test.ts", "result": "PASS", "scope": "A real SIGKILL leaves Step 1 journaled and checkpointed; a fresh process completes Step 2 and the baseline runs exactly once" },
     "D03-writer-fixture": { "file": "packages/orchestration/src/durable-tool-journal.test.ts", "result": "PASS", "scope": "Real SIGKILL of a local staged writer; a fresh process reconciles the uncertain intent and holds without launching a replacement or accepting the partial edit" },
@@ -146,8 +146,8 @@
     "D05-tool-journal-fixture": { "file": "packages/orchestration/src/durable-tool-journal.test.ts", "result": "PASS", "scope": "Real SIGKILL after a file-backed mock remote creation and before the local receipt; reconciliation recovers the exact remote ID with zero duplicate creations" },
     "D06": { "file": "packages/orchestration/src/gatekeeper-recovery.test.ts", "result": "PASS", "scope": "Real SIGKILL and SQLite restart with offline Sonar double; same CE task while pending and completed offline" },
     "D07": {
-      "file": "packages/orchestration/src/shift-queue.test.ts", "result": "PASS",
-      "scope": "Local SQLite with a controlled clock and reopen: renewal, replacement at expiry, late-worker and wrong-attempt rejection, exhausted abandonment, incomplete checkpoint JSON and on-disk tampering; no advance from corrupt retry evidence."
+      "file": "packages/orchestration/src/shift-queue.test.ts", "result": "PARTIAL",
+      "scope": "Offline unit/contract tests pass: local SQLite covers renewal, expiry, late-worker and wrong-attempt rejection, abandonment, incomplete checkpoint JSON and tampering; corrupt retry evidence cannot advance. Production runCaseController integration and shift-level coordinator locking are pending Sub-Batch 1B-3."
     },
     "E01": { "file": "packages/history/src/history-bound.test.ts", "result": "PASS", "scope": "Combined commit bound" },
     "E05": { "file": "packages/challenger/src/challenger.test.ts", "result": "PASS", "scope": "Generation, exhaustion and reserve controls" },
