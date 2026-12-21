@@ -1,0 +1,455 @@
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { runInNewContext } from 'node:vm';
+import type { ModelProvider } from '@future-agi/omega-core';
+import type { WorkerDriver } from '@safety-net/workers';
+import ts from 'typescript';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { fixture as remoteFixture, issue, newState, ownerMerge, policy } from '../../../tests/fixtures/gatekeeper-platform.js';
+import { buildChallengePlan, environmentDigest, PrivateChallengeStore } from '../../challenger/src/index.js';
+import { parseStrykerReport, type MutatedRun } from '../../mutation/src/index.js';
+import { digestText, GatekeeperStore, HandoffLedgerStore, ModelBudgetStore, NetBuildersStore, PublicationController,
+  resumeCaseController, ROLE_POLICY_VERSION, runCaseController, type CaseControllerOptions, type CaseOutcomeReport } from './index.js';
+import { getRoleDigest } from './role-instructions.js';
+import { proverKey, type ProverArtifact } from './publication-evidence.js';
+
+const file = 'boundary.ts';
+const test = 'boundary.test.ts';
+const before = "export function distanceLabel(seconds: number): string {\n  return seconds < 5 ? 'short' : 'long';\n}\n";
+const good = before.replace("return seconds < 5 ? 'short' : 'long';", "if (seconds < 5) return 'short';\n  return 'long';");
+const priorTests = "import { test, expect } from 'vitest';\nimport { distanceLabel } from './boundary.js';\ntest('below', () => expect(distanceLabel(3)).toBe('short'));\n";
+const edge = 'exact boundary';
+const assertionId = 'public threshold assertion';
+const strengthened = `${priorTests}test('${edge}', () => expect(distanceLabel(5)).toBe('long'));\n`;
+const environment = { timezone: 'UTC', locale: 'C.UTF-8', isolation: 'local-fixture' } as const;
+const identity = { shiftId: 'local-fixture/shift', caseId: 'local-fixture/case', revision: 'rev-1' };
+const secret = 'PRIVATE_SEALED_INPUT_SENTINEL';
+const rationale = 'WRITER_RATIONALE_SENTINEL';
+const unregistered = 'd'.repeat(64);
+const staleArtifact = 'e'.repeat(64);
+
+// A complete case launches multiple isolated differential workers and may contend with sibling suites in CI.
+vi.setConfig({ testTimeout: 25_000 });
+
+let root: string;
+beforeEach(async () => { root = await realpath(await mkdtemp(join(tmpdir(), 'local-fixture-case-controller-'))); });
+afterEach(async () => { vi.restoreAllMocks(); await rm(root, { recursive: true, force: true }); });
+
+function git(directory: string, args: string[], input?: string) {
+  return execFileSync('git', args, { cwd: directory, input, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, GIT_AUTHOR_NAME: 'Local Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+      GIT_COMMITTER_NAME: 'Local Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid', GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null' } }).trim();
+}
+
+function commitObject(directory: string, path: string, bytes: string, parent?: string) {
+  const blob = git(directory, ['hash-object', '-w', '--stdin'], bytes);
+  git(directory, ['update-index', '--add', '--cacheinfo', `100644,${blob},${path}`]);
+  const testedTree = git(directory, ['write-tree']);
+  return { testedTree, head: git(directory, ['commit-tree', testedTree, ...(parent ? ['-p', parent] : [])], 'Local fixture object') };
+}
+
+/** Execute the tiny fixture's named public assertions without starting a Vitest process per receipt. */
+function errors(source: string, ids: readonly string[]) {
+  const compiled = ts.transpileModule(source.replace('export function', 'function'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } });
+  const result = runInNewContext(`${compiled.outputText}\n[distanceLabel(3), distanceLabel(5)]`) as string[];
+  return ids.flatMap(testId => {
+    const expected = testId === 'below' ? 'short' : 'long';
+    const actual = result[testId === 'below' ? 0 : 1]!;
+    return actual === expected ? [] : [{ testId, assertionId, expected, actual }];
+  });
+}
+
+interface Scenario {
+  budget?: number;
+  veto?: boolean;
+  denyPlan?: boolean;
+  challengerBudget?: number;
+  forgedArtifact?: boolean;
+  wrongFix?: boolean;
+  repairOnRetry?: boolean;
+  denyGate?: 'engineering' | 'mapped';
+  noPublication?: boolean;
+  missingHistory?: boolean;
+}
+
+async function fixture(scenario: Scenario = {}) {
+  const dbPath = join(root, 'case.sqlite');
+  const directory = join(root, 'git');
+  const currentTime = { ms: Date.now() };
+  const deadline = currentTime.ms + 120_000;
+  const now = () => currentTime.ms;
+  await mkdir(directory);
+  git(directory, ['init']);
+  git(directory, ['update-index', '--add', '--cacheinfo', `100644,${git(directory, ['hash-object', '-w', '--stdin'], before)},${file}`]);
+  const base = commitObject(directory, test, priorTests).head;
+  const testCommit = commitObject(directory, test, strengthened, base).head;
+  const tree = { testCommit, ...commitObject(directory, file, good, testCommit) };
+  git(directory, ['read-tree', '--reset', '-u', tree.head]);
+  git(directory, ['update-ref', 'HEAD', tree.head]);
+  const state = newState();
+  state.mainHead = base;
+  Object.assign(state.scan, { baseSha: base, headSha: tree.head, tree: tree.testedTree });
+  state.sonars[0]!.head_sha = tree.head;
+  const remoteStore = new GatekeeperStore(dbPath);
+  const { github, sonar } = remoteFixture(remoteStore, state);
+  remoteStore.close();
+  github.commitTree = async () => tree.testedTree;
+  const start = before.indexOf('seconds < 5');
+  const end = start + 'seconds < 5'.length;
+  const location = { start: { line: 2, column: 10 }, end: { line: 2, column: 21 } };
+  const fault = [...parseStrykerReport({ schemaVersion: '1.0', files: { [file]: { language: 'typescript', source: before,
+    mutants: [{ id: 'threshold', status: 'Survived', mutatorName: 'EqualityOperator', replacement: 'seconds <= 5', location }],
+  } } }).faults.values()][0]!;
+  const finding = { issueKey: 'original', filePath: file, baselineSha: base, sourceHash: digestText(before), symbol: 'distanceLabel',
+    start, end, rule: 'ts:S10', message: 'UNTRUSTED_INVENTORY_MESSAGE' };
+  const scope = { testPath: test, contractId: 'distance at threshold', decisionId: 'seconds < 5', directPublicContract: true,
+    clearDecisionLink: true, isolatedTest: true, fastRunner: true, singleSmallEdit: true, baselineMs: 10, exclusions: [] };
+  const historyDigest = digestText('fixture historical boundary');
+  const env = environmentDigest(environment);
+  const events: string[] = [];
+  const invocationPrompts: string[] = [];
+  const prompts: string[] = [];
+  const budget = { totalLocalCeiling: scenario.budget ?? 20,
+    ...(scenario.challengerBudget === undefined ? {} : { roleCaps: { Challenger: scenario.challengerBudget } }) };
+  const seeded = new HandoffLedgerStore(dbPath);
+  try { seeded.recordArtifact({ caseId: identity.caseId, revision: 'stale', kind: 'old', producerRole: 'Scout', digest: staleArtifact }); }
+  finally { seeded.close(); }
+  const generate = vi.fn<ModelProvider['generate']>(async request => {
+    const prompt = request.messages.map(item => typeof item.content === 'string' ? item.content : JSON.stringify(item.content)).join('\n');
+    prompts.push(prompt);
+    const evidence = JSON.parse(prompt.slice(prompt.lastIndexOf('Evidence: ') + 'Evidence: '.length)) as { allowedArtifacts: string[] };
+    const ledger = new HandoffLedgerStore(dbPath);
+    try { expect(evidence.allowedArtifacts).toEqual([...ledger.listAllowedArtifacts(identity.caseId, identity.revision)]); }
+    finally { ledger.close(); }
+    expect(evidence.allowedArtifacts).not.toContain(staleArtifact);
+    expect(evidence.allowedArtifacts).not.toContain(unregistered);
+    const artifactRefs = [evidence.allowedArtifacts[0]!];
+    let output: object;
+    if ('candidates' in evidence) {
+      events.push('Scout');
+      output = { selectedIssueKey: finding.issueKey, decisionLinkReason: 'threshold decision link', riskAssessment: 'low',
+        artifactRefs: scenario.forgedArtifact && prompts.length === 1 ? [unregistered] : artifactRefs };
+    } else if ('allowedGenerators' in evidence) {
+      events.push('Challenger plan');
+      output = { selectedGenerators: [scenario.denyPlan ? 'not-approved' : 'threshold-neighbors'], focusAreas: ['boundary'],
+        shortReason: 'Check nearby values', artifactRefs };
+    } else {
+      events.push('Challenger review');
+      output = { verdict: scenario.veto ? 'veto' : 'pass', shortReason: 'Review of the comparison counts', artifactRefs };
+    }
+    return { content: JSON.stringify(output) };
+  });
+  const provider = { id: 'local-fixture-provider', supports: ['text'], generate } satisfies ModelProvider;
+  const ids = ['below', edge];
+  const suite = (runId: string, source: string, collected: readonly string[], testTreeDigest: string, sourceTree = digestText(source)) => ({
+    runId, startedAtMs: now(), environment: env, sourceTree, testTree: testTreeDigest, fullSuite: true,
+    collected, executed: collected, outcome: errors(source, collected).length ? 'FAIL' as const : 'PASS' as const,
+  });
+  const witness = { input: '5', original: 'long', mutated: 'short' };
+  const mutate = (runId: string, tests: string, collected: readonly string[]): MutatedRun => {
+    const run = suite(runId, before.replace('< 5', '<= 5'), collected, digestText(tests), finding.sourceHash);
+    return { ...run, covered: true, faultFingerprint: fault.fingerprint,
+      status: run.outcome === 'PASS' ? 'Survived' : 'Killed',
+      ...(run.outcome === 'FAIL' ? { assertion: { testId: edge, assertionId, difference: witness } } : {}) };
+  };
+  let sourceAttempts = 0;
+  function launch(role: 'Net Builder' | 'Fixer') {
+    return vi.fn<WorkerDriver>(async invocation => {
+      invocationPrompts.push(invocation.prompt);
+      events.push(role);
+      // The controller has already reserved the session. Simulate one local proxy request in the fixture transport.
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      let sessionKey: string;
+      try { sessionKey = String(db.prepare('SELECT session_key FROM m55_budget_sessions WHERE role = ? ORDER BY rowid DESC LIMIT 1').get(role)?.['session_key']); }
+      finally { db.close(); }
+      const money = new ModelBudgetStore(dbPath, budget);
+      try {
+        const reservationId = `${sessionKey}:request`;
+        expect(money.reserveTirionRequest({ shiftId: identity.shiftId, caseId: identity.caseId, role, sessionKey,
+          provider: 'mock-loopback', reservationId })).toBe(true);
+        money.settleReservation(reservationId, 'succeeded');
+      } finally { money.close(); }
+      if (role === 'Fixer') sourceAttempts++;
+      const bad = scenario.wrongFix && !(scenario.repairOnRetry && sourceAttempts === 2);
+      const repaired = bad ? good.replace('< 5', sourceAttempts === 1 ? '<= 5' : '< 6') : good;
+      await writeFile(join(invocation.root, invocation.testPath), role === 'Net Builder' ? strengthened : repaired);
+      return { code: 0, stdout: JSON.stringify({ schema_version: 1, exit_code: 0, session_id: sessionKey,
+        outcome: { status: 'completed' }, sandbox_degraded: false, approval_bypass: false, tools: { denials: 0 },
+        permissions: { mode: 'fail-on-ask' }, provider: 'mock-loopback', effective_model: 'test', rationale }) };
+    });
+  }
+  const netBuilder = launch('Net Builder');
+  const fixer = launch('Fixer');
+  const options: CaseControllerOptions = { ...identity, dbPath, deadline, now, budget, executionMode: 'fixture', model: { provider },
+    inventory: { issues: [finding], scopeFor: () => scope }, writers: { stateDir: join(root, 'writer-state'),
+      netBuilder: { launch: netBuilder }, fixer: { launch: fixer } },
+    netBuilders: { files: { [file]: before, [test]: priorTests }, pinnedSha: base, allowedGenerators: ['threshold-neighbors'],
+      history: vi.fn(async () => {
+        events.push('Historian');
+        return { baselineSha: base, sourcePath: file, testPath: test, status: 'SUPPORTED' as const, limitations: [], commits: [],
+          digest: historyDigest, publicExamples: [{ input: '3', expected: 'short' }] };
+      }),
+      freeze: vi.fn(async () => {
+        events.push('Prover freeze');
+        return { baseline: ['base-1', 'base-2'].map(id => suite(id, before, ['below'], digestText(priorTests))), faults: [{ fault,
+          coupling: { issueKey: finding.issueKey, filePath: file, decisionId: scope.decisionId, contractId: scope.contractId,
+            evidenceId: 'fixture-fault', faultFingerprint: fault.fingerprint }, witness,
+          originalRuns: [mutate('survived-1', priorTests, ['below']), mutate('survived-2', priorTests, ['below'])] }] };
+      }),
+      challenge: vi.fn<CaseControllerOptions['netBuilders']['challenge']>(async (candidate, history, selectedGenerators) => {
+        events.push('Challenger seal');
+        expect(candidate.issueKey).toBe(finding.issueKey);
+        expect(selectedGenerators).toEqual(['threshold-neighbors']);
+        return buildChallengePlan({ ...identity, historyDigest: history.digest, seed: 12345, generatorVersion: selectedGenerators[0]!,
+          comparatorVersion: '1', exhaustiveDomain: [2, 8, secret], publicExclusions: history.publicExamples?.map(item => item.input) ?? [] });
+      }),
+      verify: vi.fn(async (_candidate, _gap, tests, added) => {
+        events.push('Prover verify');
+        expect(tests).toBe(strengthened);
+        expect(added).toEqual([edge]);
+        return { additive: ['add-1', 'add-2'].map(id => suite(id, before, ids, digestText(tests))),
+          restored: suite('restored', before, ids, digestText(tests)), exposedInputs: [5], faults: [{ fingerprint: fault.fingerprint,
+            intendedAssertion: { testId: edge, assertionId }, strengthenedRuns: [mutate('killed-1', tests, ids), mutate('killed-2', tests, ids)],
+            removal: { ...mutate('removed', priorTests, ['below']), disposable: true },
+          }] };
+      }),
+    },
+    debtSurgeons: { publicContract: 'Short below five seconds; otherwise long.', environment, batchTimeoutMs: 10_000, shrinkVersion: 'none',
+      historyProbes: scenario.missingHistory ? [] : [{ id: 'past-regression', input: 3, expectedObservation: ['return', ['primitive', 'short']] }],
+      requiredHistory: scenario.missingHistory ? [] : ['past-regression'], publicProbes: [{ id: 'exact-threshold', input: 5 }],
+      mappedFaults: [{ originalFaultId: fault.fingerprint, operator: '<', replacement: '<=', threshold: 5, testId: edge, assertionId,
+        expected: 'long', actual: 'short' }], engineering: vi.fn(async candidate => {
+        events.push('engineering');
+        const receipt = { candidateDigest: candidate.digest, environment: env, startedAtMs: now(), passed: true };
+        return { gitTree: { ...tree, base }, build: { ...receipt, passed: scenario.denyGate !== 'engineering' }, types: receipt, lint: receipt,
+          coverage: { ...receipt, lcov: `SF:${file}\nDA:2,2\nend_of_record\n` },
+          suites: ['engineering-1', 'engineering-2'].map(id => suite(id, candidate.source, ids, candidate.testTree)) };
+      }), mapped: vi.fn(async (candidate, mutant) => {
+        events.push('mapped fault');
+        return { restored: suite('mapped-clean', candidate.source, ids, candidate.testTree),
+          mutated: scenario.denyGate === 'mapped' ? [] : ['mapped-1', 'mapped-2'].map(id => ({ ...suite(id, mutant, ids, candidate.testTree),
+            failure: errors(mutant, ids)[0]! })) };
+      }),
+    },
+    ...(scenario.noPublication ? {} : { publication: { controller: { dbPath, directory, github, sonar, policy, clock: { now, sleep: async () => {}, random: () => 0 } },
+      request: { caseId: identity.caseId, revision: identity.revision, tree } } }),
+  };
+  return { options, state, events, invocationPrompts, prompts, generate, netBuilder, fixer, currentTime };
+}
+
+function storedHandoffs(options: CaseControllerOptions) {
+  const store = new HandoffLedgerStore(options.dbPath);
+  try { return store.listHandoffs(options.caseId, options.revision); } finally { store.close(); }
+}
+
+function reported(report: CaseOutcomeReport, state: string, reason?: string) {
+  expect(report.finalState, JSON.stringify(report)).toBe(state);
+  if (reason) expect(report.reason).toBe(reason);
+  expect(report.handoffs.at(-1)?.envelope).toMatchObject({ receiver: 'Reporter', requestedAction: 'RECORD_OUTCOME',
+    remainingBudget: report.budgetSnapshot.remaining.totalLocalRequests });
+}
+
+it('composes all eight roles with independent artifact intake, budgets and real publication gates', async () => {
+  const f = await fixture({ forgedArtifact: true });
+  const publication = vi.spyOn(PublicationController.prototype, 'start');
+  const warnings = vi.spyOn(process, 'emitWarning');
+  const result = await runCaseController(f.options);
+  reported(result, 'READY_FOR_REVIEW');
+  expect(result).toMatchObject({ ...identity, schemaVersion: 1, executionMode: 'fixture', rolePolicyVersion: ROLE_POLICY_VERSION,
+    scoutDecision: { status: 'SELECTED', attempts: 2 }, challengerPlan: { status: 'PLANNED' }, challengerReview: 'pass',
+    netBuilders: { state: 'PROTECTED' }, debtSurgeons: { state: 'PR_PENDING', attempts: [{ mappedFaultsDetected: 1,
+      challenger: { verdict: 'pass', comparisons: { historical: 1, public: 1, hidden: 3 } } }] },
+    publication: { state: 'READY_FOR_REVIEW', pr: 1 }, budgetSnapshot: { byRole: { Scout: 2, Challenger: 2, Gatekeeper: 0, Reporter: 0 },
+      omegaRequests: 4, tirionSessions: 2, tirionRequests: 2, totalLocalRequests: 6 } });
+  expect(Object.keys(result.roleDigests)).toHaveLength(8);
+  expect(result.handoffs).toEqual(storedHandoffs(f.options));
+  expect(result.handoffs.map(({ envelope }) => [envelope.sender, envelope.receiver, envelope.requestedAction])).toEqual([
+    ['Scout', 'Historian', 'REVIEW_HISTORY'], ['Historian', 'Prover', 'FREEZE_GAP'], ['Prover', 'Challenger', 'SEAL_PLAN'],
+    ['Challenger', 'Net Builder', 'ADD_TESTS'], ['Net Builder', 'Prover', 'VERIFY_TESTS'], ['Prover', 'Fixer', 'REFACTOR_SOURCE'],
+    ['Fixer', 'Challenger', 'VERIFY_BEHAVIOR'], ['Debt Surgeons', 'Gatekeeper', 'PUBLISH_VERIFIED_REPAIR'],
+    ['Gatekeeper', 'Reporter', 'RECORD_OUTCOME'],
+  ]);
+  expect(result.handoffs[0]?.senderRoleDigest).toBe(getRoleDigest('Scout'));
+  expect(result.handoffs.map(({ envelope }) => envelope.remainingBudget)).toEqual([18, 18, 18, 17, 16, 16, 15, 14, 14]);
+  expect(f.events).toEqual(['Scout', 'Scout', 'Historian', 'Prover freeze', 'Challenger plan', 'Challenger seal', 'Net Builder',
+    'Prover verify', 'Fixer', 'Challenger review', 'engineering', 'mapped fault']);
+  expect(publication).toHaveBeenCalledExactlyOnceWith(f.options.publication!.request);
+  expect([f.state.pushes, f.state.creates, f.state.publications]).toEqual([1, 1, 1]);
+  expect(JSON.stringify([result, f.prompts, f.invocationPrompts])).not.toMatch(new RegExp(`${secret}|${rationale}|UNTRUSTED_INVENTORY_MESSAGE|privateInputs|reserveInputs`));
+  expect(warnings.mock.calls.flat().join(' ')).not.toContain('OMEGA_WORKFLOW_TOOL_JOURNAL_ABSENT');
+});
+
+it.each([
+  [{ veto: true }, 'REVIEWER_DENIED', true, false],
+  [{ wrongFix: true }, 'BEHAVIOR_DIFFERENCE', false, false],
+  [{ denyGate: 'engineering' }, 'GATE_BUILD', true, true],
+  [{ denyGate: 'mapped' }, 'MAPPED_FAULT_DENIED', true, true],
+] as const)('never authorizes publication across a verifier or reviewer denial (%s)', async (scenario, reason, reviewerRan, engineeringRan) => {
+  const f = await fixture(scenario);
+  const publish = vi.spyOn(PublicationController.prototype, 'start');
+  const result = await runCaseController(f.options);
+  reported(result, 'HELD', reason);
+  expect(f.events.includes('Challenger review')).toBe(reviewerRan);
+  expect(f.events.includes('engineering')).toBe(engineeringRan);
+  if (reviewerRan) expect(result.challengerReview).toBe('veto' in scenario ? 'veto' : 'pass');
+  if ('wrongFix' in scenario) {
+    expect(result.debtSurgeons?.retries).toBe(1);
+    expect(result.debtSurgeons?.attempts.map(entry => entry.challenger?.verdict)).toEqual(['fail', 'fail']);
+    expect(Object.keys(result.budgetSnapshot.tirionRequestsBySession).filter(key => key.includes(':source:'))).toHaveLength(2);
+  }
+  expect(publish).not.toHaveBeenCalled();
+  expect(f.state.pushes).toBe(0);
+});
+
+it('uses a separate Fixer attempt and revokes the rejected grant before accepting a bounded retry', async () => {
+  const f = await fixture({ wrongFix: true, repairOnRetry: true });
+  const result = await runCaseController(f.options);
+  reported(result, 'READY_FOR_REVIEW');
+  expect(result.debtSurgeons?.attempts.map(attempt => attempt.challenger?.verdict)).toEqual(['fail', 'pass']);
+  expect(f.fixer).toHaveBeenCalledTimes(2);
+  expect(f.invocationPrompts[2]).toContain('BEHAVIOR_DIFFERENCE');
+  const db = new DatabaseSync(f.options.dbPath, { readOnly: true });
+  try {
+    const revoked = db.prepare('SELECT id FROM m4_revocations').all();
+    const grants = new NetBuildersStore(f.options.dbPath);
+    try {
+      expect(revoked).toHaveLength(1);
+      const permit = String(revoked[0]?.['id']);
+      expect(grants.get(permit)?.revokedAtMs).not.toBeNull();
+      expect(grants.get(`${permit}:retry`)).toMatchObject({ attempt: 2, revokedAtMs: null, consumedAtMs: expect.any(Number) });
+    } finally { grants.close(); }
+  } finally { db.close(); }
+});
+
+it.each([
+  [{ denyPlan: true }, 'INVALID_AGENT_OUTPUT', 2], [{ challengerBudget: 0 }, 'BUDGET_EXHAUSTED', 0],
+] as const)('holds before sealing on a denied Challenger plan (%s) and still reports', async (scenario, reason, attempts) => {
+  const f = await fixture(scenario);
+  const result = await runCaseController(f.options);
+  reported(result, 'HELD', 'CHALLENGE_PLAN_HOLD');
+  expect(result.challengerPlan).toMatchObject({ status: 'HOLD', reason, attempts });
+  expect(f.options.netBuilders.challenge).not.toHaveBeenCalled();
+  expect(f.netBuilder).not.toHaveBeenCalled();
+});
+
+it('reports Scout budget exhaustion before model dispatch at a real zero balance', async () => {
+  const f = await fixture({ budget: 0 });
+  const result = await runCaseController(f.options);
+  reported(result, 'HELD', 'BUDGET_EXHAUSTED');
+  expect(result.scoutDecision).toMatchObject({ status: 'HOLD', reason: 'BUDGET_EXHAUSTED', attempts: 0 });
+  expect(result.budgetSnapshot.remaining.totalLocalRequests).toBe(0);
+  expect(f.generate).not.toHaveBeenCalled();
+  expect(f.options.netBuilders.history).not.toHaveBeenCalled();
+});
+
+it('publishes and reconciles at zero budget, and reports a confirmed fix after the deadline', async () => {
+  const f = await fixture({ budget: 5 });
+  const { github } = f.options.publication!.controller;
+  github.ownerApprovalAt = async (_pr, headSha) => ({ id: 71, ownerId: policy.ownerId, headSha, submittedAt: '2026-05-01T12:04:00Z' });
+  const result = await runCaseController(f.options);
+  reported(result, 'READY_FOR_REVIEW');
+  expect(result.budgetSnapshot.remaining.totalLocalRequests).toBe(0);
+  expect(result.handoffs.at(-2)?.envelope).toMatchObject({ receiver: 'Gatekeeper', remainingBudget: 0 });
+  ownerMerge(f.state);
+  f.state.original = [{ ...issue, issueStatus: 'FIXED', component: `${policy.project}:${file}` }];
+  f.currentTime.ms = f.options.deadline + 1;
+  const followUp = await resumeCaseController(f.options);
+  reported(followUp, 'CONFIRMED_FIXED', 'MAIN_EXPLICITLY_FIXED');
+  expect(followUp.handoffs.at(-1)?.recordedAtMs).toBeGreaterThan(f.options.deadline);
+  expect(followUp.budgetSnapshot).toEqual(result.budgetSnapshot);
+  expect(followUp.handoffs.filter(({ envelope }) => envelope.receiver === 'Gatekeeper')).toHaveLength(1);
+  expect([f.state.pushes, f.state.creates, f.state.publications]).toEqual([1, 1, 1]);
+  expect(f.generate).toHaveBeenCalledTimes(3);
+  expect(f.fixer).toHaveBeenCalledOnce();
+  expect(await resumeCaseController(f.options)).toEqual(followUp);
+});
+
+it('rejects moved spans before dispatch and refuses to resume under a different revision', async () => {
+  const f = await fixture({ noPublication: true });
+  f.options.inventory.issues = f.options.inventory.issues.map(finding => ({ ...finding, start: 0, end: 1 }));
+  const result = await runCaseController(f.options);
+  reported(result, 'STALE', 'SOURCE_OR_SYMBOL_MOVED');
+  expect(f.generate).not.toHaveBeenCalled();
+  expect(f.netBuilder).not.toHaveBeenCalled();
+  await expect(resumeCaseController({ ...f.options, revision: 'other-revision' })).rejects.toThrow('CASE_CONTROLLER_BINDING_MISMATCH');
+  expect(await resumeCaseController(f.options)).toEqual(result);
+});
+
+it('requires the supported historical probes before granting source write access', async () => {
+  const f = await fixture({ missingHistory: true });
+  const result = await runCaseController(f.options);
+  reported(result, 'HELD', 'HISTORY_PROBES_UNVERIFIED');
+  expect(result.netBuilders?.state).toBe('PROTECTED');
+  expect(f.fixer).not.toHaveBeenCalled();
+  expect(f.state.pushes).toBe(0);
+});
+
+it.each(['revoked grant', 'mismatched certificate'] as const)('fails closed on a %s between proof and the Fixer', async variant => {
+  const f = await fixture();
+  const original = HandoffLedgerStore.prototype.recordHandoff;
+  vi.spyOn(HandoffLedgerStore.prototype, 'recordHandoff').mockImplementation(function (this: HandoffLedgerStore, input, context) {
+    const receipt = original.call(this, input, context);
+    if (input.envelope.requestedAction !== 'REFACTOR_SOURCE') return receipt;
+    const db = new DatabaseSync(f.options.dbPath, { readOnly: true });
+    let permissionId: string;
+    try { permissionId = String(db.prepare('SELECT id FROM m3_source_permissions').get()?.['id']); }
+    finally { db.close(); }
+    const permits = new NetBuildersStore(f.options.dbPath);
+    try {
+      const permit = permits.get(permissionId)!;
+      if (variant === 'revoked grant') permits.revoke(permissionId, f.currentTime.ms);
+      else {
+        const artifacts = new PrivateChallengeStore(f.options.dbPath);
+        try {
+          const key = proverKey(permit.caseId, permit.caseRevision, permit.certificateDigest);
+          const proof = artifacts.read<ProverArtifact>(key, 'prover')!;
+          artifacts.save(key, 'prover', { ...proof, evidence: { ...proof.evidence, addedTests: ['different certificate'] } }, true);
+        } finally { artifacts.close(); }
+      }
+    } finally { permits.close(); }
+    return receipt;
+  });
+  const report = await runCaseController(f.options);
+  reported(report, 'HELD', variant === 'revoked grant' ? 'PERMISSION_DENIED' : 'PROVER_UNVERIFIED');
+  expect(f.fixer).not.toHaveBeenCalled();
+  expect(f.state.pushes).toBe(0);
+});
+
+it('resumes an interrupted Gatekeeper stage without rerunning completed local roles or repeating remote effects', async () => {
+  const f = await fixture({ budget: 5 });
+  const start = PublicationController.prototype.start;
+  const first = vi.spyOn(PublicationController.prototype, 'start').mockImplementationOnce(async function (this: PublicationController, request) {
+    await start.call(this, request);
+    throw new Error('fixture interruption after publication');
+  });
+  const resume = vi.spyOn(PublicationController.prototype, 'resume');
+  await expect(runCaseController(f.options)).rejects.toThrow('CASE_CONTROLLER_WORKFLOW_FAILED');
+  expect([f.state.pushes, f.state.creates, f.state.publications]).toEqual([1, 1, 1]);
+  expect(storedHandoffs(f.options).at(-1)?.envelope.receiver).toBe('Gatekeeper');
+  const budgets = new ModelBudgetStore(f.options.dbPath, f.options.budget);
+  const charged = budgets.getSnapshot(identity.shiftId);
+  budgets.close();
+  const result = await resumeCaseController(f.options);
+  reported(result, 'READY_FOR_REVIEW');
+  expect(result.budgetSnapshot).toEqual(charged);
+  expect([f.state.pushes, f.state.creates, f.state.publications]).toEqual([1, 1, 1]);
+  expect(f.generate).toHaveBeenCalledTimes(3);
+  expect(f.netBuilder).toHaveBeenCalledOnce();
+  expect(f.fixer).toHaveBeenCalledOnce();
+  expect(first).toHaveBeenCalledOnce();
+  expect(resume).toHaveBeenCalledExactlyOnceWith(identity.caseId);
+});
+
+it('returns the exact completed PR_PENDING report when no publication adapter is configured', async () => {
+  const f = await fixture({ noPublication: true });
+  const result = await runCaseController(f.options);
+  reported(result, 'PR_PENDING');
+  expect(await resumeCaseController(f.options)).toEqual(result);
+  expect(f.generate).toHaveBeenCalledTimes(3);
+  expect(f.netBuilder).toHaveBeenCalledOnce();
+  expect(f.fixer).toHaveBeenCalledOnce();
+});

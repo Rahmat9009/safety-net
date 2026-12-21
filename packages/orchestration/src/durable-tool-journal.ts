@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
-import { SqliteOmegaDurableTaskJournalStore, workflowRunStoreToolJournal, type JsonValue,
+import { createOmega, createWorkflowCheckpointer, SqliteOmegaDurableTaskJournalStore, workflowRunStoreToolJournal,
+  type defineWorkflow, type JsonValue,
   type OmegaDurableTaskJournalRecord, type OmegaDurableTaskStepKind, type RuntimeJournalOptions,
   type WorkflowRunStore } from '@future-agi/omega-core';
 import { z } from 'zod';
@@ -14,6 +15,18 @@ export function resolveWorkflowToolJournal(workflowStore: WorkflowRunStore | und
   taskJournalStore: SqliteOmegaDurableTaskJournalStore, runId: string, epochId?: string): RuntimeJournalOptions {
   const journal = workflowRunStoreToolJournal(workflowStore, runId) ?? { store: taskJournalStore, runId };
   return epochId === undefined ? journal : { ...journal, epochId };
+}
+
+/** Omega 1.4.2 reads the tool journal from the app runtime, not the thread checkpointer. */
+export async function runJournaledWorkflow(dbPath: string, store: WorkflowRunStore, threadId: string,
+  workflow: ReturnType<typeof defineWorkflow>, input: JsonValue) {
+  const journal = await SqliteOmegaDurableTaskJournalStore.open(dbPath);
+  try {
+    const config = resolveWorkflowToolJournal(store, journal, JSON.stringify([workflow.workflow.id, threadId]));
+    // Own and close the SQLite connection instead of using the lazy native adapter's unmanaged connection.
+    return await createOmega({ journal: { ...config, store: journal }, contextCapture: 'off' }).runWorkflow(workflow, input,
+      { threadId, checkpointer: createWorkflowCheckpointer({ store, durability: 'sync' }) });
+  } finally { journal.close(); }
 }
 
 const maxAttempts = 2;
