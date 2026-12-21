@@ -67,6 +67,8 @@ describe('model-backed Scout via Omega', () => {
       for (const value of [candidate.issueKey, candidate.filePath, candidate.symbol, candidate.rule,
         candidate.scope.contractId, candidate.scope.decisionId, artifact]) expect(text).toContain(value);
       for (const value of [candidate.message, candidate.baselineSha, candidate.sourceHash, candidate.scope.testPath]) expect(text).not.toContain(value);
+      expect(text).toContain('one short sentence, strictly under 160 characters');
+      expect(text).toContain('verbatim, character-for-character, from allowedArtifacts');
       expect(text).toContain('"observedAtMs":42');
       return reply(scoutDecision);
     });
@@ -90,10 +92,43 @@ describe('model-backed Scout via Omega', () => {
     expect(generate).toHaveBeenCalledTimes(2);
     const correction = prompt(generate.mock.calls[1]![0]);
     expect(correction).toContain('Schema correction');
-    expect(correction).toContain('selectedIssueKey');
+    expect(correction).toContain('response: invalid_json');
     expect(correction).not.toContain('UNTRUSTED_INVALID_RESPONSE');
     expect(budgetStore.getSnapshot('shift')).toMatchObject({ byRole: { Scout: 2 }, omegaRequests: 2, totalLocalRequests: 2 });
     expect(kinds(budgetStore)).toEqual(['omega', 'schema_retry']);
+  });
+
+  it('reports only schema-owned paths and constraint codes on the precharged retry', async () => {
+    const { input, generate, budgetStore } = setup();
+    const reason = 'PRIVATE_REASON_'.repeat(20);
+    const badRef = 'UNTRUSTED_ARTIFACT_TEXT';
+    const unknownKey = 'UNTRUSTED_FIELD_NAME';
+    generate.mockResolvedValueOnce(reply({ ...scoutDecision, decisionLinkReason: reason, artifactRefs: [badRef],
+      [unknownKey]: 'UNTRUSTED_FIELD_CONTENT' }));
+    generate.mockImplementationOnce(async request => {
+      expect(kinds(budgetStore)).toEqual(['omega', 'schema_retry']);
+      expect(budgetStore.getSnapshot('shift')).toMatchObject({ byRole: { Scout: 2 }, omegaRequests: 2, totalLocalRequests: 2 });
+      const correction = prompt(request);
+      expect(correction).toContain('- artifactRefs.0: invalid_format (copy exact 64-hex string from allowedArtifacts)\n' +
+        '- decisionLinkReason: too_big (max 240 chars)\n- response: unrecognized_keys');
+      for (const untrusted of [reason, badRef, unknownKey, 'UNTRUSTED_FIELD_CONTENT']) expect(correction).not.toContain(untrusted);
+      return reply(scoutDecision);
+    });
+    await expect(runOmegaScout({ ...input, candidates: [candidate] })).resolves.toMatchObject({ status: 'SELECTED', attempts: 2 });
+    expect(generate).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports candidate and artifact membership failures without exposing the proposed values', async () => {
+    const { input, generate } = setup();
+    const unapprovedKey = 'UNTRUSTED_UNKNOWN_CANDIDATE';
+    generate.mockResolvedValueOnce(reply({ ...scoutDecision, selectedIssueKey: unapprovedKey, artifactRefs: [unobserved] }));
+    generate.mockResolvedValueOnce(reply(scoutDecision));
+    await expect(runOmegaScout({ ...input, candidates: [candidate] })).resolves.toMatchObject({ status: 'SELECTED', attempts: 2 });
+    const correction = prompt(generate.mock.calls[1]![0]);
+    expect(correction).toContain('artifactRefs.0: not_in_allowed_artifacts');
+    expect(correction).toContain('selectedIssueKey: not_in_candidates');
+    expect(correction).not.toContain(unapprovedKey);
+    expect(correction).not.toContain(unobserved);
   });
 
   it.each([
@@ -162,9 +197,10 @@ describe('Omega decision boundaries', () => {
 
 describe('isolated model-backed Challenger via Omega', () => {
   it.each([
-    ['unapproved generator', { selectedGenerators: ['unknown'] }],
-    ['unobserved artifact', { artifactRefs: [unobserved] }],
-  ])('corrects a plan with an %s once using independently allowed references', async (_label, invalid) => {
+    ['unapproved generator', { selectedGenerators: ['UNTRUSTED_GENERATOR_ID'] }, 'selectedGenerators: not_in_allowed_generators'],
+    ['duplicate generator', { selectedGenerators: ['boundary', 'boundary'] }, 'selectedGenerators: duplicate_values'],
+    ['unobserved artifact', { artifactRefs: [unobserved] }, 'artifactRefs.0: not_in_allowed_artifacts'],
+  ] as const)('corrects a plan with an %s once using independently allowed references', async (_label, invalid, violation) => {
     const { input, generate, budgetStore } = setup();
     generate.mockResolvedValueOnce(reply({ ...planDecision, ...invalid })).mockResolvedValueOnce(reply(planDecision));
     await expect(runOmegaChallengerPlan({ ...input, ...planInputs })).resolves.toEqual({ status: 'PLANNED', decision: planDecision,
@@ -172,6 +208,8 @@ describe('isolated model-backed Challenger via Omega', () => {
     expect(generate).toHaveBeenCalledTimes(2);
     const correction = prompt(generate.mock.calls[1]![0]);
     expect(correction).toContain('Schema correction');
+    expect(correction).toContain(violation);
+    expect(correction).not.toContain('UNTRUSTED_GENERATOR_ID');
     expect(correction).toContain('"allowedGenerators":["boundary","neighbor"]');
     expect(correction).toContain(artifact);
     expect(correction).not.toContain(unobserved);
