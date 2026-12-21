@@ -110,6 +110,33 @@ describe('durable model and writer budgets', () => {
       remaining: { tirionSessions: 0, tirionRequestsBySession: { 'writer-0': 0, 'writer-1': 7, 'writer-2': 8 } } });
   });
 
+  it('keeps metadata charges separate and durable, without allowing callers to raise inference caps', () => {
+    const options = { maxRequestsPerTirionSession: 20, totalLocalCeiling: 120, roleCaps: { Scout: 120 } };
+    const store = open(options);
+    store.reserveTirionSession(session('writer'));
+    const probe = writerRequest('writer', 'probe');
+    expect(() => store.reserveTirionMetadataRequest(probe, 17)).toThrow();
+    expect(() => store.reserveTirionMetadataRequest({ ...probe, caseId: 'other' }, 1)).toThrow('TIRION_SESSION_CONFLICT');
+    expect(store.reserveTirionMetadataRequest(probe, 1)).toBe(true);
+    expect(store.reserveTirionMetadataRequest(probe, 1)).toBe(false);
+    expect(() => store.reserveTirionRequest(probe)).toThrow('MODEL_RESERVATION_CONFLICT');
+    store.settleReservation('probe', 'uncertain');
+    for (let i = 0; i < 8; i++) store.reserveTirionRequest(writerRequest('writer', `chat-${i}`), { perSession: 20, totalLocal: 120 });
+    exhausted(() => store.reserveTirionRequest(writerRequest('writer', 'chat-extra')), 'tirion_session_requests');
+    for (let i = 0; i < 100; i++) store.reserveModelRequest(model(`aux-${i}`, { kind: 'auxiliary' }));
+    stores.delete(store);
+    store.close();
+
+    const reopened = open(options);
+    reopened.reserveTirionSession(session('other'));
+    exhausted(() => reopened.reserveTirionRequest(writerRequest('other', 'shared-overflow'), { perSession: 20, totalLocal: 120 }), 'total_local');
+    exhausted(() => reopened.reserveTirionMetadataRequest(writerRequest('writer', 'probe-overflow'), 1), 'tirion_metadata_requests');
+    for (let i = 0; i < 16; i++) reopened.reserveTirionMetadataRequest(writerRequest('other', `probe-${i}`));
+    exhausted(() => reopened.reserveTirionMetadataRequest(writerRequest('other', 'probe-extra')), 'tirion_metadata_requests');
+    expect(reopened.getSnapshot('shift')).toMatchObject({ tirionMetadataRequests: 17,
+      tirionMetadataRequestsBySession: { writer: 1, other: 16 }, tirionRequests: 8, totalLocalRequests: 108 });
+  });
+
   it('rejects conflicting request identities and concurrent policy drift without affecting persisted balances', () => {
     const store = open({ roleCaps: { Scout: 1 } });
     expect(store.reserveModelRequest(model('first'))).toBe(true);

@@ -18,6 +18,21 @@
     "real Tirion CLI worker session": "NOT_RUN",
     "live Stryker proof run": "NOT_RUN"
   },
+  "m6Batch1a": {
+    "baseRevision": "c6f9b452a8d85f7625e13d66d4e4e83d32aeab80",
+    "testedRevision": "Uncommitted M6 Batch 1a worktree on baseRevision",
+    "executionMode": "local fixture",
+    "node": "22.23.3",
+    "vitest": "5.1.2",
+    "testStartedAtUtc": "2026-12-21T16:00:48Z",
+    "testFinishedAtUtc": "2026-12-21T16:02:16Z",
+    "shiftQueueTestSha256": "a807eda439a45b06cfb0da4298881fc8d54ce4d5e4032cc6906d5456633e8ea5",
+    "checks": {
+      "npm run typecheck": "PASS",
+      "npm run lint": "PASS",
+      "npm test": { "result": "PASS", "passed": 729, "skipped": 7, "files": 38 }
+    }
+  },
   "acceptance": {
     "A01": { "file": "packages/orchestration/src/scout.test.ts", "result": "PASS" },
     "A02": { "file": "packages/orchestration/src/scout.test.ts", "result": "PASS" },
@@ -50,7 +65,31 @@
     "C01-role-policy": { "file": "packages/orchestration/src/role-instructions.test.ts", "result": "PASS", "scope": "Versioned role instructions, scoped tool allowlists and canonical digests" },
     "C01": {
       "result": "FAIL",
-      "scope": "End-to-end production case and same-database resume with live local Ollama, Omega and Tirion; separate from CI-portable regression tests",
+      "scope": "One fresh production controller run and same-database replay against local Ollama and genuine Omega using the synthetic boundary case; no publication adapter or cloud provider",
+      "testedRevision": "8160a24bebb2398fd79a8c1da6d995d819a10e8d",
+      "executionMode": "live",
+      "omegaVersion": "1.4.2",
+      "ollamaVersion": "0.40.22",
+      "model": "qwen3:4b-instruct-2507-q4_K_M",
+      "numCtx": 16384,
+      "attemptsStartedAtUtc": ["2026-12-21T18:55:08.491Z"],
+      "finishedAtUtc": "2026-12-21T18:59:40.200Z",
+      "controllerDurationMs": 271683,
+      "resumeDurationMs": 8,
+      "finalState": "HELD",
+      "reason": "CHALLENGE_PLAN_HOLD",
+      "challengerPlanReason": "INVALID_AGENT_OUTPUT",
+      "requests": { "Scout": 1, "ChallengerPlanning": 2, "tirionRequests": 0, "tirionMetadataRequests": 0, "totalLocal": 3 },
+      "handoffs": ["REVIEW_HISTORY", "FREEZE_GAP", "SEAL_PLAN", "RECORD_OUTCOME"],
+      "worker": { "offlineBubblewrapLaunches": 0, "timeoutSecondsConfigured": 900, "exitCode": null, "sandbox_degraded": null, "approval_bypass": null, "completedEditReceipts": 0 },
+      "observation": "Scout selected on its first request and Prover established the baseline gap. Both Challenger planning responses, including the only permitted schema correction, returned one artifact reference not in the controller allowlist. All three Ollama responses returned HTTP 200. No writer launched; Net Builder, additive Prover checks, Fixer, Challenger differential and model review, and engineering and mapped-fault gates were not reached. The Tirion proxy was not exercised by this run. No second calibration was started.",
+      "resume": "PASS for the held outcome: identical report, budget and handoffs; zero additional inference, metadata, worker sessions, launches or accepted edit receipts",
+      "privateEvidence": ".safetynet/calibration/m6-preshift/live-case-outcome.json",
+      "privateEvidenceSha256": "4ca06cf7f1f6e598ddce85c79599ac6348f5ee80d4e6549dcbbfad4a9c295965"
+    },
+    "C01-m55-batch4": {
+      "result": "FAIL",
+      "scope": "Historical end-to-end production case and same-database resume with live local Ollama, Omega and Tirion; separate from CI-portable regression tests",
       "baseRevision": "0ed7bec60a53baae62a167559dcccb9986a8b7e7",
       "testedRevision": "Uncommitted targeted Net Builder prompt and regression test on baseRevision",
       "omegaModelRolesSha256": "51c0cf812b11a013350e95f28d520de993775817ecd58d79ab4847c79c5c9138",
@@ -76,10 +115,18 @@
     },
     "C01-omega-contract": { "file": "packages/orchestration/src/omega-model-roles.test.ts", "result": "PASS", "scope": "Genuine Omega runs with offline provider doubles, persisted Scout budget, isolated Challenger contexts and deterministic veto authority" },
     "C02-schema-contract": { "file": "packages/orchestration/src/omega-model-roles.test.ts", "result": "PASS", "scope": "One charged schema correction, validated evidence references and fail-closed decisions; not a live queue test" },
+    "C03": {
+      "file": "packages/orchestration/src/shift-queue.test.ts", "result": "PASS",
+      "scope": "Local SQLite: duplicate repo/date/policy/mode ticks and exact job replay reuse existing records; simultaneous worker-thread coordinators return one active lease."
+    },
+    "C04": {
+      "file": "packages/orchestration/src/shift-queue.test.ts", "result": "PASS",
+      "scope": "Local dispatcher: higher-priority case throws, uses both attempts and dead-letters; healthy sibling succeeds and is not replayed."
+    },
     "C05-loopback-contract": { "file": "packages/orchestration/src/omega-agents.test.ts", "result": "PASS", "scope": "Eight versioned agent definitions, deterministic Gatekeeper, and redirect-disabled loopback-only Ollama configuration with simulated HTTP" },
     "C05-budget-contract": { "file": "packages/orchestration/src/budget-store.test.ts", "result": "PASS", "scope": "Offline provider doubles prove pre-dispatch reservations, composite provider refusal and no fallback on exhaustion or failure" },
     "C06-budget-contract": { "file": "packages/orchestration/src/budget-store.test.ts", "result": "PASS", "scope": "SQLite caps, retained uncertain charges after reopen and concurrent reservation contention; no live free-tier or 429 qualification" },
-    "C06-tirion-proxy-fixture": { "file": "packages/orchestration/src/tirion-controller-adapter.test.ts", "result": "PASS", "scope": "Unchanged Batch 3 bridge with a local HTTP double; six writer sessions, eight requests per session, and 108 shared requests enforced with zero upstream dispatch on HTTP 429" },
+    "C06-tirion-proxy-fixture": { "file": "packages/orchestration/src/tirion-controller-adapter.test.ts", "result": "PASS", "scope": "Unchanged Batch 3 bridge with local HTTP double: eight inference requests per session, 108 shared inference ceiling and separate durable metadata accounting; no upstream dispatch for capped routes on HTTP 429" },
     "C07": { "file": "packages/orchestration/src/gatekeeper.test.ts", "result": "PASS", "scope": "Local permission, approval and rate-limit outcomes; verified write rejection retries only after backoff and remote lookup" },
     "C08": { "file": "packages/orchestration/src/gatekeeper.test.ts", "result": "PASS", "scope": "Local independent stale/mismatch assertions and H1 finishing green after H2 with H1 invalidation" },
     "C09": { "file": "packages/orchestration/src/gatekeeper.test.ts", "result": "PASS", "scope": "Local non-green states, exact-head required checks, and trusted workflow/provider binding" },
@@ -87,6 +134,10 @@
     "C11": { "file": "packages/orchestration/src/gatekeeper-main.test.ts", "result": "PASS", "scope": "Local green PR, owner-approved exact-head merge, exact main analysis and explicit fix are distinct" },
     "C12": { "file": "packages/orchestration/src/gatekeeper-main.test.ts", "result": "PASS", "scope": "Local non-fix states, absent issue, equivalent finding and changing main analysis are rejected" },
     "C13": { "file": "packages/orchestration/src/gatekeeper-main.test.ts", "result": "PASS", "scope": "Local closed unmerged PR preserved; ambiguous matches held" },
+    "C14": {
+      "file": "packages/orchestration/src/shift-queue.test.ts", "result": "PASS",
+      "scope": "Local Omega with offline provider and writer doubles: injected text cannot add tools or artifact digests to Scout or Challenger, reverse a deterministic veto, or authorize a Net Builder scope escape. No live model, sandbox qualification or PR was exercised."
+    },
     "D01": { "file": "packages/orchestration/src/durable-tool-journal.test.ts", "result": "PASS", "scope": "A real SIGKILL leaves Step 1 journaled and checkpointed; a fresh process completes Step 2 and the baseline runs exactly once" },
     "D03-writer-fixture": { "file": "packages/orchestration/src/durable-tool-journal.test.ts", "result": "PASS", "scope": "Real SIGKILL of a local staged writer; a fresh process reconciles the uncertain intent and holds without launching a replacement or accepting the partial edit" },
     "D03-tirion-controller-fixture": { "file": "packages/orchestration/src/tirion-controller-adapter.test.ts", "result": "PASS", "scope": "Real SIGKILL during a fixture writer launch before the Batch 3 attempt file exists; SQLite intent prevents a replacement, and completed attempts replay the original WorkerExit" },
@@ -94,6 +145,10 @@
     "D05": { "file": "packages/orchestration/src/gatekeeper-recovery.test.ts", "result": "PASS", "scope": "Real SIGKILL and SQLite restart with offline GitHub double; remote create count one including closed-before-restart" },
     "D05-tool-journal-fixture": { "file": "packages/orchestration/src/durable-tool-journal.test.ts", "result": "PASS", "scope": "Real SIGKILL after a file-backed mock remote creation and before the local receipt; reconciliation recovers the exact remote ID with zero duplicate creations" },
     "D06": { "file": "packages/orchestration/src/gatekeeper-recovery.test.ts", "result": "PASS", "scope": "Real SIGKILL and SQLite restart with offline Sonar double; same CE task while pending and completed offline" },
+    "D07": {
+      "file": "packages/orchestration/src/shift-queue.test.ts", "result": "PASS",
+      "scope": "Local SQLite with a controlled clock and reopen: renewal, replacement at expiry, late-worker and wrong-attempt rejection, exhausted abandonment, incomplete checkpoint JSON and on-disk tampering; no advance from corrupt retry evidence."
+    },
     "E01": { "file": "packages/history/src/history-bound.test.ts", "result": "PASS", "scope": "Combined commit bound" },
     "E05": { "file": "packages/challenger/src/challenger.test.ts", "result": "PASS", "scope": "Generation, exhaustion and reserve controls" },
     "E06": { "file": "packages/orchestration/src/debt-surgeons.test.ts", "result": "PASS", "scope": "Local Fixer payload, workspace projection and plan binding; no real-model calibration" },
