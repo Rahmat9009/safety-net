@@ -20,7 +20,7 @@ export async function tirionTreeDigest(root: string): Promise<string> {
     const mode = stat.mode & 0o7777;
     if (stat.isDirectory()) {
       entries.push([name, mode, 'directory']);
-      for (const child of (await readdir(path)).sort()) await walk(name === '.' ? child : `${name}/${child}`);
+      for (const child of (await readdir(path)).sort((a, b) => a < b ? -1 : Number(a > b))) await walk(name === '.' ? child : `${name}/${child}`);
       return;
     }
     if (!stat.isFile() || stat.nlink !== 1 || (totalBytes += stat.size) > 8 * 1024 * 1024) throw new Error('UNSAFE_WORKSPACE');

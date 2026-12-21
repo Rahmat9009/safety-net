@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { access, chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import { z } from 'zod';
 import { startOllamaBridge, validateOllamaModel, validateOllamaTarget } from './ollama-bridge.js';
 import { validateProductionWorkerResult, type WorkerDriver, type WorkerExit, type WorkerInvocation } from './worker.js';
@@ -10,6 +11,8 @@ import { validateWorkspaceRoot } from './workspace.js';
 import { commitWriteback, isMissing, persistRecord, recoverWriteback, sha256, type WritebackHooks } from './writeback.js';
 
 const maxTreeBytes = 8 * 1024 * 1024;
+const maxStderrBytes = 16 * 1024;
+type LoopbackExit = WorkerExit & { stderr?: string };
 const safeTreePath = (name: string) => name.split('/').every(part =>
   part.length > 0 && !/[^\w.-]/.test(part) && !part.startsWith('.') &&
   !/^(node_modules|__snapshots__|credentials|secrets)$/i.test(part));
@@ -33,7 +36,7 @@ async function snapshot(root: string): Promise<Tree> {
     if (stat.isDirectory()) {
       tree.set(name, { ...identity, hash: 'directory' });
       // Match workspace.ts: depth-first, with each directory sorted by UTF-16 code units.
-      for (const child of (await readdir(path)).sort()) await walk(name === '.' ? child : `${name}/${child}`);
+      for (const child of (await readdir(path)).sort((a, b) => a < b ? -1 : Number(a > b))) await walk(name === '.' ? child : `${name}/${child}`);
       return;
     }
     if (!stat.isFile() || nlink !== 1 || (total += stat.size) > maxTreeBytes) throw unauthorized();
@@ -122,7 +125,7 @@ async function removeStaging(dir: string) {
 }
 
 async function stageEdit<T>(invocation: WorkerInvocation, tree: Tree,
-  launch: (invocation: WorkerInvocation, stagedTree: Tree) => Promise<WorkerExit>, hooks: StagingHooks,
+  launch: (invocation: WorkerInvocation, stagedTree: Tree) => Promise<LoopbackExit>, hooks: StagingHooks,
   accept: (session: string, output: Buffer, digest: string) => Promise<T>) {
   const { root, testPath } = invocation;
   const baseline = tree.get(testPath);
@@ -136,7 +139,12 @@ async function stageEdit<T>(invocation: WorkerInvocation, tree: Tree,
     checkAbort(hooks.signal);
     const exit = await launch({ ...invocation, root: staged }, before);
     checkAbort(hooks.signal);
-    const session = validateProductionWorkerResult(exit);
+    let session: string;
+    try { session = validateProductionWorkerResult(exit); }
+    catch (error) {
+      if (!(error instanceof Error) || !exit.stderr) throw error;
+      throw diagnosticError(error.message, exit.stderr);
+    }
     await hooks.onBeforeStagingVerification?.(staged);
     checkAbort(hooks.signal);
     const after = await checkedSnapshot(staged);
@@ -147,7 +155,7 @@ async function stageEdit<T>(invocation: WorkerInvocation, tree: Tree,
     new TextDecoder('utf-8', { fatal: true }).decode(target.bytes!);
     verifyTree(tree, await checkedSnapshot(root));
     checkAbort(hooks.signal);
-    return { exit, accepted: await accept(session, target.bytes!, treeDigest(after)) };
+    return { exit: { code: exit.code, stdout: exit.stdout }, accepted: await accept(session, target.bytes!, treeDigest(after)) };
   } finally { await removeStaging(dir); }
 }
 
@@ -196,20 +204,40 @@ async function resolveExecutable(executable: string) {
   } catch { throw new Error('UNSAFE_LAUNCH'); }
 }
 
-function runChild(argv: string[], invocation: WorkerInvocation, options: TirionLoopbackOptions): Promise<WorkerExit> {
+function redactStderr(raw: Buffer, truncated: boolean): string {
+  // Drop a partial last line rather than redacting a credential cut off mid-token.
+  const complete = truncated ? raw.subarray(0, raw.lastIndexOf(0x0a) + 1) : raw;
+  const redacted = stripVTControlCharacters(complete.toString('utf8')).replace(/\r\n?/g, '\n')
+    .replace(/[^\P{C}\n\t]/gu, '')
+    .replace(/^.*(?:authorization|cookie|token|api[-_ ]?key|password|secret|credentials?)["']?[\t ]*[:=].*$/gim, '[redacted credential]')
+    .replace(/\b(?:Bearer|Basic)[\t ]+\S+|\b(?:sk[-_]|gh[pousr]_|github_pat_|AIza)[\w-]+/gi, '[redacted credential]')
+    .replace(/(["'])(?:[A-Za-z]:[\\/]|\/)[^"'\n]*\1|(?:[A-Za-z]:[\\/]|\/)[^\s"'<>]+/g, '[path]');
+  // Replacement markers can expand the text; cap the encoded diagnostic too.
+  return new TextDecoder().decode(Buffer.from(redacted).subarray(0, maxStderrBytes), { stream: true });
+}
+
+function diagnosticError(reason: string, stderr: string): Error {
+  // Keep worker text out of canonical error messages, results and durable evidence.
+  return new Error(reason, stderr ? { cause: { stderr } } : undefined);
+}
+
+function runChild(argv: string[], invocation: WorkerInvocation, options: TirionLoopbackOptions): Promise<LoopbackExit> {
   const { root, prompt, timeoutMs } = invocation;
   const { signal } = options;
   checkAbort(signal);
   const child = (options.spawn ?? spawn)('/usr/bin/bwrap', argv, {
-    cwd: root, shell: false, stdio: ['pipe', 'pipe', 'ignore'],
+    cwd: root, shell: false, stdio: ['pipe', 'pipe', 'pipe'],
     env: { PATH: '/usr/bin:/bin', HOME: '/sandbox/home', USER: 'worker', LOGNAME: 'worker', TMPDIR: '/sandbox/scratch',
       LANG: 'C.UTF-8', TZ: 'UTC', TIRION_HOME: '/sandbox/home/.tirion', TIRION_OFFLINE: '1' },
   });
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let length = 0;
-    let failure: Error | undefined;
-    const stop = (reason: string) => { failure ??= new Error(reason); child.kill('SIGKILL'); };
+    const rawStderr = Buffer.alloc(maxStderrBytes);
+    let stderrLength = 0;
+    let stderrTruncated = false;
+    let failure: string | undefined;
+    const stop = (reason: string) => { failure ??= reason; child.kill('SIGKILL'); };
     const abort = () => stop('WORKER_ABORTED');
     const timer = setTimeout(() => stop('WORKER_TIMEOUT'), timeoutMs);
     signal?.addEventListener('abort', abort, { once: true });
@@ -219,16 +247,22 @@ function runChild(argv: string[], invocation: WorkerInvocation, options: TirionL
       if (length > 256 * 1024) stop('MALFORMED_WORKER_RESULT');
       else chunks.push(chunk);
     });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      const bytes = chunk.copy(rawStderr, stderrLength);
+      stderrLength += bytes;
+      stderrTruncated ||= bytes < chunk.length;
+    });
     // A child that exited before reading stdin can report EPIPE. Its exit status is authoritative.
     child.stdin?.on('error', error => { if ((error as NodeJS.ErrnoException).code !== 'EPIPE') stop('WORKER_EXIT'); });
-    child.once('error', cause => { failure ??= new Error('WORKER_EXIT', { cause }); });
+    child.once('error', () => { failure ??= 'WORKER_EXIT'; });
     child.once('close', code => {
       clearTimeout(timer);
       signal?.removeEventListener('abort', abort);
-      if (signal?.aborted) reject(new Error('WORKER_ABORTED'));
-      else if (failure) reject(failure);
-      else if (code === 143) reject(new Error('WORKER_TIMEOUT'));
-      else resolve({ code, stdout: Buffer.concat(chunks).toString('utf8') });
+      const stderr = redactStderr(rawStderr.subarray(0, stderrLength), stderrTruncated);
+      if (signal?.aborted) reject(diagnosticError('WORKER_ABORTED', stderr));
+      else if (failure) reject(diagnosticError(failure, stderr));
+      else if (code === 143) reject(diagnosticError('WORKER_TIMEOUT', stderr));
+      else resolve({ code, stdout: Buffer.concat(chunks).toString('utf8'), stderr });
     });
     child.stdin?.end(prompt, 'utf8');
   });
@@ -256,16 +290,19 @@ stream_idle_timeout_ms = 600000
 [roles]
 build = "loopback"
 `, { flag: 'wx', mode: 0o600 });
-  await writeFile(instructions, `Edit only ${testPath} in /work. Available tools are ONLY read_slice, write_file, and apply_patch; NEVER call shell or any other tool.\n` +
-    'Read the file with read_slice first. For short files prefer write_file with ONLY path and content (omit expected_sha256 and then_run). If using apply_patch, set expected_sha256 to null and omit then_run. After the edit succeeds, stop immediately with a short reply.\n', { flag: 'wx', mode: 0o600 });
+  await writeFile(instructions, `Edit only ${testPath} in /work. Available tools are ONLY read_slice and apply_patch; NEVER call shell or any other tool.\n` +
+    'Read the file with read_slice first. Then use apply_patch with a single search_replace operation, set expected_sha256 to null, and omit then_run. After the edit succeeds, stop immediately with a short reply.\n', { flag: 'wx', mode: 0o600 });
   checkAbort(options.signal);
   const bridge = await startOllamaBridge({ socketPath, target, model: options.model, timeoutMs });
   try {
+    // The controller provisions a private attempt trace directory in bwrap's tmpfs, not in a host bind mount.
+    const sessionDir = '/sandbox/session';
     const argv = ['--unshare-all', '--cap-drop', 'ALL', '--die-with-parent', '--new-session',
       '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib',
       '--symlink', 'usr/lib64', '/lib64', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/sandbox', '--chmod', '0700', '/sandbox',
       '--dir', '/sandbox/home', '--chmod', '0700', '/sandbox/home',
-      '--dir', '/sandbox/scratch', '--chmod', '0700', '/sandbox/scratch', '--ro-bind', passwd, '/etc/passwd',
+      '--dir', '/sandbox/scratch', '--chmod', '0700', '/sandbox/scratch',
+      '--dir', sessionDir, '--chmod', '0700', sessionDir, '--ro-bind', passwd, '/etc/passwd',
       '--ro-bind', settings, '/sandbox/home/.tirion/config/user-settings.toml', '--ro-bind', instructions, '/sandbox/instructions',
       '--ro-bind', socketPath, '/sandbox/ollama.sock', '--ro-bind', bin, '/tirion', '--bind', root, '/work'];
     for (const name of tree.keys()) {
@@ -278,9 +315,9 @@ build = "loopback"
     argv.push('--chdir', '/work', '--', '/usr/bin/python3', '-I', '-B', '-S', '-c', relay, '/tirion',
       '--prompt', '-', '--cd', '/work', '--instructions-file', '/sandbox/instructions', '--in-process',
       '--access', 'workspace', '--allow-tool', 'read_slice',
-      '--allow-tool', 'apply_patch', '--allow-tool', 'write_file', '--no-subagents', '--no-memory-auto-save',
+      '--allow-tool', 'apply_patch', '--no-subagents', '--no-memory-auto-save',
       '--max-model-requests', '8', '--max-output-tokens', '1024', '--format', 'result-json',
-      '--prompt-permission-mode', 'fail-on-ask', '--timeout', String(Math.ceil(timeoutMs / 1000)), '--ephemeral');
+      '--prompt-permission-mode', 'fail-on-ask', '--timeout', String(Math.ceil(timeoutMs / 1000)), '--session-storage-dir', sessionDir);
     return await runChild(argv, invocation, options);
   } finally { await bridge.close(); }
 }

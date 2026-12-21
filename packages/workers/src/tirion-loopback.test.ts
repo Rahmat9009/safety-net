@@ -618,6 +618,10 @@ describe('loopback driver with Node child processes', () => {
           expect(lstatSync(join(staging, name)).mode & 0o7777).toBe(0o600);
         }
         expect(readFileSync(join(staging, 'passwd'), 'utf8')).toContain(':/sandbox/home:/bin/false\n');
+        const instructions = readFileSync(join(staging, 'instructions'), 'utf8');
+        expect(instructions).toMatch(/read_slice first.*apply_patch.*search_replace/s);
+        expect(instructions).not.toContain('write_file');
+        expect(opts.stdio).toEqual(['pipe', 'pipe', 'pipe']);
         const child = spawnChild(process.execPath, ['--input-type=commonjs', '-e', script], opts);
         if (abort) child.stdout!.once('data', () => abort.abort());
         return child;
@@ -647,6 +651,7 @@ describe('loopback driver with Node child processes', () => {
           '--tmpfs', '/sandbox', '--chmod', '0700', '/sandbox',
           '--dir', '/sandbox/home', '--chmod', '0700', '/sandbox/home',
           '--dir', '/sandbox/scratch', '--chmod', '0700', '/sandbox/scratch',
+          '--dir', '/sandbox/session', '--chmod', '0700', '/sandbox/session',
           '--ro-bind', join(staging, 'passwd'), '/etc/passwd',
           '--ro-bind', join(staging, 'settings.toml'), '/sandbox/home/.tirion/config/user-settings.toml',
           '--ro-bind', join(staging, 'instructions'), '/sandbox/instructions',
@@ -655,6 +660,9 @@ describe('loopback driver with Node child processes', () => {
         const mountStart = argv.indexOf('--tmpfs');
         expect(argv.slice(mountStart, mountStart + privateMounts.length)).toEqual(privateMounts);
         expect(argv[argv.indexOf('--instructions-file') + 1]).toBe('/sandbox/instructions');
+        expect(argv[argv.indexOf('--session-storage-dir') + 1]).toBe('/sandbox/session');
+        expect(argv).not.toContain('--ephemeral');
+        expect(argv).not.toContain('write_file');
         expect(argv[argv.indexOf('-c') + 1]).toContain("upstream.connect('/sandbox/ollama.sock')");
         expect(env).toMatchObject({ HOME: '/sandbox/home', TMPDIR: '/sandbox/scratch',
           TIRION_HOME: '/sandbox/home/.tirion', TIRION_OFFLINE: '1' });
@@ -768,6 +776,23 @@ describe('loopback driver with Node child processes', () => {
     }, { abort, exit: 'SIGKILL' });
   });
 
+  it('keeps a bounded redacted stderr diagnostic on failure without publishing worker output', async () => {
+    const script = `process.stderr.write('launch failed at ' + process.cwd() + '\\n');
+      process.stderr.write('Authorization: Bearer sensitive-fixture-value\\n');
+      process.stderr.write('request sk-fixture-token failed\\n');
+      process.stderr.write('x'.repeat(100) + '\\n'.repeat(32 * 1024) + 'truncated-sentinel');
+      process.exitCode = 7;`;
+    await withNodeDriver(script, async driver => {
+      const error = await runScopedTestEdit(testRequest, checkUnchanged(driver, files)).catch((error: unknown) => error);
+      expect(error).toMatchObject({ message: 'WORKER_EXIT', cause: { stderr: expect.any(String) } });
+      const { stderr } = (error as { cause: { stderr: string } }).cause;
+      expect(stderr).toContain('launch failed at [path]');
+      expect(stderr).toContain('request [redacted credential] failed');
+      expect(stderr).not.toMatch(/safety-net-staged-|sensitive-fixture-value|sk-fixture-token|truncated-sentinel/);
+      expect(Buffer.byteLength(stderr)).toBeLessThanOrEqual(16 * 1024);
+    }, { exit: 7 });
+  });
+
   it.each([
     { reason: 'timer expiry', script: 'setInterval(() => {}, 1000);', timeoutMs: 150, exit: 'SIGKILL', error: 'WORKER_TIMEOUT' },
     { reason: 'exit 143', script: 'process.exitCode = 143;', exit: 143, error: 'WORKER_TIMEOUT' },
@@ -867,7 +892,7 @@ describe('loopback launch validation', () => {
   it.each([
     ['relative executable', { executable: 'tirion' }, 'UNSAFE_LAUNCH'],
     ['unapproved executable', { executable: '/usr/bin/true' }, 'UNSAFE_LAUNCH'],
-    ['executable control characters', { executable: '/tmp/invalid\n/tirion' }, 'UNSAFE_LAUNCH'],
+    ['executable control characters', { executable: join(tmpdir(), 'invalid\n', 'tirion') }, 'UNSAFE_LAUNCH'],
     ['cloud model', { model: 'qwen3:8b-cloud' }, 'UNSAFE_OLLAMA_MODEL'],
     ['remote model URI', { model: 'https://example.invalid/model' }, 'UNSAFE_OLLAMA_MODEL'],
     ['model TOML injection', { model: `${model}"\n[fixture]\nvalue = "x` }, 'UNSAFE_OLLAMA_MODEL'],

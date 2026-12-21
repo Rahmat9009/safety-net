@@ -125,6 +125,7 @@ describe('closestIndexTo', () => {
 
   it.each([
     ['Date construction', 'expect(closestIndexTo(new Date(2014, 6, 2))).toBe(0);'],
+    ['UTC Date construction', 'expect(closestIndexTo(new Date(Date.UTC(2014, 6, 2)))).toBe(0);'],
     ['NaN argument', 'expect(closestIndexTo(NaN)).toBe(0);'],
     ['undefined argument', 'expect(closestIndexTo(undefined)).toBe(0);'],
     ['array argument', 'expect(closestIndexTo(0, [0, 1])).toBe(0);'],
@@ -135,6 +136,12 @@ describe('closestIndexTo', () => {
     ['local result with toBe(undefined)', 'const result = closestIndexTo(0); expect(result).toBe(undefined);'],
   ])('accepts %s in an appended test', (_name, body) => {
     expect(validate(baseline + test(body))).toEqual(['date-fns edge']);
+  });
+
+  it('does not treat a shadowed Date.UTC as pure', () => {
+    const shadowed = `${baseline}const Date = { UTC: () => 0 };\n`;
+    expect(() => validateTestEdit(shadowed, shadowed + test('expect(closestIndexTo(Date.UTC(2014))).toBe(0);'),
+      './index.js', 'closestIndexTo')).toThrow('UNSUPPORTED_ASSERTION');
   });
 
   it('accepts the combined date-fns pattern inside describe', () => {
@@ -154,6 +161,10 @@ describe('closestIndexTo', () => {
 
   it.each([
     'const result = closestIndexTo(Date.now(), [0]); expect(result).toBe(0);',
+    'expect(closestIndexTo(Date.UTC(2014, sideEffect(), 2))).toBe(0);',
+    'expect(closestIndexTo(Date["UTC"](2014, 6, 2))).toBe(0);',
+    'expect(closestIndexTo(Date?.UTC(2014, 6, 2))).toBe(0);',
+    'expect(closestIndexTo(Date.UTC?.(2014, 6, 2))).toBe(0);',
     'const result = closestIndexTo(0, [0], { flag: sideEffect() }); expect(result).toBe(0);',
     'const result = closestIndexTo(0, [0]); expect(result).toEqual([sideEffect()]);',
   ])('rejects non-pure calls in an otherwise additive test: %s', body => {

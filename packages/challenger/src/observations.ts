@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { deserialize, serialize } from 'node:v8';
 import ts from 'typescript';
 
@@ -118,13 +119,14 @@ export async function observeBatch(code: string, symbol: string, inputs: readonl
   const args = ['--max-old-space-size=96', '-e', child];
   const sandboxed = env.isolation === 'linux';
   const executable = sandboxed ? '/usr/bin/bwrap' : process.execPath;
+  const scratch = '/scratch'; // Private mount inside the sandbox, not the host temp directory.
   const argv = sandboxed ? ['--unshare-all', '--die-with-parent', '--new-session', '--cap-drop', 'ALL',
     '--ro-bind', '/usr', '/usr', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
-    '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--ro-bind', process.execPath, '/node', '--chdir', '/tmp',
+    '--proc', '/proc', '--dev', '/dev', '--tmpfs', scratch, '--ro-bind', process.execPath, '/node', '--chdir', scratch,
     '--', '/node', ...args] : args;
   return new Promise((resolve, reject) => {
     const proc = execFile(executable, argv, { encoding: 'buffer', timeout, killSignal: 'SIGKILL', maxBuffer: 1_048_576,
-      env: { HOME: '/tmp', PATH: '/usr/bin:/bin', TZ: env.timezone, LANG: env.locale } }, (error, stdout) => {
+      env: { HOME: sandboxed ? scratch : tmpdir(), PATH: '/usr/bin:/bin', TZ: env.timezone, LANG: env.locale } }, (error, stdout) => {
       if (error) { reject(new Error('EXECUTION_INSUFFICIENT')); return; }
       try {
         const observed: unknown = deserialize(stdout);

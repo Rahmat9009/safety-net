@@ -49,6 +49,12 @@ export function validateTestEdit(original: string, candidate: string, publicModu
     if (ts.isIdentifier(expr)) return ['NaN', 'undefined'].includes(expr.text) && builtin(expr);
     if (ts.isNewExpression(expr)) return ts.isIdentifier(expr.expression) && expr.expression.text === 'Date' &&
       builtin(expr.expression) && !!expr.arguments?.length && expr.arguments.every(pureValue);
+    if (ts.isCallExpression(expr)) {
+      const callee = expr.expression;
+      return !expr.questionDotToken && ts.isPropertyAccessExpression(callee) && !callee.questionDotToken &&
+        callee.name.text === 'UTC' && ts.isIdentifier(callee.expression) && callee.expression.text === 'Date' &&
+        builtin(callee.expression) && expr.arguments.every(pureValue);
+    }
     if (ts.isArrayLiteralExpression(expr)) return expr.elements.every(pureValue);
     if (ts.isObjectLiteralExpression(expr)) return expr.properties.every(property => ts.isPropertyAssignment(property) &&
       (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name) || ts.isNumericLiteral(property.name)) &&

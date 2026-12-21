@@ -42,15 +42,16 @@ export function createTirionDriver(executable: string): WorkerDriver {
     const bin = await realpath(executable);
     if (!(await lstat(bin)).isFile()) throw new Error('UNSAFE_LAUNCH');
     const test = `/work/${testPath}`;
+    const scratch = '/scratch'; // Private mount inside the sandbox, not the host temp directory.
     const argv = ['--unshare-all', '--die-with-parent', '--new-session', '--cap-drop', 'ALL',
       '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib',
-      '--symlink', 'usr/lib64', '/lib64', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp',
+      '--symlink', 'usr/lib64', '/lib64', '--dev', '/dev', '--proc', '/proc', '--tmpfs', scratch,
       '--ro-bind', bin, '/tirion', '--ro-bind', root, '/work', '--bind', join(root, testPath), test,
       '--chdir', '/work', '--', '/tirion', '--prompt', '-', '--cd', '/work', '--format', 'result-json',
       '--prompt-permission-mode', 'fail-on-ask', '--timeout', String(Math.ceil(timeoutMs / 1000)), '--ephemeral'];
     return new Promise((resolve, reject) => {
       const child = spawn('/usr/bin/bwrap', argv, { cwd: root, shell: false,
-        env: { PATH: '/usr/bin:/bin', HOME: '/tmp', TMPDIR: '/tmp', LANG: 'C.UTF-8', TZ: 'UTC' },
+        env: { PATH: '/usr/bin:/bin', HOME: scratch, TMPDIR: scratch, LANG: 'C.UTF-8', TZ: 'UTC' },
         stdio: ['pipe', 'pipe', 'ignore'] });
       const chunks: Buffer[] = [];
       let length = 0;
