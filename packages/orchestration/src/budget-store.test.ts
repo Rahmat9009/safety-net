@@ -115,7 +115,7 @@ describe('durable model and writer budgets', () => {
     const store = open(options);
     store.reserveTirionSession(session('writer'));
     const probe = writerRequest('writer', 'probe');
-    expect(() => store.reserveTirionMetadataRequest(probe, 17)).toThrow();
+    expect(() => store.reserveTirionMetadataRequest(probe, 33)).toThrow();
     expect(() => store.reserveTirionMetadataRequest({ ...probe, caseId: 'other' }, 1)).toThrow('TIRION_SESSION_CONFLICT');
     expect(store.reserveTirionMetadataRequest(probe, 1)).toBe(true);
     expect(store.reserveTirionMetadataRequest(probe, 1)).toBe(false);
@@ -131,10 +131,33 @@ describe('durable model and writer budgets', () => {
     reopened.reserveTirionSession(session('other'));
     exhausted(() => reopened.reserveTirionRequest(writerRequest('other', 'shared-overflow'), { perSession: 20, totalLocal: 120 }), 'total_local');
     exhausted(() => reopened.reserveTirionMetadataRequest(writerRequest('writer', 'probe-overflow'), 1), 'tirion_metadata_requests');
-    for (let i = 0; i < 16; i++) reopened.reserveTirionMetadataRequest(writerRequest('other', `probe-${i}`));
+    for (let i = 0; i < 32; i++) reopened.reserveTirionMetadataRequest(writerRequest('other', `probe-${i}`));
     exhausted(() => reopened.reserveTirionMetadataRequest(writerRequest('other', 'probe-extra')), 'tirion_metadata_requests');
-    expect(reopened.getSnapshot('shift')).toMatchObject({ tirionMetadataRequests: 17,
-      tirionMetadataRequestsBySession: { writer: 1, other: 16 }, tirionRequests: 8, totalLocalRequests: 108 });
+    expect(reopened.getSnapshot('shift')).toMatchObject({ tirionMetadataRequests: 33,
+      tirionMetadataRequestsBySession: { writer: 1, other: 32 }, tirionRequests: 8, totalLocalRequests: 108 });
+  });
+
+  it('persists 32 metadata probes and eight inference turns without sharing their slots', () => {
+    const store = open();
+    store.reserveTirionSession(session('writer'));
+    const metadata = (index: number) => writerRequest('writer', `probe-${index}`);
+    const inference = (index: number) => writerRequest('writer', `chat-${index}`);
+    for (let turn = 0; turn < 8; turn++) {
+      for (let probe = 0; probe < 3; probe++) expect(store.reserveTirionMetadataRequest(metadata(turn * 3 + probe))).toBe(true);
+      expect(store.reserveTirionRequest(inference(turn))).toBe(true);
+    }
+    expect(store.getSnapshot('shift')).toMatchObject({ tirionMetadataRequests: 24, tirionRequests: 8, totalLocalRequests: 8 });
+    exhausted(() => store.reserveTirionRequest(inference(8)), 'tirion_session_requests');
+    for (let probe = 24; probe < 32; probe++) expect(store.reserveTirionMetadataRequest(metadata(probe))).toBe(true);
+    exhausted(() => store.reserveTirionMetadataRequest(metadata(32)), 'tirion_metadata_requests');
+    stores.delete(store);
+    store.close();
+
+    const reopened = open();
+    exhausted(() => reopened.reserveTirionRequest(inference(8)), 'tirion_session_requests');
+    exhausted(() => reopened.reserveTirionMetadataRequest(metadata(32)), 'tirion_metadata_requests');
+    expect(reopened.getSnapshot('shift')).toMatchObject({ tirionMetadataRequestsBySession: { writer: 32 },
+      tirionRequestsBySession: { writer: 8 }, totalLocalRequests: 8, remaining: { totalLocalRequests: 100 } });
   });
 
   it('rejects conflicting request identities and concurrent policy drift without affecting persisted balances', () => {
@@ -249,7 +272,7 @@ describe('durable model and writer budgets', () => {
       const results = Promise.all(workers.map(worker => once(worker, 'message')));
       Atomics.store(start, 0, 1);
       Atomics.notify(start, 0);
-      expect((await results).flat().sort()).toEqual(['reserved', 'total_local']);
+      expect((await results).flat().sort((a, b) => String(a).localeCompare(String(b)))).toEqual(['reserved', 'total_local']);
       expect(store.getSnapshot('shift')).toMatchObject({ omegaRequests: 2, totalLocalRequests: 2, remaining: { totalLocalRequests: 0 } });
     } finally { await Promise.all(workers.map(worker => worker.terminate())); }
   }, 30_000);

@@ -135,6 +135,49 @@ describe('budgeted Ollama HTTP boundary', () => {
     expect(calls).toBe(10);
   });
 
+  it('allows three metadata probes per inference turn plus startup margin, and persists both hard caps', async () => {
+    const budgetStore = new ModelBudgetStore(join(directory, 'budget.sqlite'));
+    let closed = false;
+    cleanup.push(() => { if (!closed) budgetStore.close(); });
+    const listen = vi.fn<RequestListener>((_req, res) => res.end('{}'));
+    const target = await upstream(listen);
+    const proxy = await proxyFor(budgetStore, target);
+    const probe = (baseUrl: string) => fetch(`${baseUrl}/api/ps`);
+    const show = (baseUrl: string) => fetch(`${baseUrl}/api/show`, { method: 'POST', body: JSON.stringify({ model }) });
+    const succeeds = async (request: Promise<Response>) => {
+      const response = await request;
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({});
+    };
+    const denied = async (request: Promise<Response>) => {
+      const response = await request;
+      expect(response.status).toBe(429);
+      expect(await response.json()).toEqual({ error: 'MODEL_BUDGET_EXHAUSTED' });
+    };
+    for (let turn = 0; turn < 8; turn++) {
+      await succeeds(probe(proxy.baseUrl));
+      await succeeds(show(proxy.baseUrl));
+      await succeeds(probe(proxy.baseUrl));
+      await succeeds(chat(proxy.baseUrl));
+    }
+    expect(proxy.stats()).toMatchObject({ succeeded: 8, metadataSucceeded: 24 });
+    await denied(chat(proxy.baseUrl));
+    for (let margin = 0; margin < 8; margin++) await succeeds(probe(proxy.baseUrl));
+    await denied(probe(proxy.baseUrl));
+    await proxy.close();
+    budgetStore.close();
+    closed = true;
+
+    const reopenedStore = store();
+    expect(reopenedStore.getSnapshot('shift')).toMatchObject({ tirionRequests: 8, totalLocalRequests: 8,
+      tirionMetadataRequests: 32, tirionMetadataRequestsBySession: { [session.sessionKey]: 32 } });
+    const reopened = await proxyFor(reopenedStore, target);
+    await denied(chat(reopened.baseUrl));
+    await denied(show(reopened.baseUrl));
+    expect(reopened.stats()).toMatchObject({ reserved: 0, denied: 1, metadataReserved: 0, metadataDenied: 1 });
+    expect(listen).toHaveBeenCalledTimes(40);
+  });
+
   it.each([108, 120])('denies the 109th shared request for a store ceiling of %i, even with session space', async totalLocalCeiling => {
     const budgetStore = store({ totalLocalCeiling, roleCaps: { Scout: 108 } });
     for (let n = 0; n < 107; n++) budgetStore.reserveModelRequest({ shiftId: 'shift', caseId: 'other', role: 'Scout',

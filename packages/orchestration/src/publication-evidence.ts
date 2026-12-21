@@ -1,4 +1,4 @@
-import { canonicalSerialize, sealedDigest, type DifferentialOptions, type Probe, type PublicChallengeResult } from '../../challenger/src/index.js';
+import { canonicalSerialize, sealedDigest, type ChallengePlan, type DifferentialOptions, type Probe, type PublicChallengeResult } from '../../challenger/src/index.js';
 import type { HistoryRecord } from '../../history/src/historian.js';
 import type { ProverEvidence } from '../../mutation/src/index.js';
 import type { runScopedSourceEdit } from '../../workers/src/index.js';
@@ -32,6 +32,13 @@ export function historyProbesMatch(prover: ProverArtifact, probes: readonly Omit
 
 export type ChallengeInputs = Pick<DifferentialOptions, 'revision' | 'environment' | 'requiredHistory' |
   'comparatorVersion' | 'batchTimeoutMs' | 'shrinkVersion' | 'callStyle' | 'entryPath' | 'files'> & { publicProbes: DifferentialOptions['probes'] };
+
+// Derive promoted and hidden probes from the sealed selection in both verification runs.
+export function challengeProbes(publicProbes: readonly Probe[], plan: ChallengePlan): Probe[] {
+  return [...publicProbes,
+    ...plan.publicInputs.map((input, index) => ({ id: `promoted-public-${index}`, input, lane: 'public' as const })),
+    ...plan.privateInputs.map((input, index) => ({ id: `sealed-${index}`, input, lane: 'hidden' as const }))];
+}
 
 export interface AcceptedRepair {
   schemaVersion: 1; state: 'PR_PENDING'; caseId: string; revision: string; deadline: number;

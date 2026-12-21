@@ -83,6 +83,7 @@ function regexMatches(file: ts.SourceFile, symbol: string, fault: Extract<FaultM
     if (ts.isRegularExpressionLiteral(node) && node.getText(file) === fault.originalRegex) matches.push(node);
     ts.forEachChild(node, visit);
   }
+  visit(entry.body);
   for (const initializer of referencedPrivateInitializers(file, entry.body)) visit(initializer);
   return matches;
 }

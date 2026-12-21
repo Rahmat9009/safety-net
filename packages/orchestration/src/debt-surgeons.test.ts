@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { ESLint } from 'eslint';
 import ts from 'typescript';
 import { expect, it, vi } from 'vitest';
-import { buildChallengePlan, environmentDigest, sourceDigest } from '../../challenger/src/index.js';
+import { buildChallengePlan, canonicalSerialize, environmentDigest, promoteReserve, sha256Hex, sourceDigest } from '../../challenger/src/index.js';
 import type { SuiteRun } from '../../mutation/src/prover.js';
 import { withTestWorkspace } from '../../workers/src/workspace.js';
 import { NetBuildersStore, runDebtSurgeons, type CandidateSnapshot, type DebtSurgeonsOptions, type ScopedPermission } from './index.js';
@@ -44,7 +44,7 @@ async function runSuite(candidate: CandidateSnapshot, source: string, runId: str
   } finally { await rm(root, { recursive: true, force: true }); }
 }
 
-async function fixture(dbPath: string, symbol: 'distanceLabel' | 'direction') {
+async function fixture(dbPath: string, symbol: 'distanceLabel' | 'direction', displaced?: number) {
   const original = await readFile(`fixtures/boundary/${file}`, 'utf8');
   const wrongDirection = await readFile('fixtures/boundary/wrong-refactor.ts', 'utf8');
   const wrong = original.slice(0, original.indexOf('export function direction')) + wrongDirection.slice(wrongDirection.indexOf('export function direction'));
@@ -58,9 +58,11 @@ async function fixture(dbPath: string, symbol: 'distanceLabel' | 'direction') {
   const offset = original.indexOf(expression);
   const start = Date.now();
   const historyDigest = sourceDigest('local-fixture-history');
-  const plan = await buildChallengePlan({ caseId: 'local-fixture/m4', revision: 'r1', historyDigest,
+  const initial = await buildChallengePlan({ caseId: 'local-fixture/m4', revision: 'r1', historyDigest,
     generatorVersion: 'local-fixture', comparatorVersion: '1', seed: 2198123,
-    exhaustiveDomain: symbol === 'direction' ? [0, 2, secret] : [5, 8, secret] });
+    ...(displaced === undefined ? {} : { targetCount: 3 }),
+    exhaustiveDomain: displaced !== undefined ? [displaced, 8, secret, 11] : symbol === 'direction' ? [0, 2, secret] : [5, 8, secret] });
+  const plan = displaced === undefined ? initial : promoteReserve(initial, [sha256Hex(canonicalSerialize(displaced))]).plan;
   const permission: ScopedPermission = { permissionId: 'local-fixture/m4-permission', caseId: plan.caseId, caseRevision: plan.revision,
     baselineSha: 'a'.repeat(40), testTreeDigest: lock, approvedFile: file, approvedSymbol: symbol,
     approvedSpan: { start: offset, end: offset + expression.length }, lockedTestPath: testFile, lockedTestIds: labels,
@@ -108,7 +110,7 @@ async function fixture(dbPath: string, symbol: 'distanceLabel' | 'direction') {
       };
       return { mutated: [await challenge('fault-1'), await challenge('fault-2')], restored: (await runSuite(candidate, candidate.source, 'restored')).run };
     } };
-  return { options, permission, prompts, wrong, good };
+  return { options, permission, prompts, wrong, good, plan };
 }
 
 it('B08/B10: local-fixture safe refactor reaches PR_PENDING with independent comparison, mapped fault and engineering checks', async () => {
@@ -127,6 +129,64 @@ it('B08/B10: local-fixture safe refactor reaches PR_PENDING with independent com
   } finally { await rm(folder, { recursive: true, force: true }); }
 }, 50_000);
 
+function expectRevoked({ dbPath, permissionId }: DebtSurgeonsOptions) {
+  const store = new NetBuildersStore(dbPath);
+  try { expect(store.get(permissionId)).toMatchObject({ consumedAtMs: expect.any(Number), revokedAtMs: expect.any(Number) }); }
+  finally { store.close(); }
+}
+
+it('rejects a repair that differs only on the displaced public input', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'local-fixture-promoted-public-'));
+  try {
+    const { options, plan, good } = await fixture(join(folder, 'm4.db'), 'distanceLabel', 6);
+    expect(plan.publicInputs).toEqual([6]);
+    expect(plan.privateInputs).not.toContain(6);
+    const reviewer = vi.fn<DebtSurgeonsOptions['reviewer']>(async () => 'veto');
+    const result = await runDebtSurgeons({ ...options, publicProbes: [], reviewer, worker: async ({ root }) => {
+      const source = good.replace('if (seconds < 5)', `if (seconds === ${plan.publicInputs[0]}) return 'short';\n  if (seconds < 5)`);
+      await writeFile(join(root, file), source);
+      return ok;
+    } });
+    const comparison = result.attempts[0]?.challenger;
+    expect(comparison?.verdict).toBe('fail');
+    expect(comparison?.comparisons.public).toBeGreaterThanOrEqual(1);
+    expect(reviewer).not.toHaveBeenCalled();
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
+
+it.each(['GATE_BUILD', 'MAPPED_FAULT_MISSING', 'MAPPED_FAULT_DENIED', 'DEADLINE_EXPIRED', 'SOURCE_EDIT_REJECTED',
+  'VERIFICATION_INSUFFICIENT'] as const)('revokes the consumed permission on %s', async reason => {
+  const folder = await mkdtemp(join(tmpdir(), 'local-fixture-debt-terminal-'));
+  try {
+    const { options, permission } = await fixture(join(folder, 'm4.db'), 'distanceLabel');
+    let now = permission.issuedAtMs;
+    const result = await runDebtSurgeons({ ...options, now: () => now,
+      ...(reason === 'SOURCE_EDIT_REJECTED' ? { worker: async () => ({ ...ok, code: 1 }) } : {}),
+      ...(reason === 'MAPPED_FAULT_MISSING' ? { mappedFaults: [] } : {}),
+      engineering: async candidate => {
+        if (reason === 'GATE_BUILD') return { suites: [] };
+        if (reason === 'VERIFICATION_INSUFFICIENT') throw new Error('fixture engineering interruption');
+        const receipt = { candidateDigest: candidate.digest, environment: candidate.environment, startedAtMs: now, passed: true };
+        const run = { runId: 'one', sourceTree: candidate.digest, testTree: candidate.testTree, environment: candidate.environment,
+          fullSuite: true, collected: labels, executed: labels, outcome: 'PASS' as const, startedAtMs: now };
+        return { build: receipt, types: receipt, lint: receipt, coverage: { ...receipt, lcov: `SF:${file}\nDA:1,1\nend_of_record\n` },
+          suites: [run, { ...run, runId: 'two' }] };
+      },
+      mapped: async (candidate, mutant, fault) => {
+        const restored = { runId: 'restored', sourceTree: candidate.digest, testTree: candidate.testTree,
+          environment: candidate.environment, fullSuite: true, collected: labels, executed: labels, outcome: 'PASS' as const };
+        const killed = { ...restored, sourceTree: sourceDigest(mutant), outcome: 'FAIL' as const,
+          failure: { testId: fault.testId, assertionId: fault.assertionId, actual: fault.actual, expected: fault.expected } };
+        if (reason === 'DEADLINE_EXPIRED') now = options.deadline;
+        return { restored, mutated: reason === 'MAPPED_FAULT_DENIED' ? [] :
+          [{ ...killed, runId: 'killed1' }, { ...killed, runId: 'killed2' }] };
+      },
+    });
+    expect(result).toMatchObject({ state: 'HELD', reason });
+    expectRevoked(options);
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
+
 it.each(['veto', 'insufficient'] as const)('B07: a reviewer %s blocks independent green comparisons and solver success', async verdict => {
   const folder = await mkdtemp(join(tmpdir(), 'local-fixture-debt-veto-'));
   try {
@@ -134,6 +194,7 @@ it.each(['veto', 'insufficient'] as const)('B07: a reviewer %s blocks independen
     const engineering = vi.fn(options.engineering);
     const result = await runDebtSurgeons({ ...options, reviewer: async () => verdict, engineering });
     expect(result).toMatchObject({ state: 'HELD', reason: 'REVIEWER_DENIED' });
+    expectRevoked(options);
     expect(engineering).not.toHaveBeenCalled();
   } finally { await rm(folder, { recursive: true, force: true }); }
 });

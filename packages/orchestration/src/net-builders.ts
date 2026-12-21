@@ -91,7 +91,8 @@ function preflight(options: NetBuildersOptions, candidate: Candidate, gap: Froze
       !unique([...gap.baseline, ...gap.faults.flatMap(item => item.originalRuns)].map(run => run.runId))) return 'HELD';
   const faultChecks = gap.faults.map(({ fault, coupling, witness, originalRuns }) => {
     if (classifyMutantForIssue(fault, related(candidate), coupling) !== 'COUPLED' || originalRuns.length !== 2 ||
-        !originalRuns.every(run => run.faultFingerprint === fault.fingerprint && run.covered && run.status === fault.status)) return 'HELD';
+        !originalRuns.every(run => run.faultFingerprint === fault.fingerprint && (fault.mutant.static === true || run.covered) &&
+          run.status === fault.status)) return 'HELD';
     if (fault.status === 'Survived' && witness?.input.trim() && witness.original !== witness.mutated && originalRuns.every(green)) return 'GAP';
     if (fault.status === 'Killed' && originalRuns.every(run => green({ ...run, outcome: 'PASS' }) && run.outcome === 'FAIL' &&
       run.assertion?.assertionId.trim() && tests.includes(run.assertion.testId)) &&

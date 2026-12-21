@@ -7,7 +7,7 @@ import { evaluateProof } from '../../mutation/src/index.js';
 import { validateSourceEdit } from '../../workers/src/index.js';
 import { withSourceWorkspace } from '../../workers/src/workspace.js';
 import type { NetBuildersStore, ScopedPermission } from './net-builders-store.js';
-import { historyProbesMatch, proverKey, repairKey, type AcceptedRepair, type ProverArtifact } from './publication-evidence.js';
+import { challengeProbes, historyProbesMatch, proverKey, repairKey, type AcceptedRepair, type ProverArtifact } from './publication-evidence.js';
 import { readPublicationTree, type PublicationTree } from './publication-tree.js';
 import { engineeringGate, mapCandidateFault, mappedFaultPassed } from './repair-gates.js';
 
@@ -104,8 +104,7 @@ export async function verifyPublication(input: { caseId: string; revision: strin
   requireEvidence(plan && sealedDigest(plan) === prover.selection && plan.status === 'READY' && plan.caseId === caseId && plan.revision === revision &&
     plan.planDigest === p.challengePlanDigest && plan.selectionDigest === p.finalInputSelectionDigest &&
     plan.historyDigest === p.historyDigest && environmentDigest(accepted.challenge.environment) === p.environmentDigest, 'SEALED_PLAN_MISMATCH');
-  const probes = [...accepted.challenge.publicProbes,
-    ...plan.privateInputs.map((input, i) => ({ id: `sealed-${i}`, input, lane: 'hidden' as const }))];
+  const probes = challengeProbes(accepted.challenge.publicProbes, plan);
   const { entryPath, files } = accepted.challenge;
   requireEvidence(entryPath === undefined ? files === undefined : entryPath === p.approvedFile && files &&
     Object.entries(files).every(([path, source]) => Object.hasOwn(accepted.files, path) && accepted.files[path] === source),
