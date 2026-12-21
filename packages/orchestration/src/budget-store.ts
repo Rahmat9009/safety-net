@@ -139,8 +139,9 @@ export class ModelBudgetStore {
   }
 
   /** Returns false on exact replay; a session key cannot authorize a different writer, case or shift. */
-  reserveTirionSession(input: TirionSessionReservation): boolean {
+  reserveTirionSession(input: TirionSessionReservation, upperLimit = this.limits.maxTirionSessions): boolean {
     const { shiftId, caseId, role, sessionKey } = tirionSession.parse(input);
+    const cap = Math.min(this.limits.maxTirionSessions, count.parse(upperLimit));
     return this.transaction('IMMEDIATE', () => {
       const existing = this.session(sessionKey);
       if (existing) {
@@ -149,14 +150,17 @@ export class ModelBudgetStore {
       }
       this.ensureShift(shiftId);
       const used = this.usage('SELECT COUNT(*) AS used FROM m55_budget_sessions WHERE shift_id = ?', shiftId);
-      if (used >= this.limits.maxTirionSessions) throw new BudgetExhaustedError('tirion_sessions');
+      if (used >= cap) throw new BudgetExhaustedError('tirion_sessions');
       this.db.prepare('INSERT INTO m55_budget_sessions VALUES (?, ?, ?, ?, ?)').run(sessionKey, shiftId, caseId, role, Date.now());
       return true;
     });
   }
 
-  reserveTirionRequest(input: TirionRequestReservation): boolean {
-    return this.reserveRequest({ ...tirionRequest.parse(input), kind: 'tirion' });
+  /** A host boundary may tighten, but never increase, the persisted allowances. */
+  reserveTirionRequest(input: TirionRequestReservation, upperLimits?: { perSession: number; totalLocal: number }): boolean {
+    const perSession = Math.min(this.limits.maxRequestsPerTirionSession, count.parse(upperLimits?.perSession ?? this.limits.maxRequestsPerTirionSession));
+    const totalLocal = Math.min(this.limits.totalLocalCeiling, count.parse(upperLimits?.totalLocal ?? this.limits.totalLocalCeiling));
+    return this.reserveRequest({ ...tirionRequest.parse(input), kind: 'tirion' }, perSession, totalLocal);
   }
 
   settleReservation(reservationId: string, outcome: ReservationSettlement | ReservationSettlement['status']): void {
@@ -196,7 +200,8 @@ export class ModelBudgetStore {
     });
   }
 
-  private reserveRequest(input: RequestBinding): boolean {
+  private reserveRequest(input: RequestBinding, sessionLimit = this.limits.maxRequestsPerTirionSession,
+    totalLimit = this.limits.totalLocalCeiling): boolean {
     const { shiftId, caseId, role, kind, sessionKey, provider, reservationId } = input;
     return this.transaction('IMMEDIATE', () => {
       const existing = this.db.prepare('SELECT * FROM m55_budget_requests WHERE reservation_id = ?').get(reservationId);
@@ -209,8 +214,8 @@ export class ModelBudgetStore {
       }
       this.ensureShift(shiftId);
       if (sessionKey === null) this.enforceRoleBudget(shiftId, role, kind);
-      else this.enforceSessionBudget(sessionKey, input);
-      if (this.totalUsage(shiftId) >= this.limits.totalLocalCeiling) throw new BudgetExhaustedError('total_local');
+      else this.enforceSessionBudget(sessionKey, input, sessionLimit);
+      if (this.totalUsage(shiftId) >= totalLimit) throw new BudgetExhaustedError('total_local');
       this.db.prepare(`INSERT INTO m55_budget_requests
         (reservation_id, shift_id, case_id, role, provider, kind, session_key, reserved_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(reservationId, shiftId, caseId, role, provider, kind, sessionKey, Date.now());
@@ -223,12 +228,12 @@ export class ModelBudgetStore {
     if (kind !== 'auxiliary' && this.omegaUsage(shiftId) >= this.limits.omegaReasoningCeiling) throw new BudgetExhaustedError('omega');
   }
 
-  private enforceSessionBudget(sessionKey: string, input: RequestBinding): void {
+  private enforceSessionBudget(sessionKey: string, input: RequestBinding, sessionLimit: number): void {
     const existing = this.session(sessionKey);
     if (!existing) throw new Error('UNKNOWN_TIRION_SESSION');
     this.assertSessionBinding(existing, input);
     const used = this.usage('SELECT COUNT(*) AS used FROM m55_budget_requests WHERE session_key = ?', sessionKey);
-    if (used >= this.limits.maxRequestsPerTirionSession) throw new BudgetExhaustedError('tirion_session_requests');
+    if (used >= sessionLimit) throw new BudgetExhaustedError('tirion_session_requests');
   }
 
   private assertSessionBinding(existing: NonNullable<ReturnType<ModelBudgetStore['session']>>,

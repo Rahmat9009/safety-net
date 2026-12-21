@@ -1,0 +1,338 @@
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer, type RequestListener } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { readTirionAttempt, runScopedSourceEdit, runScopedTestEdit, type TirionLoopbackOptions, type WorkerDriver,
+  type WorkerInvocation } from '@safety-net/workers';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { BudgetExhaustedError, ModelBudgetStore, type ModelBudgetOptions } from './budget-store.js';
+import { DurableToolJournal } from './durable-tool-journal.js';
+import { createBudgetedOllamaProxy, createControllerTirionDriver, type ControllerTirionOptions } from './tirion-controller-adapter.js';
+
+let directory: string;
+const cleanup: Array<() => Promise<unknown> | void> = [];
+beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'local-fixture-budgeted-tirion-')); });
+afterEach(async () => {
+  try { for (const close of cleanup.splice(0).reverse()) await close(); }
+  finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+const session = { shiftId: 'shift', caseId: 'case', role: 'Net Builder' as const, sessionKey: 'attempt-1' };
+const model = 'fixture-local';
+const workerExit = { code: 0, stdout: JSON.stringify({ schema_version: 1, exit_code: 0, outcome: { status: 'completed' },
+  session_id: 'fixture-session', sandbox_degraded: false, approval_bypass: false, tools: { denials: 0 },
+  permissions: { mode: 'fail-on-ask' }, provider: 'ollama', effective_model: model }) };
+const oldTest = "import { price } from './source.js';\nimport { test, expect } from 'vitest';\ntest('below', () => expect(price(0)).toBe(0));\n";
+const newTest = `${oldTest}test('at boundary', () => expect(price(1)).toBe(1));\n`;
+const source = 'export function price(n: number): number { return n; }\n';
+const files = { 'source.ts': source, 'source.test.ts': oldTest };
+
+function store(options?: ModelBudgetOptions) {
+  const budget = new ModelBudgetStore(join(directory, 'budget.sqlite'), options);
+  cleanup.push(() => budget.close());
+  return budget;
+}
+
+async function upstream(listener: RequestListener) {
+  const server = createServer(listener);
+  await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+  cleanup.push(() => new Promise<void>((resolve, reject) => {
+    server.close(error => { if (error) reject(error); else resolve(); });
+    server.closeAllConnections();
+  }));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Fixture did not bind');
+  return `http://127.0.0.1:${address.port}`;
+}
+
+async function proxyFor(budgetStore: ModelBudgetStore, upstreamUrl: string, timeoutMs?: number) {
+  budgetStore.reserveTirionSession(session);
+  const proxy = await createBudgetedOllamaProxy({ ...session, budgetStore, upstreamUrl, model, ...(timeoutMs ? { timeoutMs } : {}) });
+  cleanup.push(proxy.close);
+  return proxy;
+}
+
+function settled(budget: ModelBudgetStore) {
+  return budget['db'].prepare('SELECT settlement FROM m55_budget_requests WHERE kind = ? ORDER BY seq').all('tirion')
+    .map(row => typeof row['settlement'] === 'string' ? JSON.parse(row['settlement']).status as string : null);
+}
+
+function chat(baseUrl: string, signal?: AbortSignal) {
+  return fetch(`${baseUrl}/api/chat`, { method: 'POST', body: JSON.stringify({ model, stream: true }), ...(signal ? { signal } : {}) });
+}
+
+describe('budgeted Ollama HTTP boundary', () => {
+  it.each(['https://localhost', 'http://127.1', 'http://127.0.0.1.evil.test', 'http://10.0.0.5:11434',
+    'http://127.0.0.1@remote.test', 'http://[::ffff:127.0.0.1]', 'http://localhost/api', 'http://localhost:0'])(
+    'refuses upstream %s', async upstreamUrl => {
+      await expect(createBudgetedOllamaProxy({ ...session, budgetStore: store(), upstreamUrl })).rejects.toThrow('UNSAFE_OLLAMA_TARGET');
+    });
+
+  it('charges the three Batch 3 routes before forwarding, streams responses, and rejects unsupported paths and models', async () => {
+    const budgetStore = store();
+    let calls = 0;
+    const target = await upstream((req, res) => {
+      expect(budgetStore.getSnapshot('shift').tirionRequests).toBe(++calls);
+      expect(req.headers['authorization']).toBeUndefined();
+      if (req.url === '/api/chat') {
+        res.setHeader('content-type', 'application/x-ndjson');
+        res.write('{"message":"first"}\n');
+        res.end('{"done":true}\n');
+      } else res.end('{}');
+    });
+    const proxy = await proxyFor(budgetStore, target.replace('127.0.0.1', 'localhost'));
+    expect(proxy.baseUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    expect(await (await fetch(`${proxy.baseUrl}/api/ps`, { headers: { Authorization: 'Bearer fixture' } })).text()).toBe('{}');
+    expect((await fetch(`${proxy.baseUrl}/api/show`, { method: 'POST', body: JSON.stringify({ model }) })).status).toBe(200);
+    expect(await (await chat(proxy.baseUrl)).text()).toBe('{"message":"first"}\n{"done":true}\n');
+    expect((await fetch(`${proxy.baseUrl}/api/pull`, { method: 'POST', body: JSON.stringify({ model }) })).status).toBe(403);
+    expect((await fetch(`${proxy.baseUrl}/api/chat`, { method: 'POST', body: '{"model":"unapproved"}' })).status).toBe(403);
+    expect(proxy.stats()).toEqual({ reserved: 3, succeeded: 3, failed: 0, denied: 0 });
+    expect(settled(budgetStore)).toEqual(['succeeded', 'succeeded', 'succeeded']);
+    expect(calls).toBe(3);
+  });
+
+  it('opens at most eight requests under concurrent load and reopens with the persistent cap still exhausted', async () => {
+    const policy = { maxRequestsPerTirionSession: 12 };
+    const budgetStore = store(policy);
+    let calls = 0;
+    const target = await upstream((_req, res) => { calls++; res.end('{}'); });
+    const proxy = await proxyFor(budgetStore, target);
+    const responses = await Promise.all(Array.from({ length: 10 }, () => chat(proxy.baseUrl)));
+    expect(responses.map(result => result.status).sort()).toEqual([200, 200, 200, 200, 200, 200, 200, 200, 429, 429]);
+    for (const response of responses) {
+      const body: unknown = await response.json();
+      if (response.status === 429) expect(body).toEqual({ error: 'MODEL_BUDGET_EXHAUSTED' });
+    }
+    expect(proxy.stats()).toEqual({ reserved: 8, succeeded: 8, failed: 0, denied: 2 });
+    await proxy.close();
+    const reopened = await proxyFor(store(policy), target);
+    expect((await chat(reopened.baseUrl)).status).toBe(429);
+    expect(calls).toBe(8);
+  });
+
+  it.each([108, 120])('denies the 109th shared request for a store ceiling of %i, even with session space', async totalLocalCeiling => {
+    const budgetStore = store({ totalLocalCeiling, roleCaps: { Scout: 108 } });
+    for (let n = 0; n < 107; n++) budgetStore.reserveModelRequest({ shiftId: 'shift', caseId: 'other', role: 'Scout',
+      provider: 'reasoning', kind: 'auxiliary', reservationId: `before-${n}` });
+    const listen = vi.fn<RequestListener>((_req, res) => res.end('{}'));
+    const proxy = await proxyFor(budgetStore, await upstream(listen));
+    expect((await chat(proxy.baseUrl)).status).toBe(200);
+    expect((await chat(proxy.baseUrl)).status).toBe(429);
+    expect(listen).toHaveBeenCalledOnce();
+    expect(budgetStore.getSnapshot('shift')).toMatchObject({ totalLocalRequests: 108,
+      remaining: { totalLocalRequests: totalLocalCeiling - 108, tirionRequestsBySession: { 'attempt-1': 7 } } });
+  });
+
+  it('settles non-2xx and uncertain timeout/abort outcomes without releasing charged capacity or following redirects', async () => {
+    const budgetStore = store();
+    let calls = 0;
+    const redirect = vi.fn<RequestListener>((_req, res) => res.end('{}'));
+    const redirectTarget = await upstream(redirect);
+    const target = await upstream((_req, res) => {
+      calls++;
+      if (calls === 1) res.writeHead(302, { location: `${redirectTarget}/api/chat` }).end('{}');
+      if (calls === 2) res.writeHead(500).end('{}');
+      if (calls === 3) res.socket?.destroy();
+      // The fourth request hangs until the proxy deadline.
+    });
+    const proxy = await proxyFor(budgetStore, target, 1_000);
+    const request = () => fetch(`${proxy.baseUrl}/api/ps`);
+    expect((await request()).status).toBe(302);
+    expect((await request()).status).toBe(500);
+    expect((await request()).status).toBe(502);
+    expect((await request()).status).toBe(504);
+    expect(redirect).not.toHaveBeenCalled();
+    expect(settled(budgetStore)).toEqual(['failed', 'failed', 'uncertain', 'uncertain']);
+    expect(proxy.stats()).toEqual({ reserved: 4, succeeded: 0, failed: 4, denied: 0 });
+    expect(budgetStore.getSnapshot('shift').remaining.tirionRequestsBySession[session.sessionKey]).toBe(4);
+  });
+});
+
+async function controller(overrides: Partial<ControllerTirionOptions> = {}) {
+  const root = join(directory, 'work');
+  await mkdir(root, { mode: 0o700 });
+  for (const [name, text] of Object.entries(files)) await writeFile(join(root, name), text);
+  const invocation: WorkerInvocation = { root, testPath: 'source.test.ts', prompt: 'Edit only the test.', timeoutMs: 15_000 };
+  const launch = vi.fn<WorkerDriver>(async staged => {
+    expect(staged.root).not.toBe(root);
+    await writeFile(join(staged.root, staged.testPath), newTest);
+    return workerExit;
+  });
+  const options: ControllerTirionOptions = { ...session, attemptId: session.sessionKey, revision: 'rev',
+    stateDir: join(directory, 'state'), budgetStore: store(), launch, ...overrides };
+  return { driver: createControllerTirionDriver(options), invocation, launch, options };
+}
+
+describe('controller-side Tirion attempts', () => {
+  it('returns the exact validated WorkerExit on reopen without another session reservation or writer launch', async () => {
+    const { driver, invocation, launch, options } = await controller();
+    expect(await driver(invocation)).toEqual(workerExit);
+    expect(await readFile(join(invocation.root, invocation.testPath), 'utf8')).toBe(newTest);
+    const record = await readTirionAttempt(options);
+    expect(record?.receipt).toMatchObject({ session_id: 'fixture-session', attemptId: options.attemptId });
+    const reopened = store();
+    const reserve = vi.spyOn(reopened, 'reserveTirionSession');
+    const replay = createControllerTirionDriver({ ...options, budgetStore: reopened });
+    expect(await replay(invocation)).toEqual(workerExit);
+    expect(reserve).not.toHaveBeenCalled();
+    expect(launch).toHaveBeenCalledOnce();
+    expect(reopened.getSnapshot('shift').tirionSessions).toBe(1);
+    for (const changed of [{ prompt: 'changed prompt' }, { timeoutMs: 12_000 }, { testPath: 'source.ts' }]) {
+      await expect(replay({ ...invocation, ...changed })).rejects.toThrow('TIRION_ATTEMPT_CONFLICT');
+    }
+    const otherRevision = createControllerTirionDriver({ ...options, revision: 'rev-2' });
+    await expect(otherRevision(invocation)).rejects.toThrow('TIRION_ATTEMPT_CONFLICT');
+    expect(launch).toHaveBeenCalledOnce();
+  });
+
+  it('enforces the six-session cap before launch', async () => {
+    const { driver, invocation, launch, options } = await controller({ budgetStore: store({ maxTirionSessions: 10 }) });
+    for (let i = 0; i < 6; i++) options.budgetStore.reserveTirionSession({ ...session, sessionKey: `existing-${i}` });
+    await expect(driver(invocation)).rejects.toMatchObject({ name: 'BudgetExhaustedError', limit: 'tirion_sessions' });
+    expect(launch).not.toHaveBeenCalled();
+  });
+
+  it('does not start a writer with no shared request slots', async () => {
+    const budgetStore = store({ totalLocalCeiling: 0 });
+    const { driver, invocation, launch } = await controller({ budgetStore });
+    await expect(driver(invocation)).rejects.toBeInstanceOf(BudgetExhaustedError);
+    expect(budgetStore.getSnapshot('shift').tirionSessions).toBe(0);
+    expect(launch).not.toHaveBeenCalled();
+  });
+
+  it('holds an in-progress Batch 3 checkpoint instead of launching a replacement or accepting partial writeback', async () => {
+    const { invocation, options, launch } = await controller();
+    const journal = await DurableToolJournal.open(join(directory, 'owned.sqlite'));
+    cleanup.push(() => journal.close());
+    const crash = createControllerTirionDriver({ ...options, journal, loopback: { executable: '/unused/tirion', model,
+      onPartialWrite: () => { throw new Error('fixture interruption'); } } });
+    await expect(crash(invocation)).rejects.toThrow('fixture interruption');
+    const onDisk = await readTirionAttempt(options);
+    expect(onDisk).toMatchObject({ testPath: invocation.testPath });
+    expect(onDisk?.receipt).toBeUndefined();
+    const partial = await readFile(join(invocation.root, invocation.testPath), 'utf8');
+    await expect(createControllerTirionDriver(options)(invocation)).rejects.toThrow('WRITER_RECONCILIATION_REQUIRED');
+    expect(launch).toHaveBeenCalledOnce();
+    expect(await readFile(join(invocation.root, invocation.testPath), 'utf8')).toBe(partial);
+    expect(options.budgetStore.getSnapshot('shift').tirionSessions).toBe(1);
+  });
+
+  it('holds a second controller before a Batch 3 checkpoint exists and requires strict worker attestation', async () => {
+    const { invocation, options } = await controller();
+    let entered!: () => void;
+    let finish!: () => void;
+    const active = new Promise<void>(resolve => { entered = resolve; });
+    const wait = new Promise<void>(resolve => { finish = resolve; });
+    const launch = vi.fn<WorkerDriver>(async () => { entered(); await wait; return { code: 0, stdout: '{}' }; });
+    const driver = createControllerTirionDriver({ ...options, launch, validateProduction: false });
+    const first = expect(driver(invocation)).rejects.toThrow('MALFORMED_WORKER_RESULT');
+    try {
+      await active;
+      expect(await readTirionAttempt(options)).toBeUndefined();
+      await expect(driver(invocation)).rejects.toThrow('WRITER_RECONCILIATION_REQUIRED');
+    } finally { finish(); await first; }
+    await expect(driver(invocation)).rejects.toThrow('WRITER_RECONCILIATION_REQUIRED');
+    expect(launch).toHaveBeenCalledOnce();
+    expect(await readFile(join(invocation.root, invocation.testPath), 'utf8')).toBe(oldTest);
+  });
+
+  it('plugs directly into the scoped test and source runners with separate budgeted sessions', async () => {
+    const { driver, launch, options } = await controller();
+    const result = await runScopedTestEdit({ files, testPath: 'source.test.ts', publicModule: './source.js', publicSymbol: 'price',
+      prompt: 'Append a boundary test.', timeoutMs: 15_000 }, driver);
+    expect(result).toMatchObject({ test: newTest, addedTests: ['at boundary'], sessionId: 'fixture-session' });
+    expect(launch).toHaveBeenCalledOnce();
+    const editedSource = source.replace('return n;', 'const price = n; return price;');
+    const fixer = createControllerTirionDriver({ ...options, role: 'Fixer', attemptId: 'fixer-attempt', launch: async staged => {
+      expect(staged.testPath).toBe('source.ts');
+      expect(await readFile(join(staged.root, 'source.test.ts'), 'utf8')).toBe(newTest);
+      await writeFile(join(staged.root, staged.testPath), editedSource);
+      return workerExit;
+    } });
+    const start = source.indexOf('return');
+    const fixed = await runScopedSourceEdit({ files: { ...files, 'source.test.ts': result.test }, sourcePath: 'source.ts',
+      testPath: 'source.test.ts', acceptedTreeDigest: result.after, testDiffDigest: 'fixture-proof',
+      scope: { symbol: 'price', span: { start, end: start + 'return n;'.length } }, prompt: 'Edit only the source.' }, fixer);
+    expect(fixed).toMatchObject({ source: editedSource, sessionId: 'fixture-session' });
+    expect(options.budgetStore.getSnapshot('shift').tirionRequestsBySession).toEqual({ 'attempt-1': 0, 'fixer-attempt': 0 });
+  });
+
+  it('holds after a real SIGKILL during launch, even before Batch 3 can persist an attempt file', async () => {
+    const { invocation, options, launch } = await controller();
+    const fixture = fileURLToPath(new URL('../../../tests/fixtures/tirion-controller-crash-worker.ts', import.meta.url));
+    const child = spawn(process.execPath, ['--import', 'tsx', fixture, directory, invocation.root], {
+      stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, TMPDIR: directory },
+    });
+    let ready = false;
+    let stdout = '';
+    let stderr = '';
+    const timeout = setTimeout(() => child.kill('SIGKILL'), 20_000);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        child.stdout.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString();
+          if (!ready && stdout.split('\n').includes('IN_WRITER')) ready = child.pid !== undefined && process.kill(child.pid, 'SIGKILL');
+        });
+        child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+        child.once('error', reject);
+        child.once('close', (code, signal) => {
+          if (ready && code === null && signal === 'SIGKILL') resolve();
+          else reject(new Error(`Fixture did not reach writer: ${code}/${signal}\n${stdout}\n${stderr}`));
+        });
+      });
+    } finally { clearTimeout(timeout); }
+    expect(await readTirionAttempt(options)).toBeUndefined();
+    const restarted = store();
+    await expect(createControllerTirionDriver({ ...options, budgetStore: restarted })(invocation))
+      .rejects.toThrow('WRITER_RECONCILIATION_REQUIRED');
+    expect(launch).not.toHaveBeenCalled();
+    expect(restarted.getSnapshot('shift').tirionSessions).toBe(1);
+    expect(await readFile(join(invocation.root, invocation.testPath), 'utf8')).toBe(oldTest);
+  }, 25_000);
+
+  it('routes the unchanged Batch 3 bridge through a session proxy capped by the remaining shift budget', async () => {
+    const { invocation, options } = await controller({ budgetStore: store({ totalLocalCeiling: 2 }) });
+    const executable = join(directory, 'tirion');
+    const socketPath = join(directory, 'ollama.sock');
+    await writeFile(executable, 'fixture never run', { mode: 0o700 });
+    await chmod(executable, 0o700);
+    const receive = vi.fn<RequestListener>((_req, res) => res.end('{}'));
+    const ollamaUrl = await upstream(receive);
+    const fixture = `
+      const { request } = require('node:http');
+      const { writeFileSync } = require('node:fs');
+      const call = () => new Promise((resolve, reject) => {
+        const remote = request({ socketPath: process.argv[1], method: 'GET', path: '/api/ps' }, response => {
+          response.resume();
+          response.on('end', () => resolve(response.statusCode));
+        });
+        remote.on('error', reject);
+        remote.end();
+      });
+      async function main() {
+        const statuses = [await call(), await call(), await call()];
+        if (statuses.join() !== '200,200,429') throw new Error('Unexpected statuses: ' + statuses.join());
+        writeFileSync(process.argv[2], process.argv[3]);
+        process.stdout.write(process.argv[4]);
+      }
+      main().catch(error => { console.error(error); process.exitCode = 1; });
+    `;
+    const spawnDouble: NonNullable<TirionLoopbackOptions['spawn']> = (file, argv, spawnOptions) => {
+      expect(file).toBe('/usr/bin/bwrap');
+      expect(argv[argv.indexOf('--max-model-requests') + 1]).toBe('8');
+      const stagedRoot = String(spawnOptions.cwd);
+      return spawn(process.execPath, ['-e', fixture, socketPath, join(stagedRoot, invocation.testPath), newTest, workerExit.stdout],
+        { stdio: ['pipe', 'pipe', 'inherit'] });
+    };
+    const driver = createControllerTirionDriver({ shiftId: options.shiftId, caseId: options.caseId, revision: options.revision,
+      role: options.role, attemptId: options.attemptId, stateDir: options.stateDir, budgetStore: options.budgetStore,
+      loopback: { executable, model, socketPath, ollamaUrl, spawn: spawnDouble } });
+    expect(await driver(invocation)).toEqual(workerExit);
+    expect(receive).toHaveBeenCalledTimes(2);
+    expect(settled(options.budgetStore)).toEqual(['succeeded', 'succeeded']);
+    expect(options.budgetStore.getSnapshot('shift').remaining.totalLocalRequests).toBe(0);
+  });
+});

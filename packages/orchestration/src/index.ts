@@ -1,5 +1,6 @@
 export * from "./durable-case-workflow.js";
 export * from './durable-tool-journal.js';
+export * from './tirion-controller-adapter.js';
 export * from "./external-effects.js";
 export * from './scout.js';
 export * from './handoff.js';
