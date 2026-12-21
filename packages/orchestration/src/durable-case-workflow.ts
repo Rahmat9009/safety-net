@@ -4,15 +4,18 @@ import {
   defineWorkflow,
   inputStep,
   outputStep,
+  SqliteOmegaDurableTaskJournalStore,
   SqliteWorkflowRunStore,
   tool,
   toolStep,
   WORKFLOW_CHECKPOINT_RUNNING_METADATA_KEY,
   type AgentWorkflowRunOutput,
 } from "@future-agi/omega-core";
+import { resolveWorkflowToolJournal } from "./durable-tool-journal.js";
 
 export interface DurableStepHandlers {
   runBaseline(input: { caseId: string; baselineSha: string }): Promise<{ caseId: string; baselineSha: string; baselineDigest: string }>;
+  /** A read-only check over a pinned baseline; safe to repeat if interrupted. Never use for a writer or external effect. */
   verifyCandidate(input: { caseId: string; baselineDigest: string }): Promise<{ caseId: string; baselineDigest: string; verdict: "pass" | "hold" }>;
 }
 
@@ -40,6 +43,7 @@ export function buildDurableCaseWorkflow(handlers: DurableStepHandlers) {
         tool({
           name: "verify_candidate",
           description: "Verify candidate",
+          annotations: { readOnly: true, idempotent: true },
           inputSchema: { caseId: "string", baselineDigest: "string" },
           execute: async (args) =>
             handlers.verifyCandidate({
@@ -67,7 +71,6 @@ async function runSharedRunner(
   const store = await SqliteWorkflowRunStore.open(options.dbPath);
   try {
     const checkpointer = createWorkflowCheckpointer({ store, durability: "sync" });
-    const app = createOmega();
     const workflow = buildDurableCaseWorkflow(options.handlers);
 
     if (isResume) {
@@ -93,12 +96,17 @@ async function runSharedRunner(
       }
     }
 
-    const result = await app.runWorkflow(
-      workflow,
-      { caseId: options.caseId, baselineSha: options.baselineSha },
-      { threadId: options.threadId, checkpointer },
-    );
-    return result;
+    const taskJournal = await SqliteOmegaDurableTaskJournalStore.open(options.dbPath);
+    try {
+      // The thread checkpointer writes snapshots; Omega 1.4.2 reads the tool journal from the app runtime.
+      // Keep this scope stable on restart. Omega keeps a separate, checkpointed lineage for each run on the thread.
+      const runId = JSON.stringify([workflow.workflow.id, options.threadId]);
+      const journal = resolveWorkflowToolJournal(store, taskJournal, runId);
+      // The native adapter lazily opens another connection without a close hook. Use our owned handle to the same database.
+      const app = createOmega({ journal: { ...journal, store: taskJournal } });
+      return await app.runWorkflow(workflow, { caseId: options.caseId, baselineSha: options.baselineSha },
+        { threadId: options.threadId, checkpointer });
+    } finally { taskJournal.close(); }
   } finally {
     await store.close();
   }
