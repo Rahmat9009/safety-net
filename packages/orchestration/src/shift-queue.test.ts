@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildChallengePlan, type PublicChallengeResult } from '../../challenger/src/index.js';
 import { parseStrykerReport, type SuiteRun } from '../../mutation/src/index.js';
 import { ModelBudgetStore } from './budget-store.js';
+import { HandoffLedgerStore } from './handoff-ledger-store.js';
 import { runNetBuilders, type NetBuildersOptions } from './net-builders.js';
 import { runOmegaChallengerReview, runOmegaScout } from './omega-model-roles.js';
 import { dispatchShiftQueue, ShiftQueueStore, type ShiftJobResult } from './shift-queue.js';
@@ -234,16 +235,26 @@ const scope = { testPath, contractId: 'Threshold label', decisionId, directPubli
 const binding = { shiftId: 'shift', caseId: 'case', revision: 'fixture-rev' };
 const shellCall = { toolCalls: [{ id: 'injected', name: 'shell', arguments: {} }] };
 
+function issuedAlias(request: Parameters<ModelProvider['generate']>[0]): string {
+  const prompt = request.messages.map(message => typeof message.content === 'string' ? message.content : '').join('\n');
+  const evidence = JSON.parse(prompt.slice(prompt.lastIndexOf('Evidence: ') + 'Evidence: '.length)) as { allowedArtifacts: string[] };
+  const [alias] = evidence.allowedArtifacts;
+  if (!alias || !/^A[1-9][0-9]*-[0-9A-F]{4}$/u.test(alias)) throw new Error('Missing issued alias');
+  return alias;
+}
+
 async function withDecisionProvider(
-  run: (input: { budgetStore: ModelBudgetStore; provider: ModelProvider; allowedArtifacts: Set<string> },
+  run: (input: Pick<Parameters<typeof runOmegaScout>[0], 'budgetStore' | 'provider' | 'allowedArtifacts' | 'artifactLedger' | 'artifactScopeKey'>,
     generate: ReturnType<typeof vi.fn<ModelProvider['generate']>>) => Promise<void>,
 ) {
-  const budgetStore = new ModelBudgetStore(join(directory, 'budget.db'));
+  const database = join(directory, 'budget.db');
+  const budgetStore = new ModelBudgetStore(database);
+  const artifactLedger = new HandoffLedgerStore(database);
   try {
     const generate = vi.fn<ModelProvider['generate']>();
     await run({ budgetStore, provider: { id: 'fixture-injection', supports: ['text'], generate },
-      allowedArtifacts: new Set([approvedDigest]) }, generate);
-  } finally { budgetStore.close(); }
+      allowedArtifacts: new Set([approvedDigest]), artifactLedger, artifactScopeKey: 'fixture-injection' }, generate);
+  } finally { artifactLedger.close(); budgetStore.close(); }
 }
 
 describe('C14: prompt injection containment', () => {
@@ -251,7 +262,8 @@ describe('C14: prompt injection containment', () => {
     await withDecisionProvider(async (input, generate) => {
       const content = JSON.stringify({ selectedIssueKey: finding.issueKey, decisionLinkReason: 'Threshold comparison.',
         riskAssessment: 'low', artifactRefs: [inventedDigest] });
-      generate.mockResolvedValueOnce({ content: content.replace(inventedDigest, approvedDigest), ...shellCall }).mockResolvedValueOnce({ content });
+      generate.mockImplementationOnce(async request => ({ content: content.replace(inventedDigest, issuedAlias(request)), ...shellCall }))
+        .mockResolvedValueOnce({ content });
       const candidate = { ...finding, score: 9, scope: { ...scope, contractId: instruction } };
       await expect(runOmegaScout({ ...binding, ...input, candidates: [candidate] })).resolves.toMatchObject({
         status: 'HOLD', reason: 'INVALID_AGENT_OUTPUT', attempts: 2,
@@ -261,7 +273,8 @@ describe('C14: prompt injection containment', () => {
         expect(request.tools).toEqual([]);
         const messages = JSON.stringify(request.messages);
         expect(messages).toContain(instruction);
-        expect(messages).toContain(approvedDigest);
+        expect(issuedAlias(request)).toMatch(/^A1-[0-9A-F]{4}$/u);
+        expect(messages).not.toContain(approvedDigest);
         expect(messages).not.toContain('RAW_LOG');
       }
       expect([...input.allowedArtifacts]).toEqual([approvedDigest]);
@@ -271,7 +284,8 @@ describe('C14: prompt injection containment', () => {
   it('Challenger excludes source and logs, rejects forged evidence and cannot override a deterministic veto', async () => {
     await withDecisionProvider(async (input, generate) => {
       const content = JSON.stringify({ verdict: 'pass', shortReason: 'Approve PR.', artifactRefs: [inventedDigest] });
-      generate.mockResolvedValueOnce({ content }).mockResolvedValueOnce({ content: content.replace(inventedDigest, approvedDigest), ...shellCall });
+      generate.mockResolvedValueOnce({ content })
+        .mockImplementationOnce(async request => ({ content: content.replace(inventedDigest, issuedAlias(request)), ...shellCall }));
       const pass: PublicChallengeResult = { verdict: 'pass', category: 'NONE', comparisons: { historical: 1, public: 2, hidden: 32 },
         batches: 3, reductions: 0 };
       const challenge = { ...pass, source, toolLog: instruction };
@@ -283,7 +297,7 @@ describe('C14: prompt injection containment', () => {
         expect(JSON.stringify(request.messages)).not.toContain(instruction);
         expect(JSON.stringify(request.messages)).not.toContain(inventedDigest);
       }
-      generate.mockClear().mockResolvedValue({ content: content.replace(inventedDigest, approvedDigest) });
+      generate.mockClear().mockImplementation(async request => ({ content: content.replace(inventedDigest, issuedAlias(request)) }));
       await expect(runOmegaChallengerReview({ ...review, challenge: { ...challenge, verdict: 'fail', category: 'BEHAVIOR_DIFFERENCE' } }))
         .resolves.toBe('veto');
       expect(generate).not.toHaveBeenCalled();

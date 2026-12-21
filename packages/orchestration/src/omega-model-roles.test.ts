@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -5,13 +6,15 @@ import type { ModelProvider, ModelRequest } from '@future-agi/omega-core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PublicChallengeResult } from '../../challenger/src/index.js';
 import { ModelBudgetStore, type ModelBudgetOptions } from './budget-store.js';
+import { decisionArtifactScope } from './decision-artifacts.js';
+import { HandoffLedgerStore } from './handoff-ledger-store.js';
 import { runOmegaChallengerPlan, runOmegaChallengerReview, runOmegaScout } from './omega-model-roles.js';
 import { getRoleDigest, ROLE_POLICY_VERSION } from './role-instructions.js';
 import type { Candidate } from './scout.js';
 
 const artifact = 'a'.repeat(64);
 const unobserved = 'b'.repeat(64);
-const binding = { shiftId: 'shift', caseId: 'case', revision: 'rev-1' };
+const binding = { shiftId: 'shift', caseId: 'case', revision: 'rev-1', artifactScopeKey: 'fixture-decision' };
 const allowedArtifacts = new Set([artifact]);
 const candidate: Candidate = { issueKey: 'issue-1', filePath: 'src/rule.ts', symbol: 'price', rule: 'typescript:S1234',
   score: 9, start: 10, end: 55, baselineSha: 'c'.repeat(40), sourceHash: 'd'.repeat(64), message: 'RAW_SONAR_MESSAGE_DO_NOT_SEND',
@@ -22,7 +25,14 @@ const publicPass: PublicChallengeResult = { verdict: 'pass', category: 'NONE', c
 const scoutDecision = { selectedIssueKey: candidate.issueKey, decisionLinkReason: 'The rule obscures the public price boundary.',
   riskAssessment: 'low', artifactRefs: [artifact] };
 const planDecision = { selectedGenerators: ['boundary'], focusAreas: ['equality'], shortReason: 'Check the exact threshold.', artifactRefs: [artifact] };
-const reviewDecision = { verdict: 'pass', shortReason: 'No discrepancy in the observed comparisons.', artifactRefs: [artifact] };
+const candidateDigest = 'e'.repeat(64);
+const scoutScope = decisionArtifactScope(binding, 'scout');
+const token = ({ caseId, role, scopeKey }: typeof scoutScope, index = 1) =>
+  `A${index}-${createHash('sha256').update(`${caseId}\0${role}\0${scopeKey}`).digest('hex').slice(0, 4).toUpperCase()}`;
+const scoutReply = { ...scoutDecision, artifactRefs: [token(scoutScope)] };
+const planReply = { ...planDecision, artifactRefs: [token(decisionArtifactScope(binding, 'challenger-plan'))] };
+const reviewReply = { verdict: 'pass', shortReason: 'No discrepancy in the observed comparisons.',
+  artifactRefs: [token(decisionArtifactScope(binding, 'challenger-review', candidateDigest))] };
 
 function reply(value: unknown) { return { content: JSON.stringify(value) }; }
 function mockProvider() {
@@ -32,7 +42,7 @@ function mockProvider() {
 }
 
 let directory: string;
-let stores: Set<ModelBudgetStore>;
+let stores: Set<ModelBudgetStore | HandoffLedgerStore>;
 beforeEach(() => { directory = mkdtempSync(join(tmpdir(), 'local-fixture-omega-decisions-')); stores = new Set(); });
 afterEach(() => {
   try { for (const store of stores) store.close(); }
@@ -41,9 +51,12 @@ afterEach(() => {
 function setup(options?: ModelBudgetOptions) {
   const path = join(directory, 'model-budget.db');
   const budgetStore = new ModelBudgetStore(path, options);
+  const artifactLedger = new HandoffLedgerStore(path);
   stores.add(budgetStore);
+  stores.add(artifactLedger);
   const { provider, generate } = mockProvider();
-  return { path, budgetStore, generate, input: { ...binding, allowedArtifacts, budgetStore, provider } };
+  return { path, budgetStore, generate, input: { ...binding, allowedArtifacts, budgetStore, provider,
+    artifactLedger } };
 }
 function kinds(store: ModelBudgetStore): unknown[] {
   return store['db'].prepare('SELECT kind FROM m55_budget_requests ORDER BY seq').all().map(row => row['kind']);
@@ -54,7 +67,7 @@ function prompt(request: ModelRequest): string {
 
 const planInputs = { symbol: 'price', rule: 'typescript:S1234', publicContract: 'Price changes at the threshold.',
   historySummary: 'A public regression previously covered equality.', allowedGenerators: ['boundary', 'neighbor'] };
-const reviewInputs = { candidateDigest: 'e'.repeat(64), challenge: publicPass };
+const reviewInputs = { candidateDigest, challenge: publicPass };
 
 describe('model-backed Scout via Omega', () => {
   it('selects a supplied candidate and persists a reservation made before the only provider call', async () => {
@@ -65,12 +78,12 @@ describe('model-backed Scout via Omega', () => {
       expect(request.tools).toEqual([]);
       const text = prompt(request);
       for (const value of [candidate.issueKey, candidate.filePath, candidate.symbol, candidate.rule,
-        candidate.scope.contractId, candidate.scope.decisionId, artifact]) expect(text).toContain(value);
-      for (const value of [candidate.message, candidate.baselineSha, candidate.sourceHash, candidate.scope.testPath]) expect(text).not.toContain(value);
+        candidate.scope.contractId, candidate.scope.decisionId, token(scoutScope), 'Ranked inventory evidence']) expect(text).toContain(value);
+      for (const value of [candidate.message, candidate.baselineSha, candidate.sourceHash, candidate.scope.testPath, artifact]) expect(text).not.toContain(value);
       expect(text).toContain('one short sentence, strictly under 160 characters');
-      expect(text).toContain('verbatim, character-for-character, from allowedArtifacts');
+      expect(text).toContain('verbatim from allowedArtifacts');
       expect(text).toContain('"observedAtMs":42');
-      return reply(scoutDecision);
+      return reply(scoutReply);
     });
     await expect(runOmegaScout({ ...input, candidates: [candidate], modelId: 'registry-alias', now: () => 42 })).resolves.toEqual({
       status: 'SELECTED', selected: candidate, decision: scoutDecision, roleDigest: getRoleDigest('Scout'), attempts: 1, modelId: 'registry-alias',
@@ -87,7 +100,7 @@ describe('model-backed Scout via Omega', () => {
 
   it('makes precisely one schema-guided retry without replaying invalid output', async () => {
     const { input, generate, budgetStore } = setup();
-    generate.mockResolvedValueOnce({ content: 'UNTRUSTED_INVALID_RESPONSE' }).mockResolvedValueOnce(reply(scoutDecision));
+    generate.mockResolvedValueOnce({ content: 'UNTRUSTED_INVALID_RESPONSE' }).mockResolvedValueOnce(reply(scoutReply));
     await expect(runOmegaScout({ ...input, candidates: [candidate] })).resolves.toMatchObject({ status: 'SELECTED', attempts: 2 });
     expect(generate).toHaveBeenCalledTimes(2);
     const correction = prompt(generate.mock.calls[1]![0]);
@@ -103,39 +116,37 @@ describe('model-backed Scout via Omega', () => {
     const reason = 'PRIVATE_REASON_'.repeat(20);
     const badRef = 'UNTRUSTED_ARTIFACT_TEXT';
     const unknownKey = 'UNTRUSTED_FIELD_NAME';
-    generate.mockResolvedValueOnce(reply({ ...scoutDecision, decisionLinkReason: reason, artifactRefs: [badRef],
+    generate.mockResolvedValueOnce(reply({ ...scoutReply, decisionLinkReason: reason, artifactRefs: [badRef],
       [unknownKey]: 'UNTRUSTED_FIELD_CONTENT' }));
     generate.mockImplementationOnce(async request => {
       expect(kinds(budgetStore)).toEqual(['omega', 'schema_retry']);
       expect(budgetStore.getSnapshot('shift')).toMatchObject({ byRole: { Scout: 2 }, omegaRequests: 2, totalLocalRequests: 2 });
       const correction = prompt(request);
-      expect(correction).toContain('- artifactRefs.0: invalid_format (copy exact 64-hex string from allowedArtifacts)\n' +
+      expect(correction).toContain('- artifactRefs.0: invalid_format (copy an exact alias from allowedArtifacts)\n' +
         '- decisionLinkReason: too_big (max 240 chars)\n- response: unrecognized_keys');
       for (const untrusted of [reason, badRef, unknownKey, 'UNTRUSTED_FIELD_CONTENT']) expect(correction).not.toContain(untrusted);
-      return reply(scoutDecision);
+      return reply(scoutReply);
     });
     await expect(runOmegaScout({ ...input, candidates: [candidate] })).resolves.toMatchObject({ status: 'SELECTED', attempts: 2 });
     expect(generate).toHaveBeenCalledTimes(2);
   });
 
-  it('reports candidate and artifact membership failures without exposing the proposed values', async () => {
+  it('checks candidate membership after alias resolution without exposing the proposed key', async () => {
     const { input, generate } = setup();
     const unapprovedKey = 'UNTRUSTED_UNKNOWN_CANDIDATE';
-    generate.mockResolvedValueOnce(reply({ ...scoutDecision, selectedIssueKey: unapprovedKey, artifactRefs: [unobserved] }));
-    generate.mockResolvedValueOnce(reply(scoutDecision));
+    generate.mockResolvedValueOnce(reply({ ...scoutReply, selectedIssueKey: unapprovedKey }));
+    generate.mockResolvedValueOnce(reply(scoutReply));
     await expect(runOmegaScout({ ...input, candidates: [candidate] })).resolves.toMatchObject({ status: 'SELECTED', attempts: 2 });
     const correction = prompt(generate.mock.calls[1]![0]);
-    expect(correction).toContain('artifactRefs.0: not_in_allowed_artifacts');
     expect(correction).toContain('selectedIssueKey: not_in_candidates');
     expect(correction).not.toContain(unapprovedKey);
-    expect(correction).not.toContain(unobserved);
   });
 
   it.each([
     ['persistent malformed JSON', 'not JSON'],
-    ['hallucinated issue key', JSON.stringify({ ...scoutDecision, selectedIssueKey: 'not-a-candidate' })],
-    ['unknown artifact reference', JSON.stringify({ ...scoutDecision, artifactRefs: [unobserved] })],
-    ['attempted allowlist override', JSON.stringify({ ...scoutDecision, allowedArtifacts: [unobserved] })],
+    ['hallucinated issue key', JSON.stringify({ ...scoutReply, selectedIssueKey: 'not-a-candidate' })],
+    ['unknown artifact reference', JSON.stringify({ ...scoutReply, artifactRefs: [unobserved] })],
+    ['attempted allowlist override', JSON.stringify({ ...scoutReply, allowedArtifacts: [unobserved] })],
     ['empty reply', ''],
   ])('holds on %s after one correction', async (_label, content) => {
     const { input, generate, budgetStore } = setup();
@@ -145,6 +156,47 @@ describe('model-backed Scout via Omega', () => {
     });
     expect(generate).toHaveBeenCalledTimes(2);
     expect(kinds(budgetStore)).toEqual(['omega', 'schema_retry']);
+  });
+
+  it.each([
+    ['unknown ordinal', [token(scoutScope, 99)]], ['wrong prefix', ['B1']], ['lowercase', [token(scoutScope).toLowerCase()]],
+    ['whitespace', [` ${token(scoutScope)} `]], ['fuzzy ordinal', [token(scoutScope).replace('A1', 'A01')]],
+    ['duplicate', [token(scoutScope), token(scoutScope)]], ['raw allowed digest', [artifact]], ['arbitrary', ['NOT_AN_ALIAS']],
+  ])('denies %s aliases after one bounded correction', async (_label, artifactRefs) => {
+    const { input, generate, budgetStore } = setup();
+    generate.mockResolvedValue(reply({ ...scoutReply, artifactRefs }));
+    await expect(runOmegaScout({ ...input, candidates: [candidate] })).resolves.toMatchObject({
+      status: 'HOLD', reason: 'INVALID_AGENT_OUTPUT', attempts: 2,
+    });
+    expect(kinds(budgetStore)).toEqual(['omega', 'schema_retry']);
+    const correction = prompt(generate.mock.calls[1]![0]);
+    expect(correction).toContain(`Valid artifact aliases: ${token(scoutScope)}`);
+    for (const ref of artifactRefs) if (ref !== token(scoutScope)) {
+      expect(correction).not.toContain(JSON.stringify(ref));
+    }
+  });
+
+  it('reloads the exact scope after close, without authorizing removed digests or numbering new ones', async () => {
+    const { input, path, generate } = setup();
+    const retained = 'f'.repeat(64);
+    generate.mockResolvedValueOnce(reply(scoutReply));
+    await expect(runOmegaScout({ ...input, candidates: [candidate], allowedArtifacts: new Set([retained, artifact]) }))
+      .resolves.toMatchObject({ status: 'SELECTED', decision: { artifactRefs: [artifact] } });
+    stores.delete(input.artifactLedger);
+    input.artifactLedger.close();
+
+    const artifactLedger = new HandoffLedgerStore(path);
+    stores.add(artifactLedger);
+    generate.mockResolvedValueOnce(reply(scoutReply)).mockResolvedValueOnce(reply({ ...scoutReply, artifactRefs: [token(scoutScope, 2)] }));
+    await expect(runOmegaScout({ ...input, artifactLedger, candidates: [candidate], allowedArtifacts: new Set([retained, unobserved]) }))
+      .resolves.toMatchObject({ status: 'SELECTED', attempts: 2, decision: { artifactRefs: [retained] } });
+    const correction = prompt(generate.mock.calls[2]![0]);
+    expect(correction).toContain('artifactRefs.0: not_in_allowed_artifacts');
+    expect(correction).toContain(`Valid artifact aliases: ${token(scoutScope, 2)}`);
+    expect(correction).not.toContain(token(scoutScope));
+    expect(artifactLedger.listArtifactAliases(scoutScope)).toEqual([
+      { alias: token(scoutScope), digest: artifact }, { alias: token(scoutScope, 2), digest: retained },
+    ]);
   });
 
   it.each([0, 1])('holds on budget exhaustion with %i Scout slot(s), never dispatching an unreserved retry', async slots => {
@@ -178,8 +230,8 @@ describe('Omega decision boundaries', () => {
 
   it('rejects model-side handoff and tool calls even when the visible JSON is valid', async () => {
     const { input, generate, budgetStore } = setup();
-    generate.mockResolvedValueOnce({ ...reply(scoutDecision), handoff: { toAgentId: 'fixer', reason: 'not an authorized handoff' } })
-      .mockResolvedValueOnce({ ...reply(scoutDecision), toolCalls: [{ id: 'call', name: 'shell', arguments: {} }] });
+    generate.mockResolvedValueOnce({ ...reply(scoutReply), handoff: { toAgentId: 'fixer', reason: 'not an authorized handoff' } })
+      .mockResolvedValueOnce({ ...reply(scoutReply), toolCalls: [{ id: 'call', name: 'shell', arguments: {} }] });
     await expect(runOmegaScout({ ...input, candidates: [candidate] })).resolves.toMatchObject({
       status: 'HOLD', reason: 'INVALID_AGENT_OUTPUT', attempts: 2,
     });
@@ -199,10 +251,10 @@ describe('isolated model-backed Challenger via Omega', () => {
   it.each([
     ['unapproved generator', { selectedGenerators: ['UNTRUSTED_GENERATOR_ID'] }, 'selectedGenerators: not_in_allowed_generators'],
     ['duplicate generator', { selectedGenerators: ['boundary', 'boundary'] }, 'selectedGenerators: duplicate_values'],
-    ['unobserved artifact', { artifactRefs: [unobserved] }, 'artifactRefs.0: not_in_allowed_artifacts'],
+    ['unobserved artifact', { artifactRefs: ['A99-9ABC'] }, 'artifactRefs.0: unknown_alias'],
   ] as const)('corrects a plan with an %s once using independently allowed references', async (_label, invalid, violation) => {
     const { input, generate, budgetStore } = setup();
-    generate.mockResolvedValueOnce(reply({ ...planDecision, ...invalid })).mockResolvedValueOnce(reply(planDecision));
+    generate.mockResolvedValueOnce(reply({ ...planReply, ...invalid })).mockResolvedValueOnce(reply(planReply));
     await expect(runOmegaChallengerPlan({ ...input, ...planInputs })).resolves.toEqual({ status: 'PLANNED', decision: planDecision,
       roleDigest: getRoleDigest('Challenger'), modelId: 'fixture-omega', attempts: 2 });
     expect(generate).toHaveBeenCalledTimes(2);
@@ -211,24 +263,40 @@ describe('isolated model-backed Challenger via Omega', () => {
     expect(correction).toContain(violation);
     expect(correction).not.toContain('UNTRUSTED_GENERATOR_ID');
     expect(correction).toContain('"allowedGenerators":["boundary","neighbor"]');
-    expect(correction).toContain(artifact);
-    expect(correction).not.toContain(unobserved);
+    expect(correction).toContain(`Valid artifact aliases: ${planReply.artifactRefs[0]}`);
+    for (const withheld of [artifact, unobserved, 'A99-9ABC']) expect(correction).not.toContain(withheld);
     expect(kinds(budgetStore)).toEqual(['omega', 'schema_retry']);
     expect(budgetStore.getSnapshot('shift')).toMatchObject({ byRole: { Challenger: 2, Scout: 0 } });
   });
 
   it.each([1, 2])('holds a persistently invalid plan when there are %i model slots', async slots => {
     const { input, generate, budgetStore } = setup({ roleCaps: { Challenger: slots } });
-    generate.mockResolvedValue(reply({ ...planDecision, focusAreas: Array.from({ length: 9 }, () => 'extra') }));
+    generate.mockResolvedValue(reply({ ...planReply, focusAreas: Array.from({ length: 9 }, () => 'extra') }));
     await expect(runOmegaChallengerPlan({ ...input, ...planInputs })).resolves.toEqual({ status: 'HOLD',
       reason: slots === 1 ? 'BUDGET_EXHAUSTED' : 'INVALID_AGENT_OUTPUT', roleDigest: getRoleDigest('Challenger'), attempts: slots });
     expect(generate).toHaveBeenCalledTimes(slots);
     expect(budgetStore.getSnapshot('shift').byRole.Challenger).toBe(slots);
   });
 
+  it.each(['cross-case', 'cross-role', 'stale planning scope', 'superseded candidate'] as const)(
+    'rejects a %s token for review even when its digest is currently allowed', async variant => {
+      const { input, generate } = setup();
+      const otherScope = variant === 'cross-case' ? decisionArtifactScope({ ...binding, caseId: 'other' }, 'challenger-review', candidateDigest)
+        : variant === 'cross-role' ? scoutScope : variant === 'stale planning scope' ? decisionArtifactScope(binding, 'challenger-plan')
+          : decisionArtifactScope(binding, 'challenger-review', 'f'.repeat(64));
+      const [foreign] = input.artifactLedger.bindArtifactAliases(otherScope, [artifact]);
+      generate.mockResolvedValue(reply({ ...reviewReply, artifactRefs: [foreign!.alias] }));
+      await expect(runOmegaChallengerReview({ ...input, ...reviewInputs })).resolves.toBe('insufficient');
+      expect(generate).toHaveBeenCalledTimes(2);
+      const correction = prompt(generate.mock.calls[1]![0]);
+      expect(correction).toContain('artifactRefs.0: unknown_alias');
+      expect(correction).not.toContain(foreign!.alias);
+    },
+  );
+
   it('lets a model veto a deterministic pass', async () => {
     const { input, generate, budgetStore } = setup();
-    generate.mockResolvedValueOnce(reply({ ...reviewDecision, verdict: 'veto', shortReason: 'The comparison coverage is inadequate.' }));
+    generate.mockResolvedValueOnce(reply({ ...reviewReply, verdict: 'veto', shortReason: 'The comparison coverage is inadequate.' }));
     await expect(runOmegaChallengerReview({ ...input, ...reviewInputs })).resolves.toBe('veto');
     expect(generate).toHaveBeenCalledTimes(1);
     expect(budgetStore.getSnapshot('shift').byRole.Challenger).toBe(1);
@@ -238,7 +306,7 @@ describe('isolated model-backed Challenger via Omega', () => {
     ['fail', 'BEHAVIOR_DIFFERENCE', 'veto'], ['insufficient', 'EVIDENCE_INSUFFICIENT', 'insufficient'],
   ] as const)('does not invoke a would-be passing model for deterministic %s', async (verdict, category, expected) => {
     const { input, generate, budgetStore } = setup();
-    generate.mockResolvedValue(reply(reviewDecision));
+    generate.mockResolvedValue(reply(reviewReply));
     await expect(runOmegaChallengerReview({ ...input, ...reviewInputs, challenge: { ...publicPass, verdict, category } }))
       .resolves.toBe(expected);
     expect(generate).not.toHaveBeenCalled();
@@ -251,7 +319,7 @@ describe('isolated model-backed Challenger via Omega', () => {
   ] as const)('fails closed on %s', async (_label, slots, effect, calls) => {
     const { input, generate, budgetStore } = setup({ roleCaps: { Challenger: slots } });
     if (effect === 'error') generate.mockRejectedValue(new DOMException('Provider timed out', 'TimeoutError'));
-    else generate.mockResolvedValue(reply({ ...reviewDecision, artifactRefs: [unobserved] }));
+    else generate.mockResolvedValue(reply({ ...reviewReply, artifactRefs: [unobserved] }));
     await expect(runOmegaChallengerReview({ ...input, ...reviewInputs })).resolves.toBe('insufficient');
     expect(generate).toHaveBeenCalledTimes(calls);
     expect(budgetStore.getSnapshot('shift').byRole.Challenger).toBe(calls);
@@ -267,7 +335,7 @@ describe('isolated model-backed Challenger via Omega', () => {
 
   it('only admits a validated model pass after a deterministic pass, including on the bounded correction', async () => {
     const { input, generate, budgetStore } = setup();
-    generate.mockResolvedValueOnce(reply({ ...reviewDecision, publish: true })).mockResolvedValueOnce(reply(reviewDecision));
+    generate.mockResolvedValueOnce(reply({ ...reviewReply, publish: true })).mockResolvedValueOnce(reply(reviewReply));
     await expect(runOmegaChallengerReview({ ...input, ...reviewInputs })).resolves.toBe('pass');
     expect(kinds(budgetStore)).toEqual(['omega', 'schema_retry']);
   });
@@ -278,7 +346,7 @@ describe('isolated model-backed Challenger via Omega', () => {
     const challenge = { ...publicPass, ...unexpected, comparisons: { ...publicPass.comparisons, sealedInputs: ['PRIVATE_HOLDOUT'] } };
     const plan = { ...input, ...planInputs, ...unexpected, history: ['PRIVATE_CONVERSATION'] };
     const review = { ...input, ...reviewInputs, challenge, ...unexpected };
-    generate.mockResolvedValueOnce(reply(planDecision)).mockResolvedValueOnce(reply(reviewDecision));
+    generate.mockResolvedValueOnce(reply(planReply)).mockResolvedValueOnce(reply(reviewReply));
     await expect(runOmegaChallengerPlan(plan)).resolves.toMatchObject({ status: 'PLANNED' });
     await expect(runOmegaChallengerReview(review)).resolves.toBe('pass');
     const [planning, reviewing] = generate.mock.calls.map(([request]) => request);
@@ -289,6 +357,7 @@ describe('isolated model-backed Challenger via Omega', () => {
       expect(request.messages.map(message => message.role)).toEqual(['system', 'user']);
     }
     expect(prompt(reviewing!)).not.toContain(planInputs.publicContract);
+    expect(prompt(reviewing!)).not.toContain(candidateDigest);
     expect(prompt(reviewing!)).toContain('"comparisons":{"historical":1,"public":2,"hidden":32}');
   });
 });

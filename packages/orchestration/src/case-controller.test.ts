@@ -121,12 +121,23 @@ async function fixture(scenario: Scenario = {}) {
   const generate = vi.fn<ModelProvider['generate']>(async request => {
     const prompt = request.messages.map(item => typeof item.content === 'string' ? item.content : JSON.stringify(item.content)).join('\n');
     prompts.push(prompt);
-    const evidence = JSON.parse(prompt.slice(prompt.lastIndexOf('Evidence: ') + 'Evidence: '.length)) as { allowedArtifacts: string[] };
+    const evidence = JSON.parse(prompt.slice(prompt.lastIndexOf('Evidence: ') + 'Evidence: '.length)) as {
+      allowedArtifacts: string[]; artifactLabels: Record<string, string> };
     const ledger = new HandoffLedgerStore(dbPath);
-    try { expect(evidence.allowedArtifacts).toEqual([...ledger.listAllowedArtifacts(identity.caseId, identity.revision)]); }
-    finally { ledger.close(); }
-    expect(evidence.allowedArtifacts).not.toContain(staleArtifact);
-    expect(evidence.allowedArtifacts).not.toContain(unregistered);
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const aliases = db.prepare('SELECT role, digest FROM m6_artifact_aliases WHERE case_id = ? AND alias = ?');
+      const rows = evidence.allowedArtifacts.map(alias => aliases.get(identity.caseId, alias));
+      expect(rows.map(row => row?.['digest'])).toEqual([...ledger.listAllowedArtifacts(identity.caseId, identity.revision)]);
+      expect(rows.every(row => row?.['role'] === ('candidates' in evidence ? 'Scout' : 'Challenger'))).toBe(true);
+      expect(Object.keys(evidence.artifactLabels)).toEqual(evidence.allowedArtifacts);
+      const tag = evidence.allowedArtifacts[0]?.split('-')[1];
+      expect(tag).toMatch(/^[0-9A-F]{4}$/u);
+      expect(evidence.allowedArtifacts).toEqual(rows.map((_, index) => `A${index + 1}-${tag}`));
+    } finally { db.close(); ledger.close(); }
+    expect(prompt).not.toContain(staleArtifact);
+    expect(prompt).not.toContain(unregistered);
+    expect(prompt).not.toMatch(/\b[a-f0-9]{64}\b/u);
     const artifactRefs = [evidence.allowedArtifacts[0]!];
     let output: object;
     if ('candidates' in evidence) {
@@ -139,6 +150,7 @@ async function fixture(scenario: Scenario = {}) {
         shortReason: 'Check nearby values', artifactRefs };
     } else {
       events.push('Challenger review');
+      expect(Object.values(evidence.artifactLabels)).toContain('Candidate under review');
       output = { verdict: scenario.veto ? 'veto' : 'pass', shortReason: 'Review of the comparison counts', artifactRefs };
     }
     return { content: JSON.stringify(output) };
@@ -246,6 +258,12 @@ function storedHandoffs(options: CaseControllerOptions) {
   try { return store.listHandoffs(options.caseId, options.revision); } finally { store.close(); }
 }
 
+function storedAliases(dbPath: string) {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try { return db.prepare('SELECT * FROM m6_artifact_aliases ORDER BY alias').all(); }
+  finally { db.close(); }
+}
+
 function reported(report: CaseOutcomeReport, state: string, reason?: string) {
   expect(report.finalState, JSON.stringify(report)).toBe(state);
   if (reason) expect(report.reason).toBe(reason);
@@ -267,6 +285,10 @@ it('composes all eight roles with independent artifact intake, budgets and real 
       omegaRequests: 4, tirionSessions: 2, tirionRequests: 2, totalLocalRequests: 6 } });
   expect(Object.keys(result.roleDigests)).toHaveLength(8);
   expect(result.handoffs).toEqual(storedHandoffs(f.options));
+  const canonical = /^[a-f0-9]{64}$/u;
+  expect(result.handoffs.flatMap(entry => entry.envelope.artifactDigests).every(value => canonical.test(value))).toBe(true);
+  expect(result.scoutDecision).toMatchObject({ decision: { artifactRefs: [expect.stringMatching(canonical)] } });
+  expect(result.challengerPlan).toMatchObject({ decision: { artifactRefs: [expect.stringMatching(canonical)] } });
   expect(result.handoffs.map(({ envelope }) => [envelope.sender, envelope.receiver, envelope.requestedAction])).toEqual([
     ['Scout', 'Historian', 'REVIEW_HISTORY'], ['Historian', 'Prover', 'FREEZE_GAP'], ['Prover', 'Challenger', 'SEAL_PLAN'],
     ['Challenger', 'Net Builder', 'ADD_TESTS'], ['Net Builder', 'Prover', 'VERIFY_TESTS'], ['Prover', 'Fixer', 'REFACTOR_SOURCE'],
@@ -433,9 +455,12 @@ it('resumes an interrupted Gatekeeper stage without rerunning completed local ro
   const budgets = new ModelBudgetStore(f.options.dbPath, f.options.budget);
   const charged = budgets.getSnapshot(identity.shiftId);
   budgets.close();
+  const aliases = storedAliases(f.options.dbPath);
+  expect(new Set(aliases.map(row => row['scope_key'])).size).toBe(3);
   const result = await resumeCaseController(f.options);
   reported(result, 'READY_FOR_REVIEW');
   expect(result.budgetSnapshot).toEqual(charged);
+  expect(storedAliases(f.options.dbPath)).toEqual(aliases);
   expect([f.state.pushes, f.state.creates, f.state.publications]).toEqual([1, 1, 1]);
   expect(f.generate).toHaveBeenCalledTimes(3);
   expect(f.netBuilder).toHaveBeenCalledOnce();

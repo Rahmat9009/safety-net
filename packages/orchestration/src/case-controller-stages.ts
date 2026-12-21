@@ -58,8 +58,9 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
     ledger.recordArtifact({ caseId, revision, producerRole, kind, digest });
     return digest;
   };
-  const model = () => ({ ...identity, ...options.model, budgetStore: budget, allowedArtifacts: allowed() });
   const job = (step: string) => `${binding}:${step}`;
+  const model = (step: string) => ({ ...identity, ...options.model, budgetStore: budget, allowedArtifacts: allowed(),
+    artifactLedger: ledger, artifactScopeKey: job(step) });
 
   function handoff(state: CaseState, sender: Handoff['sender'], receiver: AgentRole, requestedAction: string,
     artifactDigests: readonly string[], step = requestedAction, allowAfterDeadline = false) {
@@ -124,7 +125,8 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
       return;
     }
     if (now() >= deadline && !await activities.getRecord(job('scout-decision'))) { setState(progress, 'HELD', 'DEADLINE_EXPIRED'); return; }
-    const result = await decide<OmegaScoutResult>('scout-decision', () => runOmegaScout({ ...model(), candidates: ranking.candidates, now }),
+    const step = 'scout-decision';
+    const result = await decide<OmegaScoutResult>(step, () => runOmegaScout({ ...model(step), candidates: ranking.candidates, now }),
       { status: 'HOLD', reason: 'INVALID_AGENT_OUTPUT', roleDigest: getRoleDigest('Scout'), attempts: 0 });
     if (result.status === 'HOLD') { progress.scoutDecision = result; setState(progress, 'HELD', result.reason); return; }
     const { selected, ...decision } = result;
@@ -160,7 +162,7 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
       ...(target ? { publicationTarget: { repo: target.repo, project: target.project } } : {}), worker: writer('Net Builder', 1),
       coordination: { key: binding, recordArtifact: register, handoff: receiveNetEvidence },
       challenge: async (candidate, observedHistory) => {
-        const plan = await decide<OmegaChallengerPlanResult>(planStep, () => runOmegaChallengerPlan({ ...model(), allowedGenerators,
+        const plan = await decide<OmegaChallengerPlanResult>(planStep, () => runOmegaChallengerPlan({ ...model(planStep), allowedGenerators,
           symbol: candidate.symbol, rule: candidate.rule, publicContract: debtSurgeons.publicContract,
           historySummary: `${observedHistory.status}; ${observedHistory.publicExamples?.length ?? 0} supported public examples.` }), planHold);
         if (plan.status === 'HOLD') return undefined;
@@ -223,8 +225,9 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
       } },
       reviewer: ({ candidateDigest, challenge }) => {
         register('Challenger', 'differential-summary', sealedDigest([candidateDigest, challenge]));
-        // Only the executed comparison and candidate digest enter the fresh model context; no Fixer transcript.
-        return decide(`challenger-review:${candidateDigest}`, () => runOmegaChallengerReview({ ...model(), candidateDigest, challenge }), 'insufficient');
+        // Scope the review to this exact candidate; no Fixer transcript enters its model context.
+        const step = `challenger-review:${candidateDigest}`;
+        return decide(step, () => runOmegaChallengerReview({ ...model(step), candidateDigest, challenge }), 'insufficient');
       },
     });
     progress.debtSurgeons = debt;

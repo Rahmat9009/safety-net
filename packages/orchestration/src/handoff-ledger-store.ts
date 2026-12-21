@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { AgentRoleSchema, CaseStateSchema } from '@safety-net/domain';
 import { z } from 'zod';
-import { canonicalSerialize } from '../../challenger/src/plan.js';
+import { canonicalSerialize, sha256Hex } from '../../challenger/src/plan.js';
 import { artifactDigestSchema, HandoffSchema, resolveAllowedArtifacts, validateHandoff, type HandoffContext } from './handoff.js';
 import { secureJournalFile } from './journal-sqlite-file.js';
 
@@ -10,6 +10,12 @@ const artifact = z.strictObject({ caseId: id, revision: id, kind: id, digest: ar
 const handoff = z.strictObject({ envelope: HandoffSchema, state: CaseStateSchema, senderRoleDigest: artifactDigestSchema,
   recordedAtMs: z.int().nonnegative() });
 const handoffKey = z.object({ envelope: z.object({ jobKey: id }) });
+const scopePart = id.refine(value => !value.includes('\0'));
+const aliasScope = z.strictObject({ caseId: scopePart, role: z.enum(['Scout', 'Challenger']), scopeKey: scopePart });
+export const artifactAliasSchema = z.string().max(32).regex(/^A[1-9][0-9]*-[0-9A-F]{4}$/u);
+const aliasEntry = z.strictObject({ alias: artifactAliasSchema, digest: artifactDigestSchema });
+export type ArtifactAliasScope = z.infer<typeof aliasScope>;
+export type ArtifactAlias = Readonly<z.infer<typeof aliasEntry>>;
 export type RecordedArtifact = z.infer<typeof artifact>;
 export type RecordedHandoff = z.infer<typeof handoff>;
 /** For intake, supply the controller's observed binding. For a previously validated envelope, only the ledger checks are repeated. */
@@ -36,6 +42,31 @@ export class HandoffLedgerStore {
           seq INTEGER PRIMARY KEY, job_key TEXT NOT NULL UNIQUE, case_id TEXT NOT NULL, revision TEXT NOT NULL, payload TEXT NOT NULL
         ) STRICT;
         CREATE INDEX IF NOT EXISTS m55_handoff_receipts_case ON m55_handoff_receipts(case_id, revision, seq);
+        CREATE TABLE IF NOT EXISTS m6_artifact_alias_scopes (
+          case_id TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('Scout', 'Challenger')), scope_key TEXT NOT NULL,
+          tag TEXT NOT NULL UNIQUE CHECK (length(tag) = 4 AND tag NOT GLOB '*[^0-9A-F]*'),
+          PRIMARY KEY (case_id, role, scope_key)
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS m6_artifact_aliases (
+          case_id TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('Scout', 'Challenger')), scope_key TEXT NOT NULL,
+          alias TEXT NOT NULL CHECK (length(alias) BETWEEN 1 AND 32),
+          digest TEXT NOT NULL CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'),
+          PRIMARY KEY (case_id, role, scope_key, alias),
+          UNIQUE (alias), UNIQUE (case_id, role, scope_key, digest),
+          FOREIGN KEY (case_id, role, scope_key) REFERENCES m6_artifact_alias_scopes(case_id, role, scope_key)
+        ) STRICT;
+        CREATE TRIGGER IF NOT EXISTS m6_artifact_aliases_no_replace BEFORE INSERT ON m6_artifact_aliases
+          WHEN EXISTS (SELECT 1 FROM m6_artifact_aliases WHERE alias = NEW.alias OR
+            (case_id = NEW.case_id AND role = NEW.role AND scope_key = NEW.scope_key AND digest = NEW.digest))
+          BEGIN SELECT RAISE(ABORT, 'ARTIFACT_ALIAS_CONFLICT'); END;
+        CREATE TRIGGER IF NOT EXISTS m6_artifact_aliases_no_update BEFORE UPDATE ON m6_artifact_aliases
+          BEGIN SELECT RAISE(ABORT, 'ARTIFACT_ALIAS_CONFLICT'); END;
+        CREATE TRIGGER IF NOT EXISTS m6_artifact_aliases_no_delete BEFORE DELETE ON m6_artifact_aliases
+          BEGIN SELECT RAISE(ABORT, 'ARTIFACT_ALIAS_CONFLICT'); END;
+        CREATE TRIGGER IF NOT EXISTS m6_artifact_alias_scopes_no_update BEFORE UPDATE ON m6_artifact_alias_scopes
+          BEGIN SELECT RAISE(ABORT, 'ARTIFACT_ALIAS_CONFLICT'); END;
+        CREATE TRIGGER IF NOT EXISTS m6_artifact_alias_scopes_no_delete BEFORE DELETE ON m6_artifact_alias_scopes
+          BEGIN SELECT RAISE(ABORT, 'ARTIFACT_ALIAS_CONFLICT'); END;
       `));
     } catch (error) { this.db.close(); throw error; }
   }
@@ -53,6 +84,44 @@ export class HandoffLedgerStore {
     const rows = this.db.prepare(`SELECT digest FROM m55_handoff_artifacts
       WHERE case_id = ? AND revision = ? ORDER BY digest`).all(id.parse(caseId), id.parse(revision));
     return resolveAllowedArtifacts(rows.map(row => artifactDigestSchema.parse(row['digest'])));
+  }
+
+  listArtifactAliases(scope: ArtifactAliasScope): readonly ArtifactAlias[] {
+    const { caseId, role, scopeKey } = aliasScope.parse(scope);
+    const rows = this.db.prepare(`SELECT alias, digest FROM m6_artifact_aliases
+      WHERE case_id = ? AND role = ? AND scope_key = ?`).all(caseId, role, scopeKey);
+    return Object.freeze(rows.map(row => Object.freeze(aliasEntry.parse(row))).sort((a, b) => a.digest.localeCompare(b.digest)));
+  }
+
+  /** Atomically binds a whole scope. Exact replays may read it; changed or partial bindings cannot extend it. */
+  bindArtifactAliases(scope: ArtifactAliasScope, digests: Iterable<string>): readonly ArtifactAlias[] {
+    const binding = aliasScope.parse(scope);
+    const proposed = [...resolveAllowedArtifacts(digests)].sort((a, b) => a.localeCompare(b));
+    return this.write(() => {
+      const existing = this.listArtifactAliases(binding);
+      if (existing.length > 0) {
+        if (existing.length !== proposed.length || existing.some(({ digest }, index) => digest !== proposed[index])) {
+          throw new Error('ARTIFACT_ALIAS_CONFLICT');
+        }
+        return existing;
+      }
+      const { caseId, role, scopeKey } = binding;
+      const tag = this.allocateAliasTag(binding);
+      this.db.prepare('INSERT INTO m6_artifact_alias_scopes (case_id, role, scope_key, tag) VALUES (?, ?, ?, ?)').run(caseId, role, scopeKey, tag);
+      const insert = this.db.prepare('INSERT INTO m6_artifact_aliases (case_id, role, scope_key, alias, digest) VALUES (?, ?, ?, ?, ?)');
+      for (const [index, digest] of proposed.entries()) insert.run(caseId, role, scopeKey, `A${index + 1}-${tag}`, digest);
+      return this.listArtifactAliases(binding);
+    });
+  }
+
+  private allocateAliasTag({ caseId, role, scopeKey }: ArtifactAliasScope): string {
+    const hash = sha256Hex(`${caseId}\0${role}\0${scopeKey}`).toUpperCase();
+    const occupied = this.db.prepare('SELECT 1 FROM m6_artifact_alias_scopes WHERE tag = ?');
+    for (let offset = 0; offset < hash.length; offset += 4) {
+      const tag = hash.slice(offset, offset + 4);
+      if (!occupied.get(tag)) return tag;
+    }
+    throw new Error('ARTIFACT_ALIAS_TAG_EXHAUSTED');
   }
 
   /** Stores a validated receipt, or returns the original receipt on exact replay. */
