@@ -1,0 +1,256 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { ModelProvider, ModelRequest } from '@future-agi/omega-core';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { PublicChallengeResult } from '../../challenger/src/index.js';
+import { ModelBudgetStore, type ModelBudgetOptions } from './budget-store.js';
+import { runOmegaChallengerPlan, runOmegaChallengerReview, runOmegaScout } from './omega-model-roles.js';
+import { getRoleDigest, ROLE_POLICY_VERSION } from './role-instructions.js';
+import type { Candidate } from './scout.js';
+
+const artifact = 'a'.repeat(64);
+const unobserved = 'b'.repeat(64);
+const binding = { shiftId: 'shift', caseId: 'case', revision: 'rev-1' };
+const allowedArtifacts = new Set([artifact]);
+const candidate: Candidate = { issueKey: 'issue-1', filePath: 'src/rule.ts', symbol: 'price', rule: 'typescript:S1234',
+  score: 9, start: 10, end: 55, baselineSha: 'c'.repeat(40), sourceHash: 'd'.repeat(64), message: 'RAW_SONAR_MESSAGE_DO_NOT_SEND',
+  scope: { testPath: 'src/rule.test.ts', contractId: 'public-contract', decisionId: 'decision-boundary', baselineMs: 30,
+    directPublicContract: true, clearDecisionLink: true, isolatedTest: true, fastRunner: true, singleSmallEdit: true, exclusions: [] } };
+const publicPass: PublicChallengeResult = { verdict: 'pass', category: 'NONE', comparisons: { historical: 1, public: 2, hidden: 32 },
+  batches: 3, reductions: 0 };
+const scoutDecision = { selectedIssueKey: candidate.issueKey, decisionLinkReason: 'The rule obscures the public price boundary.',
+  riskAssessment: 'low', artifactRefs: [artifact] };
+const planDecision = { selectedGenerators: ['boundary'], focusAreas: ['equality'], shortReason: 'Check the exact threshold.', artifactRefs: [artifact] };
+const reviewDecision = { verdict: 'pass', shortReason: 'No discrepancy in the observed comparisons.', artifactRefs: [artifact] };
+
+function reply(value: unknown) { return { content: JSON.stringify(value) }; }
+function mockProvider() {
+  const generate = vi.fn<ModelProvider['generate']>();
+  const provider: ModelProvider = { id: 'fixture-omega', supports: ['text'], generate };
+  return { provider, generate };
+}
+
+let directory: string;
+let stores: Set<ModelBudgetStore>;
+beforeEach(() => { directory = mkdtempSync(join(tmpdir(), 'local-fixture-omega-decisions-')); stores = new Set(); });
+afterEach(() => {
+  try { for (const store of stores) store.close(); }
+  finally { rmSync(directory, { recursive: true, force: true }); }
+});
+function setup(options?: ModelBudgetOptions) {
+  const path = join(directory, 'model-budget.db');
+  const budgetStore = new ModelBudgetStore(path, options);
+  stores.add(budgetStore);
+  const { provider, generate } = mockProvider();
+  return { path, budgetStore, generate, input: { ...binding, allowedArtifacts, budgetStore, provider } };
+}
+function kinds(store: ModelBudgetStore): unknown[] {
+  return store['db'].prepare('SELECT kind FROM m55_budget_requests ORDER BY seq').all().map(row => row['kind']);
+}
+function prompt(request: ModelRequest): string {
+  return request.messages.map(value => typeof value.content === 'string' ? value.content : JSON.stringify(value.content)).join('\n');
+}
+
+const planInputs = { symbol: 'price', rule: 'typescript:S1234', publicContract: 'Price changes at the threshold.',
+  historySummary: 'A public regression previously covered equality.', allowedGenerators: ['boundary', 'neighbor'] };
+const reviewInputs = { candidateDigest: 'e'.repeat(64), challenge: publicPass };
+
+describe('model-backed Scout via Omega', () => {
+  it('selects a supplied candidate and persists a reservation made before the only provider call', async () => {
+    const { input, generate, budgetStore, path } = setup();
+    generate.mockImplementationOnce(async request => {
+      expect(budgetStore.getSnapshot('shift')).toMatchObject({ byRole: { Scout: 1 }, omegaRequests: 1, totalLocalRequests: 1 });
+      expect(request.agent).toMatchObject({ id: 'scout', version: ROLE_POLICY_VERSION, model: 'registry-alias' });
+      expect(request.tools).toEqual([]);
+      const text = prompt(request);
+      for (const value of [candidate.issueKey, candidate.filePath, candidate.symbol, candidate.rule,
+        candidate.scope.contractId, candidate.scope.decisionId, artifact]) expect(text).toContain(value);
+      for (const value of [candidate.message, candidate.baselineSha, candidate.sourceHash, candidate.scope.testPath]) expect(text).not.toContain(value);
+      expect(text).toContain('"observedAtMs":42');
+      return reply(scoutDecision);
+    });
+    await expect(runOmegaScout({ ...input, candidates: [candidate], modelId: 'registry-alias', now: () => 42 })).resolves.toEqual({
+      status: 'SELECTED', selected: candidate, decision: scoutDecision, roleDigest: getRoleDigest('Scout'), attempts: 1, modelId: 'registry-alias',
+    });
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(budgetStore['db'].prepare('SELECT provider FROM m55_budget_requests').get()).toEqual({ provider: input.provider.id });
+    stores.delete(budgetStore);
+    budgetStore.close();
+    const reopened = new ModelBudgetStore(path);
+    stores.add(reopened);
+    expect(reopened.getSnapshot('shift')).toMatchObject({ byRole: { Scout: 1 }, totalLocalRequests: 1 });
+    expect(kinds(reopened)).toEqual(['omega']);
+  });
+
+  it('makes precisely one schema-guided retry without replaying invalid output', async () => {
+    const { input, generate, budgetStore } = setup();
+    generate.mockResolvedValueOnce({ content: 'UNTRUSTED_INVALID_RESPONSE' }).mockResolvedValueOnce(reply(scoutDecision));
+    await expect(runOmegaScout({ ...input, candidates: [candidate] })).resolves.toMatchObject({ status: 'SELECTED', attempts: 2 });
+    expect(generate).toHaveBeenCalledTimes(2);
+    const correction = prompt(generate.mock.calls[1]![0]);
+    expect(correction).toContain('Schema correction');
+    expect(correction).toContain('selectedIssueKey');
+    expect(correction).not.toContain('UNTRUSTED_INVALID_RESPONSE');
+    expect(budgetStore.getSnapshot('shift')).toMatchObject({ byRole: { Scout: 2 }, omegaRequests: 2, totalLocalRequests: 2 });
+    expect(kinds(budgetStore)).toEqual(['omega', 'schema_retry']);
+  });
+
+  it.each([
+    ['persistent malformed JSON', 'not JSON'],
+    ['hallucinated issue key', JSON.stringify({ ...scoutDecision, selectedIssueKey: 'not-a-candidate' })],
+    ['unknown artifact reference', JSON.stringify({ ...scoutDecision, artifactRefs: [unobserved] })],
+    ['attempted allowlist override', JSON.stringify({ ...scoutDecision, allowedArtifacts: [unobserved] })],
+    ['empty reply', ''],
+  ])('holds on %s after one correction', async (_label, content) => {
+    const { input, generate, budgetStore } = setup();
+    generate.mockResolvedValue({ content });
+    await expect(runOmegaScout({ ...input, candidates: [candidate] })).resolves.toEqual({
+      status: 'HOLD', reason: 'INVALID_AGENT_OUTPUT', roleDigest: getRoleDigest('Scout'), attempts: 2,
+    });
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(kinds(budgetStore)).toEqual(['omega', 'schema_retry']);
+  });
+
+  it.each([0, 1])('holds on budget exhaustion with %i Scout slot(s), never dispatching an unreserved retry', async slots => {
+    const { input, generate, budgetStore } = setup({ roleCaps: { Scout: slots } });
+    generate.mockResolvedValue({ content: 'not JSON' });
+    await expect(runOmegaScout({ ...input, candidates: [candidate] })).resolves.toEqual({
+      status: 'HOLD', reason: 'BUDGET_EXHAUSTED', roleDigest: getRoleDigest('Scout'), attempts: slots,
+    });
+    expect(generate).toHaveBeenCalledTimes(slots);
+    expect(kinds(budgetStore)).toEqual(slots === 0 ? [] : ['omega']);
+  });
+
+  it('does not dispatch when the independently supplied allowlist is empty or malformed', async () => {
+    const { input, generate } = setup();
+    for (const allowed of [new Set<string>(), new Set(['not-a-digest'])]) {
+      await expect(runOmegaScout({ ...input, allowedArtifacts: allowed, candidates: [candidate] }))
+        .resolves.toMatchObject({ status: 'HOLD', reason: 'INVALID_AGENT_OUTPUT', attempts: 0 });
+    }
+    expect(generate).not.toHaveBeenCalled();
+  });
+});
+
+describe('Omega decision boundaries', () => {
+  it('refuses a known paid provider before dispatch', async () => {
+    const { input, generate, budgetStore } = setup();
+    const provider: ModelProvider = { ...input.provider, billing: 'paid' };
+    await expect(runOmegaScout({ ...input, provider, candidates: [candidate] })).resolves.toMatchObject({ status: 'HOLD', attempts: 0 });
+    expect(generate).not.toHaveBeenCalled();
+    expect(kinds(budgetStore)).toEqual([]);
+  });
+
+  it('rejects model-side handoff and tool calls even when the visible JSON is valid', async () => {
+    const { input, generate, budgetStore } = setup();
+    generate.mockResolvedValueOnce({ ...reply(scoutDecision), handoff: { toAgentId: 'fixer', reason: 'not an authorized handoff' } })
+      .mockResolvedValueOnce({ ...reply(scoutDecision), toolCalls: [{ id: 'call', name: 'shell', arguments: {} }] });
+    await expect(runOmegaScout({ ...input, candidates: [candidate] })).resolves.toMatchObject({
+      status: 'HOLD', reason: 'INVALID_AGENT_OUTPUT', attempts: 2,
+    });
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(kinds(budgetStore)).toEqual(['omega', 'schema_retry']);
+  });
+
+  it('refuses non-scalar candidate evidence rather than serializing extra runtime data', async () => {
+    const { input, generate } = setup();
+    const badCandidate = { ...candidate, rule: { privateLog: 'RAW_REPORT' } } as unknown as Candidate;
+    await expect(runOmegaScout({ ...input, candidates: [badCandidate] })).resolves.toMatchObject({ status: 'HOLD', attempts: 0 });
+    expect(generate).not.toHaveBeenCalled();
+  });
+});
+
+describe('isolated model-backed Challenger via Omega', () => {
+  it.each([
+    ['unapproved generator', { selectedGenerators: ['unknown'] }],
+    ['unobserved artifact', { artifactRefs: [unobserved] }],
+  ])('corrects a plan with an %s once using independently allowed references', async (_label, invalid) => {
+    const { input, generate, budgetStore } = setup();
+    generate.mockResolvedValueOnce(reply({ ...planDecision, ...invalid })).mockResolvedValueOnce(reply(planDecision));
+    await expect(runOmegaChallengerPlan({ ...input, ...planInputs })).resolves.toEqual({ status: 'PLANNED', decision: planDecision,
+      roleDigest: getRoleDigest('Challenger'), modelId: 'fixture-omega', attempts: 2 });
+    expect(generate).toHaveBeenCalledTimes(2);
+    const correction = prompt(generate.mock.calls[1]![0]);
+    expect(correction).toContain('Schema correction');
+    expect(correction).toContain('"allowedGenerators":["boundary","neighbor"]');
+    expect(correction).toContain(artifact);
+    expect(correction).not.toContain(unobserved);
+    expect(kinds(budgetStore)).toEqual(['omega', 'schema_retry']);
+    expect(budgetStore.getSnapshot('shift')).toMatchObject({ byRole: { Challenger: 2, Scout: 0 } });
+  });
+
+  it.each([1, 2])('holds a persistently invalid plan when there are %i model slots', async slots => {
+    const { input, generate, budgetStore } = setup({ roleCaps: { Challenger: slots } });
+    generate.mockResolvedValue(reply({ ...planDecision, focusAreas: Array.from({ length: 9 }, () => 'extra') }));
+    await expect(runOmegaChallengerPlan({ ...input, ...planInputs })).resolves.toEqual({ status: 'HOLD',
+      reason: slots === 1 ? 'BUDGET_EXHAUSTED' : 'INVALID_AGENT_OUTPUT', roleDigest: getRoleDigest('Challenger'), attempts: slots });
+    expect(generate).toHaveBeenCalledTimes(slots);
+    expect(budgetStore.getSnapshot('shift').byRole.Challenger).toBe(slots);
+  });
+
+  it('lets a model veto a deterministic pass', async () => {
+    const { input, generate, budgetStore } = setup();
+    generate.mockResolvedValueOnce(reply({ ...reviewDecision, verdict: 'veto', shortReason: 'The comparison coverage is inadequate.' }));
+    await expect(runOmegaChallengerReview({ ...input, ...reviewInputs })).resolves.toBe('veto');
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(budgetStore.getSnapshot('shift').byRole.Challenger).toBe(1);
+  });
+
+  it.each([
+    ['fail', 'BEHAVIOR_DIFFERENCE', 'veto'], ['insufficient', 'EVIDENCE_INSUFFICIENT', 'insufficient'],
+  ] as const)('does not invoke a would-be passing model for deterministic %s', async (verdict, category, expected) => {
+    const { input, generate, budgetStore } = setup();
+    generate.mockResolvedValue(reply(reviewDecision));
+    await expect(runOmegaChallengerReview({ ...input, ...reviewInputs, challenge: { ...publicPass, verdict, category } }))
+      .resolves.toBe(expected);
+    expect(generate).not.toHaveBeenCalled();
+    expect(budgetStore.getSnapshot('shift').totalLocalRequests).toBe(0);
+  });
+
+  it.each([
+    ['provider failure', 2, 'error', 1], ['persistent invalid output', 2, 'invalid', 2],
+    ['no initial budget', 0, 'invalid', 0], ['no retry budget', 1, 'invalid', 1],
+  ] as const)('fails closed on %s', async (_label, slots, effect, calls) => {
+    const { input, generate, budgetStore } = setup({ roleCaps: { Challenger: slots } });
+    if (effect === 'error') generate.mockRejectedValue(new DOMException('Provider timed out', 'TimeoutError'));
+    else generate.mockResolvedValue(reply({ ...reviewDecision, artifactRefs: [unobserved] }));
+    await expect(runOmegaChallengerReview({ ...input, ...reviewInputs })).resolves.toBe('insufficient');
+    expect(generate).toHaveBeenCalledTimes(calls);
+    expect(budgetStore.getSnapshot('shift').byRole.Challenger).toBe(calls);
+  });
+
+  it('does not fall back on a bad model alias or dispatch an invalid deterministic summary', async () => {
+    const { input, generate } = setup();
+    await expect(runOmegaChallengerReview({ ...input, ...reviewInputs, modelId: 'safety-net-deterministic-only' })).resolves.toBe('insufficient');
+    const malformed = { ...publicPass, comparisons: { ...publicPass.comparisons, hidden: -1 } };
+    await expect(runOmegaChallengerReview({ ...input, ...reviewInputs, challenge: malformed })).resolves.toBe('insufficient');
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it('only admits a validated model pass after a deterministic pass, including on the bounded correction', async () => {
+    const { input, generate, budgetStore } = setup();
+    generate.mockResolvedValueOnce(reply({ ...reviewDecision, publish: true })).mockResolvedValueOnce(reply(reviewDecision));
+    await expect(runOmegaChallengerReview({ ...input, ...reviewInputs })).resolves.toBe('pass');
+    expect(kinds(budgetStore)).toEqual(['omega', 'schema_retry']);
+  });
+
+  it('uses separate, tool-free contexts and never forwards Fixer rationale, diff prose, workspace or hidden inputs', async () => {
+    const { input, generate } = setup();
+    const unexpected = { fixerRationale: 'PRIVATE_FIXER_RATIONALE', sourceDiff: 'PRIVATE_DIFF_PROSE', privateWorkspace: 'PRIVATE_ROOT' };
+    const challenge = { ...publicPass, ...unexpected, comparisons: { ...publicPass.comparisons, sealedInputs: ['PRIVATE_HOLDOUT'] } };
+    const plan = { ...input, ...planInputs, ...unexpected, history: ['PRIVATE_CONVERSATION'] };
+    const review = { ...input, ...reviewInputs, challenge, ...unexpected };
+    generate.mockResolvedValueOnce(reply(planDecision)).mockResolvedValueOnce(reply(reviewDecision));
+    await expect(runOmegaChallengerPlan(plan)).resolves.toMatchObject({ status: 'PLANNED' });
+    await expect(runOmegaChallengerReview(review)).resolves.toBe('pass');
+    const [planning, reviewing] = generate.mock.calls.map(([request]) => request);
+    for (const request of [planning!, reviewing!]) {
+      expect(request.agent).toMatchObject({ id: 'challenger', version: ROLE_POLICY_VERSION });
+      expect(request.tools).toEqual([]);
+      expect(JSON.stringify(request)).not.toContain('PRIVATE_');
+      expect(request.messages.map(message => message.role)).toEqual(['system', 'user']);
+    }
+    expect(prompt(reviewing!)).not.toContain(planInputs.publicContract);
+    expect(prompt(reviewing!)).toContain('"comparisons":{"historical":1,"public":2,"hidden":32}');
+  });
+});
