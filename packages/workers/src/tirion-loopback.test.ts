@@ -522,7 +522,7 @@ function answerChat(response: ServerResponse, request: NativeChat, call?: Native
 function scriptedEdit(path: string, search: string, replace: string) {
   const script: NativeToolCall[] = [
     { function: { name: 'read_slice', arguments: { path } } },
-    { function: { name: 'apply_patch', arguments: { operations: [{ kind: 'search_replace', path, search, replace }] } } },
+    { function: { name: 'apply_patch', arguments: { operations: [{ kind: 'search_replace', path, search, replace }], expected_sha256: null } } },
   ];
   const sent: string[] = [];
   const toolResults: string[] = [];
@@ -619,7 +619,10 @@ describe('loopback driver with Node child processes', () => {
         }
         expect(readFileSync(join(staging, 'passwd'), 'utf8')).toContain(':/sandbox/home:/bin/false\n');
         const instructions = readFileSync(join(staging, 'instructions'), 'utf8');
-        expect(instructions).toMatch(/read_slice first.*apply_patch.*search_replace/s);
+        const patchArgs = JSON.stringify({ operations: [{ kind: 'search_replace', path: lockedPath === sourcePath ? testPath : sourcePath,
+          search: '<exact existing lines>', replace: '<replacement lines>' }], expected_sha256: null });
+        expect(instructions).toContain(`Read the file with read_slice first. Then call apply_patch with ${patchArgs} and omit then_run. ` +
+          'Only stop after apply_patch succeeds with a non-empty edit.');
         expect(instructions).not.toContain('write_file');
         expect(opts.stdio).toEqual(['pipe', 'pipe', 'pipe']);
         const child = spawnChild(process.execPath, ['--input-type=commonjs', '-e', script], opts);
@@ -744,6 +747,23 @@ describe('loopback driver with Node child processes', () => {
   it('rejects a successful child that left the target unchanged', async () => {
     await withNodeDriver(nodeEdit(testPath, original, testRequest.prompt), async driver => {
       await expect(runScopedTestEdit(testRequest, checkUnchanged(driver, files))).rejects.toThrow('EMPTY_DIFF');
+    });
+  });
+
+  it('attaches only bounded redacted stderr to an EMPTY_DIFF error', async () => {
+    const script = nodeEdit(testPath, original, testRequest.prompt, `
+      process.stderr.write('patch left unchanged at ' + process.cwd() + '\\n');
+      process.stderr.write('Authorization: Bearer private-fixture-value\\n');
+      process.stderr.write('request sk-fixture-token failed\\n');
+      process.stderr.write('x\\n'.repeat(16 * 1024) + 'truncated-sentinel');`);
+    await withNodeDriver(script, async driver => {
+      const error = await runScopedTestEdit(testRequest, checkUnchanged(driver, files)).catch((error: unknown) => error);
+      expect(error).toMatchObject({ message: 'EMPTY_DIFF', cause: { stderr: expect.any(String) } });
+      const { stderr } = (error as { cause: { stderr: string } }).cause;
+      expect(stderr).toContain('patch left unchanged at [path]');
+      expect(stderr).toContain('request [redacted credential] failed');
+      expect(stderr).not.toMatch(/safety-net-staged-|private-fixture-value|sk-fixture-token|truncated-sentinel/);
+      expect(Buffer.byteLength(stderr)).toBeLessThanOrEqual(16 * 1024);
     });
   });
 

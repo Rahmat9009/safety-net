@@ -150,7 +150,7 @@ async function stageEdit<T>(invocation: WorkerInvocation, tree: Tree,
     const after = await checkedSnapshot(staged);
     verifyTree(before, after, testPath);
     const target = after.get(testPath)!;
-    if (baseline.hash === target.hash) throw new Error('EMPTY_DIFF');
+    if (baseline.hash === target.hash) throw diagnosticError('EMPTY_DIFF', exit.stderr ?? '');
     // Fail here, not after writeback in workspace.verify(), if the edit is not valid UTF-8.
     new TextDecoder('utf-8', { fatal: true }).decode(target.bytes!);
     verifyTree(tree, await checkedSnapshot(root));
@@ -291,7 +291,7 @@ stream_idle_timeout_ms = 600000
 build = "loopback"
 `, { flag: 'wx', mode: 0o600 });
   await writeFile(instructions, `Edit only ${testPath} in /work. Available tools are ONLY read_slice and apply_patch; NEVER call shell or any other tool.\n` +
-    'Read the file with read_slice first. Then use apply_patch with a single search_replace operation, set expected_sha256 to null, and omit then_run. After the edit succeeds, stop immediately with a short reply.\n', { flag: 'wx', mode: 0o600 });
+    `Read the file with read_slice first. Then call apply_patch with {"operations":[{"kind":"search_replace","path":"${testPath}","search":"<exact existing lines>","replace":"<replacement lines>"}],"expected_sha256":null} and omit then_run. Only stop after apply_patch succeeds with a non-empty edit.\n`, { flag: 'wx', mode: 0o600 });
   checkAbort(options.signal);
   const bridge = await startOllamaBridge({ socketPath, target, model: options.model, timeoutMs });
   try {
