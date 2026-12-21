@@ -200,8 +200,12 @@ export async function runNetBuilders(options: NetBuildersOptions) {
       if (testDir !== candidate.filePath.split('/').slice(0, -1).join('/')) throw new Error('UNSUPPORTED_TEST_LOCATION');
       const publicModule = `./${candidate.filePath.split('/').at(-1)!.replace(/\.tsx?$/, '.js')}`;
       // Explicit public-field projection: no inventory message, hidden plan, seeds, private hashes or logs.
-      const prompt = JSON.stringify({ action: 'Append tests only; preserve original bytes', file: candidate.scope.testPath,
-        symbol: candidate.symbol, contract: candidate.scope.contractId, decision: candidate.scope.decisionId,
+      const prompt = JSON.stringify({ action: 'Append tests only; preserve original bytes. ' +
+        'First use read_slice to inspect the target test file. ' +
+        'Then use apply_patch with a single search_replace operation and expected_sha256: null. ' +
+        'Match only the exact tail of the file; replace it with the same bytes followed by the new test. ' +
+        'Do not use write_file, touch any other file, or call shell tools.',
+        file: candidate.scope.testPath, symbol: candidate.symbol, contract: candidate.scope.contractId, decision: candidate.scope.decisionId,
         sourceHash: candidate.sourceHash, examples: gap.faults.flatMap(item => item.witness ? [{
           input: item.witness.input, expected: item.witness.original }] : []).concat(record.history?.publicExamples ?? []) });
       const testReceiptKey = `${binding}:test-writer`;
