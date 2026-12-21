@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { createServer, request, type ClientRequest, type IncomingMessage, type ServerResponse } from 'node:http';
 import { validateOllamaModel, validateOllamaTarget } from '@safety-net/workers';
-import { BudgetExhaustedError, type ModelBudgetStore, type ReservationSettlement, type TirionSessionReservation } from './budget-store.js';
+import { BudgetExhaustedError, TIRION_METADATA_LIMIT, TIRION_REQUEST_LIMIT,
+  type ModelBudgetStore, type ReservationSettlement, type TirionSessionReservation } from './budget-store.js';
 
-export const TIRION_REQUEST_LIMIT = 8;
-export const TIRION_TOTAL_LOCAL_LIMIT = 108;
+export { TIRION_METADATA_LIMIT, TIRION_REQUEST_LIMIT, TIRION_TOTAL_LOCAL_LIMIT } from './budget-store.js';
 const defaultTarget = 'http://127.0.0.1:11434';
 const maxBytes = 8 * 1024 * 1024;
 
@@ -14,15 +14,23 @@ export interface BudgetedOllamaProxyOptions extends TirionSessionReservation {
   readonly provider?: string;
   readonly model?: string;
   readonly maxRequests?: number;
+  readonly maxMetadataRequests?: number;
   readonly timeoutMs?: number;
 }
 
-export interface OllamaProxyStats {
+interface RequestCounts {
   reserved: number;
   succeeded: number;
   /** All reserved requests that did not complete successfully, including uncertain outcomes. */
   failed: number;
   denied: number;
+}
+
+export interface OllamaProxyStats extends RequestCounts {
+  metadataReserved: number;
+  metadataSucceeded: number;
+  metadataFailed: number;
+  metadataDenied: number;
 }
 
 export function ollamaOrigin(target = defaultTarget): URL {
@@ -51,13 +59,15 @@ function requestBody(bytes: Buffer, pinnedModel?: string): Buffer | undefined {
 /** A single writer's budget boundary. The caller must reserve its session before opening the listener. */
 export async function createBudgetedOllamaProxy(options: BudgetedOllamaProxyOptions) {
   const { budgetStore, shiftId, caseId, role, sessionKey, upstreamUrl, provider = 'ollama', model,
-    maxRequests = TIRION_REQUEST_LIMIT, timeoutMs = 600_000 } = options;
+    maxRequests = TIRION_REQUEST_LIMIT, maxMetadataRequests = TIRION_METADATA_LIMIT, timeoutMs = 600_000 } = options;
   const target = ollamaOrigin(upstreamUrl);
   if (model !== undefined) validateOllamaModel(model);
   if (!Number.isSafeInteger(maxRequests) || maxRequests < 0 || maxRequests > TIRION_REQUEST_LIMIT ||
+      !Number.isSafeInteger(maxMetadataRequests) || maxMetadataRequests < 0 || maxMetadataRequests > TIRION_METADATA_LIMIT ||
       !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 900_000) throw new Error('INVALID_OLLAMA_PROXY_OPTIONS');
 
-  const counts: OllamaProxyStats = { reserved: 0, succeeded: 0, failed: 0, denied: 0 };
+  const inferenceCounts: RequestCounts = { reserved: 0, succeeded: 0, failed: 0, denied: 0 };
+  const metadataCounts: RequestCounts = { ...inferenceCounts };
   const pending = new Set<() => void>();
   let settlementError: unknown;
   let closing: Promise<void> | undefined;
@@ -67,6 +77,8 @@ export async function createBudgetedOllamaProxy(options: BudgetedOllamaProxyOpti
     const get = req.method === 'GET' && path === '/api/ps';
     const post = req.method === 'POST' && (path === '/api/show' || path === '/api/chat');
     if (!get && !post) { reply(res, 403, 'OLLAMA_ROUTE_DENIED'); return; }
+    const metadata = path !== '/api/chat';
+    const counts = metadata ? metadataCounts : inferenceCounts;
     let outgoing: ClientRequest | undefined;
     let incoming: IncomingMessage | undefined;
     let reservationId: string | undefined;
@@ -83,7 +95,7 @@ export async function createBudgetedOllamaProxy(options: BudgetedOllamaProxyOpti
       pending.delete(stop);
       if (reservationId !== undefined) {
         try { budgetStore.settleReservation(reservationId, { status, durationMs: Math.round(performance.now() - started) }); }
-        catch (error) { settlementError ??= error; return false; }
+        catch (error) { counts.failed++; settlementError ??= error; return false; }
         if (status === 'succeeded') counts.succeeded++;
         else counts.failed++;
       }
@@ -115,12 +127,15 @@ export async function createBudgetedOllamaProxy(options: BudgetedOllamaProxyOpti
       if (done) return;
       const body = post ? requestBody(Buffer.concat(chunks, received), model) : Buffer.alloc(0);
       if (!body) { abort(403, 'OLLAMA_MODEL_DENIED'); return; }
+      if (body.length > maxBytes) { abort(413, 'OLLAMA_REQUEST_TOO_LARGE'); return; }
       if (closing || settlementError !== undefined) { abort(503, 'OLLAMA_BUDGET_UNAVAILABLE'); return; }
-      if (counts.reserved >= maxRequests) { deny(); return; }
+      if (!metadata && counts.reserved >= maxRequests) { deny(); return; }
       const key = randomUUID();
+      const reservation = { shiftId, caseId, role, sessionKey, provider, reservationId: key };
       try {
-        if (!budgetStore.reserveTirionRequest({ shiftId, caseId, role, sessionKey, provider, reservationId: key },
-          { perSession: TIRION_REQUEST_LIMIT, totalLocal: TIRION_TOTAL_LOCAL_LIMIT })) {
+        const reserved = metadata ? budgetStore.reserveTirionMetadataRequest(reservation, maxMetadataRequests)
+          : budgetStore.reserveTirionRequest(reservation);
+        if (!reserved) {
           abort(503, 'OLLAMA_BUDGET_UNAVAILABLE'); return;
         }
       } catch (error) {
@@ -171,7 +186,8 @@ export async function createBudgetedOllamaProxy(options: BudgetedOllamaProxyOpti
   if (!address || typeof address === 'string') throw new Error('OLLAMA_PROXY_ADDRESS_UNAVAILABLE');
   return {
     baseUrl: `http://127.0.0.1:${address.port}`,
-    stats: (): OllamaProxyStats => ({ ...counts }),
+    stats: (): OllamaProxyStats => ({ ...inferenceCounts, metadataReserved: metadataCounts.reserved,
+      metadataSucceeded: metadataCounts.succeeded, metadataFailed: metadataCounts.failed, metadataDenied: metadataCounts.denied }),
     close: () => closing ??= new Promise<void>((resolve, reject) => {
       server.close(error => {
         if (error || settlementError !== undefined) reject(error ?? settlementError);

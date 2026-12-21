@@ -17,3 +17,4 @@ export * from './gatekeeper-store.js';
 export * from './gatekeeper-types.js';
 export * from './publication-controller.js';
 export * from './case-controller.js';
+export * from './shift-queue.js';

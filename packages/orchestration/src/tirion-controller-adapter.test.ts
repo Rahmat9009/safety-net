@@ -47,15 +47,16 @@ async function upstream(listener: RequestListener) {
   return `http://127.0.0.1:${address.port}`;
 }
 
-async function proxyFor(budgetStore: ModelBudgetStore, upstreamUrl: string, timeoutMs?: number) {
+async function proxyFor(budgetStore: ModelBudgetStore, upstreamUrl: string, options: { timeoutMs?: number; maxMetadataRequests?: number } = {}) {
   budgetStore.reserveTirionSession(session);
-  const proxy = await createBudgetedOllamaProxy({ ...session, budgetStore, upstreamUrl, model, ...(timeoutMs ? { timeoutMs } : {}) });
+  const proxy = await createBudgetedOllamaProxy({ ...session, budgetStore, upstreamUrl, model, ...options });
   cleanup.push(proxy.close);
   return proxy;
 }
 
-function settled(budget: ModelBudgetStore) {
-  return budget['db'].prepare('SELECT settlement FROM m55_budget_requests WHERE kind = ? ORDER BY seq').all('tirion')
+function settled(budget: ModelBudgetStore, kind: 'inference' | 'metadata' = 'inference') {
+  return budget['db'].prepare(kind === 'inference' ? "SELECT settlement FROM m55_budget_requests WHERE kind = 'tirion' ORDER BY seq"
+    : 'SELECT settlement FROM m6_budget_metadata ORDER BY rowid').all()
     .map(row => typeof row['settlement'] === 'string' ? JSON.parse(row['settlement']).status as string : null);
 }
 
@@ -74,7 +75,9 @@ describe('budgeted Ollama HTTP boundary', () => {
     const budgetStore = store();
     let calls = 0;
     const target = await upstream((req, res) => {
-      expect(budgetStore.getSnapshot('shift').tirionRequests).toBe(++calls);
+      const snapshot = budgetStore.getSnapshot('shift');
+      expect(snapshot.tirionRequests + snapshot.tirionMetadataRequests).toBe(++calls);
+      expect(snapshot.totalLocalRequests).toBe(req.url === '/api/chat' ? 1 : 0);
       expect(req.headers['authorization']).toBeUndefined();
       if (req.url === '/api/chat') {
         res.setHeader('content-type', 'application/x-ndjson');
@@ -89,28 +92,47 @@ describe('budgeted Ollama HTTP boundary', () => {
     expect(await (await chat(proxy.baseUrl)).text()).toBe('{"message":"first"}\n{"done":true}\n');
     expect((await fetch(`${proxy.baseUrl}/api/pull`, { method: 'POST', body: JSON.stringify({ model }) })).status).toBe(403);
     expect((await fetch(`${proxy.baseUrl}/api/chat`, { method: 'POST', body: '{"model":"unapproved"}' })).status).toBe(403);
-    expect(proxy.stats()).toEqual({ reserved: 3, succeeded: 3, failed: 0, denied: 0 });
-    expect(settled(budgetStore)).toEqual(['succeeded', 'succeeded', 'succeeded']);
+    expect((await fetch(`${proxy.baseUrl}/api/show`, { method: 'POST', body: '{"model":"unapproved"}' })).status).toBe(403);
+    expect((await fetch(`${proxy.baseUrl}/api/show`, { method: 'POST', body: ' '.repeat(8 * 1024 * 1024 + 1) })).status).toBe(413);
+    expect(proxy.stats()).toEqual({ reserved: 1, succeeded: 1, failed: 0, denied: 0,
+      metadataReserved: 2, metadataSucceeded: 2, metadataFailed: 0, metadataDenied: 0 });
+    expect(settled(budgetStore)).toEqual(['succeeded']);
+    expect(settled(budgetStore, 'metadata')).toEqual(['succeeded', 'succeeded']);
     expect(calls).toBe(3);
   });
 
-  it('opens at most eight requests under concurrent load and reopens with the persistent cap still exhausted', async () => {
+  it('keeps all eight inference slots after metadata overflow and retains both caps on reopen', async () => {
     const policy = { maxRequestsPerTirionSession: 12 };
-    const budgetStore = store(policy);
+    const budgetStore = new ModelBudgetStore(join(directory, 'budget.sqlite'), policy);
+    let closed = false;
+    cleanup.push(() => { if (!closed) budgetStore.close(); });
     let calls = 0;
     const target = await upstream((_req, res) => { calls++; res.end('{}'); });
-    const proxy = await proxyFor(budgetStore, target);
+    const options = { maxMetadataRequests: 2 };
+    const proxy = await proxyFor(budgetStore, target, options);
+    const probe = (baseUrl: string) => fetch(`${baseUrl}/api/ps`);
+    expect((await probe(proxy.baseUrl)).status).toBe(200);
+    expect((await fetch(`${proxy.baseUrl}/api/show`, { method: 'POST', body: JSON.stringify({ model }) })).status).toBe(200);
+    expect((await probe(proxy.baseUrl)).status).toBe(429);
     const responses = await Promise.all(Array.from({ length: 10 }, () => chat(proxy.baseUrl)));
-    expect(responses.map(result => result.status).sort()).toEqual([200, 200, 200, 200, 200, 200, 200, 200, 429, 429]);
+    expect(responses.map(result => result.status).sort((a, b) => a - b)).toEqual([200, 200, 200, 200, 200, 200, 200, 200, 429, 429]);
     for (const response of responses) {
       const body: unknown = await response.json();
       if (response.status === 429) expect(body).toEqual({ error: 'MODEL_BUDGET_EXHAUSTED' });
     }
-    expect(proxy.stats()).toEqual({ reserved: 8, succeeded: 8, failed: 0, denied: 2 });
+    expect(proxy.stats()).toEqual({ reserved: 8, succeeded: 8, failed: 0, denied: 2,
+      metadataReserved: 2, metadataSucceeded: 2, metadataFailed: 0, metadataDenied: 1 });
     await proxy.close();
-    const reopened = await proxyFor(store(policy), target);
+    budgetStore.close();
+    closed = true;
+    const reopenedStore = store(policy);
+    expect(reopenedStore.getSnapshot('shift')).toMatchObject({ tirionRequests: 8, totalLocalRequests: 8,
+      tirionMetadataRequests: 2, tirionMetadataRequestsBySession: { [session.sessionKey]: 2 } });
+    const reopened = await proxyFor(reopenedStore, target, options);
     expect((await chat(reopened.baseUrl)).status).toBe(429);
-    expect(calls).toBe(8);
+    expect((await probe(reopened.baseUrl)).status).toBe(429);
+    expect(reopened.stats()).toMatchObject({ reserved: 0, denied: 1, metadataReserved: 0, metadataDenied: 1 });
+    expect(calls).toBe(10);
   });
 
   it.each([108, 120])('denies the 109th shared request for a store ceiling of %i, even with session space', async totalLocalCeiling => {
@@ -121,12 +143,13 @@ describe('budgeted Ollama HTTP boundary', () => {
     const proxy = await proxyFor(budgetStore, await upstream(listen));
     expect((await chat(proxy.baseUrl)).status).toBe(200);
     expect((await chat(proxy.baseUrl)).status).toBe(429);
-    expect(listen).toHaveBeenCalledOnce();
-    expect(budgetStore.getSnapshot('shift')).toMatchObject({ totalLocalRequests: 108,
+    expect((await fetch(`${proxy.baseUrl}/api/ps`)).status).toBe(200);
+    expect(listen).toHaveBeenCalledTimes(2);
+    expect(budgetStore.getSnapshot('shift')).toMatchObject({ totalLocalRequests: 108, tirionMetadataRequests: 1,
       remaining: { totalLocalRequests: totalLocalCeiling - 108, tirionRequestsBySession: { 'attempt-1': 7 } } });
   });
 
-  it('settles non-2xx and uncertain timeout/abort outcomes without releasing charged capacity or following redirects', async () => {
+  it.each(['inference', 'metadata'] as const)('settles failed and uncertain %s without releasing capacity or following redirects', async kind => {
     const budgetStore = store();
     let calls = 0;
     const redirect = vi.fn<RequestListener>((_req, res) => res.end('{}'));
@@ -138,16 +161,23 @@ describe('budgeted Ollama HTTP boundary', () => {
       if (calls === 3) res.socket?.destroy();
       // The fourth request hangs until the proxy deadline.
     });
-    const proxy = await proxyFor(budgetStore, target, 1_000);
-    const request = () => fetch(`${proxy.baseUrl}/api/ps`);
+    const proxy = await proxyFor(budgetStore, target, { timeoutMs: 1_000, maxMetadataRequests: 4 });
+    const request = () => kind === 'metadata' ? fetch(`${proxy.baseUrl}/api/ps`) : chat(proxy.baseUrl);
     expect((await request()).status).toBe(302);
     expect((await request()).status).toBe(500);
     expect((await request()).status).toBe(502);
     expect((await request()).status).toBe(504);
     expect(redirect).not.toHaveBeenCalled();
-    expect(settled(budgetStore)).toEqual(['failed', 'failed', 'uncertain', 'uncertain']);
-    expect(proxy.stats()).toEqual({ reserved: 4, succeeded: 0, failed: 4, denied: 0 });
-    expect(budgetStore.getSnapshot('shift').remaining.tirionRequestsBySession[session.sessionKey]).toBe(4);
+    expect(settled(budgetStore, kind)).toEqual(['failed', 'failed', 'uncertain', 'uncertain']);
+    if (kind === 'metadata') {
+      expect((await request()).status).toBe(429);
+      expect(proxy.stats()).toEqual({ reserved: 0, succeeded: 0, failed: 0, denied: 0,
+        metadataReserved: 4, metadataSucceeded: 0, metadataFailed: 4, metadataDenied: 1 });
+    } else {
+      expect(proxy.stats()).toEqual({ reserved: 4, succeeded: 0, failed: 4, denied: 0,
+        metadataReserved: 0, metadataSucceeded: 0, metadataFailed: 0, metadataDenied: 0 });
+    }
+    expect(budgetStore.getSnapshot('shift').remaining.tirionRequestsBySession[session.sessionKey]).toBe(kind === 'metadata' ? 8 : 4);
   });
 });
 
@@ -304,17 +334,18 @@ describe('controller-side Tirion attempts', () => {
     const fixture = `
       const { request } = require('node:http');
       const { writeFileSync } = require('node:fs');
-      const call = () => new Promise((resolve, reject) => {
-        const remote = request({ socketPath: process.argv[1], method: 'GET', path: '/api/ps' }, response => {
+      const call = (path, body) => new Promise((resolve, reject) => {
+        const remote = request({ socketPath: process.argv[1], method: body ? 'POST' : 'GET', path }, response => {
           response.resume();
           response.on('end', () => resolve(response.statusCode));
         });
         remote.on('error', reject);
-        remote.end();
+        remote.end(body);
       });
       async function main() {
-        const statuses = [await call(), await call(), await call()];
-        if (statuses.join() !== '200,200,429') throw new Error('Unexpected statuses: ' + statuses.join());
+        const chat = () => call('/api/chat', JSON.stringify({ model: process.argv[5] }));
+        const statuses = [await call('/api/ps'), await chat(), await chat(), await chat()];
+        if (statuses.join() !== '200,200,200,429') throw new Error('Unexpected statuses: ' + statuses.join());
         writeFileSync(process.argv[2], process.argv[3]);
         process.stdout.write(process.argv[4]);
       }
@@ -324,15 +355,16 @@ describe('controller-side Tirion attempts', () => {
       expect(file).toBe('/usr/bin/bwrap');
       expect(argv[argv.indexOf('--max-model-requests') + 1]).toBe('8');
       const stagedRoot = String(spawnOptions.cwd);
-      return spawn(process.execPath, ['-e', fixture, socketPath, join(stagedRoot, invocation.testPath), newTest, workerExit.stdout],
+      return spawn(process.execPath, ['-e', fixture, socketPath, join(stagedRoot, invocation.testPath), newTest, workerExit.stdout, model],
         { stdio: ['pipe', 'pipe', 'inherit'] });
     };
     const driver = createControllerTirionDriver({ shiftId: options.shiftId, caseId: options.caseId, revision: options.revision,
       role: options.role, attemptId: options.attemptId, stateDir: options.stateDir, budgetStore: options.budgetStore,
       loopback: { executable, model, socketPath, ollamaUrl, spawn: spawnDouble } });
     expect(await driver(invocation)).toEqual(workerExit);
-    expect(receive).toHaveBeenCalledTimes(2);
+    expect(receive).toHaveBeenCalledTimes(3);
     expect(settled(options.budgetStore)).toEqual(['succeeded', 'succeeded']);
+    expect(settled(options.budgetStore, 'metadata')).toEqual(['succeeded']);
     expect(options.budgetStore.getSnapshot('shift').remaining.totalLocalRequests).toBe(0);
   });
 });

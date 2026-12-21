@@ -5,6 +5,10 @@ import { z } from 'zod';
 
 export { createBudgetedModelProvider, type BudgetedProviderContext } from './budgeted-model-provider.js';
 
+export const TIRION_REQUEST_LIMIT = 8;
+export const TIRION_TOTAL_LOCAL_LIMIT = 108;
+export const TIRION_METADATA_LIMIT = 16;
+
 const count = z.int().nonnegative();
 const id = z.string().min(1).max(160).refine(value =>
   value === value.trim() && !['\0', '\r', '\n'].some(character => value.includes(character)));
@@ -16,11 +20,11 @@ const optionsSchema = z.strictObject({
 export type ModelBudgetOptions = z.input<typeof optionsSchema>;
 type RoleCounts = Record<AgentRole, number>;
 const defaults = {
-  totalLocalCeiling: 108,
+  totalLocalCeiling: TIRION_TOTAL_LOCAL_LIMIT,
   omegaReasoningCeiling: 24,
   roleCaps: { Scout: 4, Historian: 3, 'Net Builder': 3, Prover: 3, Fixer: 3, Challenger: 6, Gatekeeper: 0, Reporter: 2 },
   maxTirionSessions: 6,
-  maxRequestsPerTirionSession: 8,
+  maxRequestsPerTirionSession: TIRION_REQUEST_LIMIT,
 };
 type Limits = typeof defaults;
 const limitsSchema = z.strictObject({
@@ -59,7 +63,7 @@ export type TirionSessionReservation = z.infer<typeof tirionSession>;
 export type TirionRequestReservation = z.infer<typeof tirionRequest>;
 export type ReservationSettlement = z.infer<typeof settlement>;
 type RequestBinding = Omit<ModelRequestReservation, 'kind'> & { kind: ModelRequestReservation['kind'] | 'tirion'; sessionKey: string | null };
-type BudgetLimit = 'role' | 'omega' | 'total_local' | 'tirion_sessions' | 'tirion_session_requests';
+type BudgetLimit = 'role' | 'omega' | 'total_local' | 'tirion_sessions' | 'tirion_session_requests' | 'tirion_metadata_requests';
 
 export class BudgetExhaustedError extends Error {
   constructor(public readonly limit: BudgetLimit) {
@@ -75,6 +79,8 @@ export interface ModelBudgetSnapshot {
   omegaRequests: number;
   tirionSessions: number;
   tirionRequests: number;
+  tirionMetadataRequests: number;
+  tirionMetadataRequestsBySession: Record<string, number>;
   tirionRequestsBySession: Record<string, number>;
   totalLocalRequests: number;
   remaining: {
@@ -106,6 +112,11 @@ const schema = `
   ) STRICT;
   CREATE INDEX IF NOT EXISTS m55_budget_requests_shift ON m55_budget_requests(shift_id, kind, role);
   CREATE INDEX IF NOT EXISTS m55_budget_requests_session ON m55_budget_requests(session_key);
+  CREATE TABLE IF NOT EXISTS m6_budget_metadata (
+    reservation_id TEXT PRIMARY KEY, session_key TEXT NOT NULL REFERENCES m55_budget_sessions(session_key),
+    provider TEXT NOT NULL, reserved_at_ms INTEGER NOT NULL, settlement TEXT, settled_at_ms INTEGER
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS m6_budget_metadata_session ON m6_budget_metadata(session_key);
 `;
 
 /** Reservations are charges, not refundable holds. Crash-ambiguous calls retain their slot. */
@@ -158,20 +169,47 @@ export class ModelBudgetStore {
 
   /** A host boundary may tighten, but never increase, the persisted allowances. */
   reserveTirionRequest(input: TirionRequestReservation, upperLimits?: { perSession: number; totalLocal: number }): boolean {
-    const perSession = Math.min(this.limits.maxRequestsPerTirionSession, count.parse(upperLimits?.perSession ?? this.limits.maxRequestsPerTirionSession));
-    const totalLocal = Math.min(this.limits.totalLocalCeiling, count.parse(upperLimits?.totalLocal ?? this.limits.totalLocalCeiling));
+    const perSession = Math.min(TIRION_REQUEST_LIMIT, this.limits.maxRequestsPerTirionSession,
+      count.parse(upperLimits?.perSession ?? TIRION_REQUEST_LIMIT));
+    const totalLocal = Math.min(TIRION_TOTAL_LOCAL_LIMIT, this.limits.totalLocalCeiling,
+      count.parse(upperLimits?.totalLocal ?? TIRION_TOTAL_LOCAL_LIMIT));
     return this.reserveRequest({ ...tirionRequest.parse(input), kind: 'tirion' }, perSession, totalLocal);
+  }
+
+  /** Metadata consumes a transport allowance, never a model request slot. */
+  reserveTirionMetadataRequest(input: TirionRequestReservation, upperLimit = TIRION_METADATA_LIMIT): boolean {
+    const request = tirionRequest.parse(input);
+    const { sessionKey, provider, reservationId } = request;
+    const cap = count.max(TIRION_METADATA_LIMIT).parse(upperLimit);
+    return this.transaction('IMMEDIATE', () => {
+      const session = this.session(sessionKey);
+      if (!session) throw new Error('UNKNOWN_TIRION_SESSION');
+      this.assertSessionBinding(session, request);
+      this.ensureShift(request.shiftId);
+      this.rejectCrossKindReservation(reservationId, 'm55_budget_requests');
+      const existing = this.db.prepare('SELECT session_key, provider FROM m6_budget_metadata WHERE reservation_id = ?').get(reservationId);
+      if (existing) {
+        if (existing['session_key'] !== sessionKey || existing['provider'] !== provider) throw new Error('MODEL_RESERVATION_CONFLICT');
+        return false;
+      }
+      const used = this.usage('SELECT COUNT(*) AS used FROM m6_budget_metadata WHERE session_key = ?', sessionKey);
+      if (used >= cap) throw new BudgetExhaustedError('tirion_metadata_requests');
+      this.db.prepare('INSERT INTO m6_budget_metadata VALUES (?, ?, ?, ?, NULL, NULL)').run(reservationId, sessionKey, provider, Date.now());
+      return true;
+    });
   }
 
   settleReservation(reservationId: string, outcome: ReservationSettlement | ReservationSettlement['status']): void {
     const key = id.parse(reservationId);
     const value = JSON.stringify(settlement.parse(typeof outcome === 'string' ? { status: outcome } : outcome));
     this.transaction('IMMEDIATE', () => {
-      const row = this.db.prepare('SELECT settlement FROM m55_budget_requests WHERE reservation_id = ?').get(key);
+      const metadata = this.db.prepare('SELECT settlement FROM m6_budget_metadata WHERE reservation_id = ?').get(key);
+      const table = metadata ? 'm6_budget_metadata' : 'm55_budget_requests';
+      const row = metadata ?? this.db.prepare('SELECT settlement FROM m55_budget_requests WHERE reservation_id = ?').get(key);
       if (!row) throw new Error('UNKNOWN_MODEL_RESERVATION');
       if (row['settlement'] === value) return;
       if (row['settlement'] !== null) throw new Error('MODEL_SETTLEMENT_CONFLICT');
-      this.db.prepare('UPDATE m55_budget_requests SET settlement = ?, settled_at_ms = ? WHERE reservation_id = ?').run(value, Date.now(), key);
+      this.db.prepare(`UPDATE ${table} SET settlement = ?, settled_at_ms = ? WHERE reservation_id = ?`).run(value, Date.now(), key);
     });
   }
 
@@ -182,19 +220,23 @@ export class ModelBudgetStore {
       const limits = shift ? limitsSchema.parse(JSON.parse(z.string().parse(shift['policy']))) : this.limits;
       const byRole = roleCounts(role => this.roleUsage(key, role));
       const omegaRequests = this.omegaUsage(key);
-      const sessions = this.db.prepare(`SELECT s.session_key, COUNT(r.seq) AS used FROM m55_budget_sessions s
-        LEFT JOIN m55_budget_requests r ON r.session_key = s.session_key
-        WHERE s.shift_id = ? GROUP BY s.session_key ORDER BY s.session_key`).all(key);
+      const sessions = this.db.prepare(`SELECT s.session_key,
+        (SELECT COUNT(*) FROM m55_budget_requests r WHERE r.session_key = s.session_key) AS used,
+        (SELECT COUNT(*) FROM m6_budget_metadata m WHERE m.session_key = s.session_key) AS metadata_used
+        FROM m55_budget_sessions s WHERE s.shift_id = ? ORDER BY s.session_key`).all(key);
       const sessionUsage = sessions.map(row => [z.string().parse(row['session_key']), count.parse(row['used'])] as const);
       const tirionRequestsBySession = Object.fromEntries(sessionUsage);
       const tirionRequests = sessionUsage.reduce((sum, [, used]) => sum + used, 0);
+      const metadataUsage = sessions.map(row => [z.string().parse(row['session_key']), count.parse(row['metadata_used'])] as const);
+      const tirionMetadataRequestsBySession = Object.fromEntries(metadataUsage);
+      const tirionMetadataRequests = metadataUsage.reduce((sum, [, used]) => sum + used, 0);
       const totalLocalRequests = this.totalUsage(key);
       return { shiftId: key, byRole, omegaRequests, tirionSessions: sessions.length, tirionRequests, tirionRequestsBySession,
-        totalLocalRequests, remaining: {
+        tirionMetadataRequests, tirionMetadataRequestsBySession, totalLocalRequests, remaining: {
           byRole: roleCounts(role => limits.roleCaps[role] - byRole[role]),
           omegaRequests: limits.omegaReasoningCeiling - omegaRequests,
           tirionSessions: limits.maxTirionSessions - sessions.length,
-          tirionRequestsBySession: Object.fromEntries(sessionUsage.map(([session, used]) => [session, limits.maxRequestsPerTirionSession - used])),
+          tirionRequestsBySession: Object.fromEntries(sessionUsage.map(([session, used]) => [session, Math.max(0, Math.min(TIRION_REQUEST_LIMIT, limits.maxRequestsPerTirionSession) - used)])),
           totalLocalRequests: limits.totalLocalCeiling - totalLocalRequests,
         } };
     });
@@ -204,6 +246,7 @@ export class ModelBudgetStore {
     totalLimit = this.limits.totalLocalCeiling): boolean {
     const { shiftId, caseId, role, kind, sessionKey, provider, reservationId } = input;
     return this.transaction('IMMEDIATE', () => {
+      this.rejectCrossKindReservation(reservationId, 'm6_budget_metadata');
       const existing = this.db.prepare('SELECT * FROM m55_budget_requests WHERE reservation_id = ?').get(reservationId);
       if (existing) {
         if (existing['shift_id'] !== shiftId || existing['case_id'] !== caseId || existing['role'] !== role ||
@@ -221,6 +264,10 @@ export class ModelBudgetStore {
         .run(reservationId, shiftId, caseId, role, provider, kind, sessionKey, Date.now());
       return true;
     });
+  }
+
+  private rejectCrossKindReservation(reservationId: string, table: 'm55_budget_requests' | 'm6_budget_metadata'): void {
+    if (this.db.prepare(`SELECT 1 FROM ${table} WHERE reservation_id = ?`).get(reservationId)) throw new Error('MODEL_RESERVATION_CONFLICT');
   }
 
   private enforceRoleBudget(shiftId: string, role: AgentRole, kind: RequestBinding['kind']): void {
