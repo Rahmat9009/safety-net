@@ -4,7 +4,7 @@ import { assertTransition, type CaseState, type PermissionCheckContext } from '@
 import { environmentDigest, OBSERVATION_COMPARATOR, PrivateChallengeStore, runDifferential, sealedDigest,
   sourceDigest, type DifferentialOptions, type ExecutionEnvironment, type Probe, type PublicChallengeResult } from '../../challenger/src/index.js';
 import { canonicalSerialize, sha256Hex } from '../../challenger/src/plan.js';
-import { runScopedSourceEdit, type WorkerDriver } from '../../workers/src/index.js';
+import { DEFAULT_WORKER_TIMEOUT_MS, runScopedSourceEdit, validWorkerTimeout, type WorkerDriver } from '../../workers/src/index.js';
 import { NetBuildersStore, type ScopedPermission } from './net-builders-store.js';
 import { challengeProbes, historyProbesMatch, proverKey, repairKey, type AcceptedRepair, type ChallengeInputs, type ProverArtifact } from './publication-evidence.js';
 import { engineeringGate, mapCandidateFault, mappedFaultPassed, type EngineeringEvidence, type FaultMapping,
@@ -27,6 +27,7 @@ export interface DebtSurgeonsOptions {
   publicProbes: readonly Omit<Probe, 'lane'>[];
   mappedFaults: readonly FaultMapping[];
   deadline: number;
+  workerTimeoutMs?: number;
   worker(invocation: Parameters<WorkerDriver>[0], attempt: number): ReturnType<WorkerDriver>;
   /** Optional unified-controller intake, before the independent comparison begins. */
   coordination?: { key: string; caseId: string; revision: string;
@@ -74,11 +75,14 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
     requiredHistory: [...options.requiredHistory], publicProbes: structuredClone(options.publicProbes),
     mappedFaults: structuredClone(options.mappedFaults) };
   const now = options.now ?? Date.now;
+  const workerTimeoutMs = options.workerTimeoutMs ?? DEFAULT_WORKER_TIMEOUT_MS;
+  if (!validWorkerTimeout(workerTimeoutMs)) throw new Error('INVALID_WORKER_BUDGET');
   const binding = sealedDigest(['m4-v1', options.permissionId, options.current, options.files,
     environmentDigest(options.environment), options.publicContract, options.historyProbes, options.publicProbes,
     options.requiredHistory, options.mappedFaults, options.shrinkVersion, options.batchTimeoutMs, options.deadline,
     ...(options.callStyle === undefined && options.entryPath === undefined ? [] : [[options.callStyle, options.entryPath]]),
-    ...(options.coordination ? [options.coordination.key] : [])]);
+    ...(options.coordination ? [options.coordination.key] : []),
+    ...(options.workerTimeoutMs === undefined ? [] : [options.workerTimeoutMs])]);
   const ctrl = new NetBuildersStore(options.dbPath);
   const privateStore = new PrivateChallengeStore(options.dbPath);
   const workflowStore = await SqliteWorkflowRunStore.open(options.dbPath).catch(error => {
@@ -142,11 +146,12 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
         file: permit.approvedFile, symbol: permit.approvedSymbol, contract: options.publicContract,
         ...(permit.privateHelper ? { authorizedPrivateHelper: permit.privateHelper } : {}),
         ...(attempt === 2 ? { feedback: { category: 'BEHAVIOR_DIFFERENCE', contract: options.publicContract } } : {}) });
+      const startedAtMs = now();
       const edit = await runScopedSourceEdit({ files: options.files, sourcePath: permit.approvedFile, testPath,
         acceptedTreeDigest: permit.testTreeDigest, testDiffDigest, prompt,
         scope: { symbol: permit.approvedSymbol, span: permit.approvedSpan,
           ...(permit.privateHelper ? { privateHelper: permit.privateHelper } : {}) },
-        timeoutMs: Math.min(900_000, permit.expiresAtMs - now(), options.deadline - now()) },
+        timeoutMs: Math.min(workerTimeoutMs, permit.expiresAtMs - startedAtMs, options.deadline - startedAtMs) },
       invocation => options.worker(invocation, attempt));
       return { edit, acceptedAtMs: now() };
     });

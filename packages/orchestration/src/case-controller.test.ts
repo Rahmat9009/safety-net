@@ -6,13 +6,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { runInNewContext } from 'node:vm';
 import type { ModelProvider } from '@future-agi/omega-core';
 import type { WorkerDriver } from '@safety-net/workers';
+import { buildPatchedGitTree, buildTwoStageCommits, type PublicationTree } from '@safety-net/integrations';
 import ts from 'typescript';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { fixture as remoteFixture, issue, newState, ownerMerge, policy } from '../../../tests/fixtures/gatekeeper-platform.js';
 import { buildChallengePlan, environmentDigest, PrivateChallengeStore } from '../../challenger/src/index.js';
 import { parseStrykerReport, type MutatedRun } from '../../mutation/src/index.js';
-import { digestText, GatekeeperStore, HandoffLedgerStore, ModelBudgetStore, NetBuildersStore, PublicationController,
-  resumeCaseController, ROLE_POLICY_VERSION, runCaseController, type CaseControllerOptions, type CaseOutcomeReport } from './index.js';
+import { digestText, DurableToolJournal, GatekeeperStore, HandoffLedgerStore, ModelBudgetStore, NetBuildersStore, PublicationController,
+  resumeCaseController, ROLE_POLICY_VERSION, runCaseComputeExclusive, runCaseController, type CaseControllerOptions, type CaseOutcomeReport } from './index.js';
 import { getRoleDigest } from './role-instructions.js';
 import { proverKey, type ProverArtifact } from './publication-evidence.js';
 
@@ -73,6 +74,8 @@ interface Scenario {
   repairOnRetry?: boolean;
   denyGate?: 'engineering' | 'mapped';
   noPublication?: boolean;
+  dynamicPublication?: boolean;
+  caseBudgetMs?: number;
   missingHistory?: boolean;
 }
 
@@ -80,24 +83,35 @@ async function fixture(scenario: Scenario = {}) {
   const dbPath = join(root, 'case.sqlite');
   const directory = join(root, 'git');
   const currentTime = { ms: Date.now() };
-  const deadline = currentTime.ms + 120_000;
+  const deadline = currentTime.ms + (scenario.caseBudgetMs ?? 120_000);
   const now = () => currentTime.ms;
   await mkdir(directory);
   git(directory, ['init']);
   git(directory, ['update-index', '--add', '--cacheinfo', `100644,${git(directory, ['hash-object', '-w', '--stdin'], before)},${file}`]);
   const base = commitObject(directory, test, priorTests).head;
-  const testCommit = commitObject(directory, test, strengthened, base).head;
-  const tree = { testCommit, ...commitObject(directory, file, good, testCommit) };
-  git(directory, ['read-tree', '--reset', '-u', tree.head]);
-  git(directory, ['update-ref', 'HEAD', tree.head]);
+  let tree: PublicationTree | undefined;
+  if (!scenario.dynamicPublication) {
+    const testCommit = commitObject(directory, test, strengthened, base).head;
+    tree = { testCommit, ...commitObject(directory, file, good, testCommit) };
+  }
+  git(directory, ['read-tree', '--reset', '-u', tree?.head ?? base]);
+  git(directory, ['update-ref', 'HEAD', tree?.head ?? base]);
   const state = newState();
   state.mainHead = base;
-  Object.assign(state.scan, { baseSha: base, headSha: tree.head, tree: tree.testedTree });
-  state.sonars[0]!.head_sha = tree.head;
+  function reflectGitObjects(result: PublicationTree) {
+    Object.assign(state.scan, { baseSha: base, headSha: result.head, tree: result.testedTree });
+    state.sonars[0]!.head_sha = result.head;
+  }
+  if (tree) reflectGitObjects(tree);
   const remoteStore = new GatekeeperStore(dbPath);
   const { github, sonar } = remoteFixture(remoteStore, state);
   remoteStore.close();
-  github.commitTree = async () => tree.testedTree;
+  github.commitTree = async () => state.scan.tree;
+  const buildCommits = vi.fn(async (intent: import('./case-controller.js').CaseCommitIntent) => {
+    const result = buildTwoStageCommits({ ...intent, repoDir: directory });
+    reflectGitObjects(result);
+    return result;
+  });
   const start = before.indexOf('seconds < 5');
   const end = start + 'seconds < 5'.length;
   const location = { start: { line: 2, column: 10 }, end: { line: 2, column: 21 } };
@@ -237,7 +251,9 @@ async function fixture(scenario: Scenario = {}) {
         expected: 'long', actual: 'short' }], engineering: vi.fn(async candidate => {
         events.push('engineering');
         const receipt = { candidateDigest: candidate.digest, environment: env, startedAtMs: now(), passed: true };
-        return { gitTree: { ...tree, base }, build: { ...receipt, passed: scenario.denyGate !== 'engineering' }, types: receipt, lint: receipt,
+        const gitTree = tree ? { ...tree, base } : { base, testedTree: buildPatchedGitTree({ repoDir: directory, baseSha: base,
+          testPath: test, testContent: candidate.files[test]!, sourcePath: file, sourceContent: candidate.source }) };
+        return { gitTree, build: { ...receipt, passed: scenario.denyGate !== 'engineering' }, types: receipt, lint: receipt,
           coverage: { ...receipt, lcov: `SF:${file}\nDA:2,2\nend_of_record\n` },
           suites: ['engineering-1', 'engineering-2'].map(id => suite(id, candidate.source, ids, candidate.testTree)) };
       }), mapped: vi.fn(async (candidate, mutant) => {
@@ -247,10 +263,12 @@ async function fixture(scenario: Scenario = {}) {
             failure: errors(mutant, ids)[0]! })) };
       }),
     },
-    ...(scenario.noPublication ? {} : { publication: { controller: { dbPath, directory, github, sonar, policy, clock: { now, sleep: async () => {}, random: () => 0 } },
-      request: { caseId: identity.caseId, revision: identity.revision, tree } } }),
+    ...(scenario.noPublication ? {} : { publication: {
+      controller: { dbPath, directory, github, sonar, policy, clock: { now, sleep: async () => {}, random: () => 0 } },
+      ...(tree ? { request: { caseId: identity.caseId, revision: identity.revision, tree } } :
+        { request: { caseId: identity.caseId, revision: identity.revision }, buildCommits }) } }),
   };
-  return { options, state, events, invocationPrompts, prompts, generate, netBuilder, fixer, currentTime };
+  return { options, state, events, invocationPrompts, prompts, generate, netBuilder, fixer, currentTime, buildCommits, directory, base };
 }
 
 function storedHandoffs(options: CaseControllerOptions) {
@@ -441,8 +459,8 @@ it.each(['revoked grant', 'mismatched certificate'] as const)('fails closed on a
   expect(f.state.pushes).toBe(0);
 });
 
-it('resumes an interrupted Gatekeeper stage without rerunning completed local roles or repeating remote effects', async () => {
-  const f = await fixture({ budget: 5 });
+it.each([false, true])('resumes interrupted Gatekeeper without repeating effects (dynamic commits: %s)', async dynamicPublication => {
+  const f = await fixture({ budget: 5, dynamicPublication });
   const start = PublicationController.prototype.start;
   const first = vi.spyOn(PublicationController.prototype, 'start').mockImplementationOnce(async function (this: PublicationController, request) {
     await start.call(this, request);
@@ -466,7 +484,72 @@ it('resumes an interrupted Gatekeeper stage without rerunning completed local ro
   expect(f.netBuilder).toHaveBeenCalledOnce();
   expect(f.fixer).toHaveBeenCalledOnce();
   expect(first).toHaveBeenCalledOnce();
+  expect(f.buildCommits).toHaveBeenCalledTimes(dynamicPublication ? 1 : 0);
   expect(resume).toHaveBeenCalledExactlyOnceWith(identity.caseId);
+});
+
+it('replays a journaled commit intent after interruption and publishes only one PR without precomputed commits', async () => {
+  const f = await fixture({ dynamicPublication: true });
+  const publish = vi.spyOn(PublicationController.prototype, 'start');
+  const builder = f.buildCommits.getMockImplementation()!;
+  let interrupted: PublicationTree | undefined;
+  f.buildCommits.mockImplementationOnce(async intent => {
+    expect(f.events.slice(-3)).toEqual(['Challenger review', 'engineering', 'mapped fault']);
+    const handoff = storedHandoffs(f.options).find(entry => entry.envelope.requestedAction === 'VERIFY_BEHAVIOR')!;
+    const binding = handoff.envelope.jobKey.split(':')[0]!;
+    const journal = await DurableToolJournal.open(f.options.dbPath);
+    try {
+      expect(await journal.getRecord(`${binding}:build-publication-commits`)).toMatchObject({ status: 'running',
+        input: { timestampSec: intent.timestampSec, intentDigest: expect.stringMatching(/^[a-f0-9]{64}$/) } });
+    } finally { journal.close(); }
+    interrupted = await builder(intent);
+    throw new Error('interrupted after object creation');
+  });
+  expect(f.options.publication!.request).not.toHaveProperty('tree');
+  await expect(runCaseController(f.options)).rejects.toThrow('CASE_CONTROLLER_WORKFLOW_FAILED');
+  expect(f.buildCommits).toHaveBeenCalledOnce();
+  expect(publish).not.toHaveBeenCalled();
+  f.currentTime.ms += 5_000;
+  const result = await resumeCaseController(f.options);
+  reported(result, 'READY_FOR_REVIEW');
+  expect(f.buildCommits.mock.calls).toEqual([f.buildCommits.mock.calls[0], f.buildCommits.mock.calls[0]]);
+  expect(await f.buildCommits.mock.results[1]!.value).toEqual(interrupted);
+  expect(publish).toHaveBeenCalledExactlyOnceWith({ ...f.options.publication!.request, tree: interrupted, treeBinding: 'deferred-commits' });
+  expect(git(f.directory, ['rev-parse', 'HEAD'])).toBe(f.base);
+  expect(git(f.directory, ['status', '--porcelain'])).toBe('');
+  expect(f.netBuilder).toHaveBeenCalledOnce();
+  expect(f.fixer).toHaveBeenCalledOnce();
+  reported(await resumeCaseController(f.options), 'READY_FOR_REVIEW');
+  expect(f.buildCommits).toHaveBeenCalledTimes(2);
+  expect([f.state.pushes, f.state.creates, f.state.publications]).toEqual([1, 1, 1]);
+});
+
+it.each([
+  { caseBudgetMs: 2_000_000, testMs: 1_200_000, fixMs: 1_200_000 },
+  { caseBudgetMs: 2_000_000, configured: 1_900_000, testMs: 1_900_000, fixMs: 1_800_000 },
+  { caseBudgetMs: 1_050_000, testMs: 1_050_000, fixMs: 1_050_000 },
+])('passes worker timeouts through the controller and bounds them by the deadline and permit (%j)', async plan => {
+  const f = await fixture({ noPublication: true, caseBudgetMs: plan.caseBudgetMs });
+  if (plan.configured) {
+    f.options.netBuilders.workerTimeoutMs = plan.configured;
+    f.options.debtSurgeons.workerTimeoutMs = plan.configured;
+  }
+  reported(await runCaseController(f.options), 'PR_PENDING');
+  expect(f.netBuilder.mock.calls[0]?.[0].timeoutMs).toBe(plan.testMs);
+  expect(f.fixer.mock.calls[0]?.[0].timeoutMs).toBe(plan.fixMs);
+});
+
+it('serializes simultaneous compute jobs and releases the lane even when the first fails', async () => {
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  const second = vi.fn(async () => 'second');
+  const first = runCaseComputeExclusive(async () => { await waiting; throw new Error('first failed'); });
+  const next = runCaseComputeExclusive(second);
+  expect(second).not.toHaveBeenCalled();
+  release();
+  await expect(first).rejects.toThrow('first failed');
+  await expect(next).resolves.toBe('second');
+  expect(second).toHaveBeenCalledOnce();
 });
 
 it('returns the exact completed PR_PENDING report when no publication adapter is configured', async () => {

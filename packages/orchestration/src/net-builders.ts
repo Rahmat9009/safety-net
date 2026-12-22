@@ -5,13 +5,15 @@ import { canonicalSerialize, promoteReserve, sha256Hex, type ChallengePlan } fro
 import { PrivateChallengeStore, sealedDigest } from '../../challenger/src/index.js';
 import type { HistoryRecord } from '../../history/src/historian.js';
 import { classifyMutantForIssue, evaluateProof, type MandatoryFault, type ProverEvidence, type SuiteRun } from '../../mutation/src/index.js';
-import { runScopedTestEdit, validateCollectedTests, type WorkerDriver } from '../../workers/src/index.js';
+import { DEFAULT_WORKER_TIMEOUT_MS, runScopedTestEdit, validateCollectedTests, validWorkerTimeout, type WorkerDriver } from '../../workers/src/index.js';
 import { artifactDigestSchema, validateHandoff, type Handoff } from './handoff.js';
 import { NetBuildersStore, type ScopedPermission } from './net-builders-store.js';
 import { proverKey, type ProverArtifact } from './publication-evidence.js';
 import { digestText, rankInventory, type Candidate, type Finding, type TargetScope } from './scout.js';
 
-export type FrozenFault = Omit<MandatoryFault, 'strengthenedRuns' | 'removal' | 'intendedAssertion'>;
+export type FrozenFault = Omit<MandatoryFault, 'strengthenedRuns' | 'removal' | 'intendedAssertion'> & {
+  publicTest?: { name: string; callStyle: 'spread' };
+};
 interface FrozenGap { baseline: readonly SuiteRun[]; faults: readonly FrozenFault[] }
 interface PublicHistory extends HistoryRecord {
   publicExamples?: readonly { input: string; expected: string }[];
@@ -34,6 +36,7 @@ export interface NetBuildersOptions {
   files: Readonly<Record<string, string>>;
   environment: string;
   deadline: number;
+  workerTimeoutMs?: number;
   now?: () => number;
   history(candidate: Candidate): Promise<PublicHistory>;
   freeze(candidate: Candidate): Promise<FrozenGap>;
@@ -104,9 +107,12 @@ function preflight(options: NetBuildersOptions, candidate: Candidate, gap: Froze
 
 export async function runNetBuilders(options: NetBuildersOptions) {
   const now = options.now ?? Date.now;
+  const workerTimeoutMs = options.workerTimeoutMs ?? DEFAULT_WORKER_TIMEOUT_MS;
+  if (!validWorkerTimeout(workerTimeoutMs)) throw new Error('INVALID_WORKER_BUDGET');
   const binding = digest([policyVersion, options.shiftId, options.caseId, options.revision, options.finding,
     options.scope, options.pinnedSha, options.files, options.environment, options.deadline,
-    ...(options.publicationTarget ? [options.publicationTarget] : []), ...(options.coordination ? [options.coordination.key] : [])]);
+    ...(options.publicationTarget ? [options.publicationTarget] : []), ...(options.coordination ? [options.coordination.key] : []),
+    ...(options.workerTimeoutMs === undefined ? [] : [options.workerTimeoutMs])]);
   const secure = new NetBuildersStore(options.dbPath);
   const store = await SqliteWorkflowRunStore.open(options.dbPath).catch(error => { secure.close(); throw error; });
   const origin: Checkpoint = { state: 'DISCOVERED', transitions: ['DISCOVERED'], handoffs: [] };
@@ -168,8 +174,8 @@ export async function runNetBuilders(options: NetBuildersOptions) {
       advance(record, 'BASELINING');
     } else if (phase[0] === 'baseline') {
       const observed = await options.freeze(candidate);
-      const gap = { baseline: observed.baseline, faults: observed.faults.map(({ fault, coupling, originalRuns, witness }) =>
-        ({ fault, originalRuns, ...(coupling ? { coupling } : {}), ...(witness ? { witness } : {}) })) };
+      const gap = { baseline: observed.baseline, faults: observed.faults.map(({ fault, coupling, originalRuns, witness, publicTest }) =>
+        ({ fault, originalRuns, ...(coupling ? { coupling } : {}), ...(witness ? { witness } : {}), ...(publicTest ? { publicTest } : {}) })) };
       const verdict = preflight(options, candidate, gap);
       if (verdict !== 'GAP') { advance(record, verdict, 'NO_VERIFIED_GAP'); return; }
       handoff(record, phase, index, [gap]);
@@ -206,14 +212,16 @@ export async function runNetBuilders(options: NetBuildersOptions) {
         '{"operations":[{"kind":"search_replace","path":"<file>","search":"<exact last lines of file>",' +
         '"replace":"<exact last lines of file>\\n<new Vitest it(...) test asserting expect(symbol(input)).toBe(expected) for each entry in examples>",' +
         '"expected_sha256":null}]}. Preserve every original byte verbatim. Do not use write_file, touch any other file, or call shell tools. ' +
-        'Step 3: only after apply_patch succeeds, reply "Done."',
+        'Step 3: only after apply_patch succeeds, reply "Done."' + (gap.faults.some(item => item.publicTest) ?
+          ' Where an example specifies a test name and spread call style, use that exact name and pass the JSON array items as separate arguments.' : ''),
         file: candidate.scope.testPath, symbol: candidate.symbol, contract: candidate.scope.contractId, decision: candidate.scope.decisionId,
         sourceHash: candidate.sourceHash, examples: gap.faults.flatMap(item => item.witness ? [{
-          input: item.witness.input, expected: item.witness.original }] : []).concat(record.history?.publicExamples ?? []) });
+          input: item.witness.input, expected: item.witness.original, ...(item.publicTest ? { test: item.publicTest } : {}) }] : [])
+          .concat(record.history?.publicExamples ?? []) });
       const testReceiptKey = `${binding}:test-writer`;
       const edit = await secure.writeOnce(testReceiptKey, () => runScopedTestEdit({
         files: options.files, testPath: candidate.scope.testPath, publicModule, publicSymbol: candidate.symbol, prompt,
-        timeoutMs: Math.min(900_000, options.deadline - now()) }, options.worker));
+        timeoutMs: Math.min(workerTimeoutMs, options.deadline - now()) }, options.worker));
       handoff(record, phase, index, [{ before: edit.before, after: edit.after, sessionId: edit.sessionId }]);
       record.edit = edit;
       record.testReceiptKey = testReceiptKey;

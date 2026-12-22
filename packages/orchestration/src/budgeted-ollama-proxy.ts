@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createServer, request, type ClientRequest, type IncomingMessage, type ServerResponse } from 'node:http';
-import { validateOllamaModel, validateOllamaTarget } from '@safety-net/workers';
+import { validateOllamaModel, validateOllamaTarget, validWorkerTimeout } from '@safety-net/workers';
 import { BudgetExhaustedError, TIRION_METADATA_LIMIT, TIRION_REQUEST_LIMIT,
   type ModelBudgetStore, type ReservationSettlement, type TirionSessionReservation } from './budget-store.js';
 
@@ -64,7 +64,7 @@ export async function createBudgetedOllamaProxy(options: BudgetedOllamaProxyOpti
   if (model !== undefined) validateOllamaModel(model);
   if (!Number.isSafeInteger(maxRequests) || maxRequests < 0 || maxRequests > TIRION_REQUEST_LIMIT ||
       !Number.isSafeInteger(maxMetadataRequests) || maxMetadataRequests < 0 || maxMetadataRequests > TIRION_METADATA_LIMIT ||
-      !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 900_000) throw new Error('INVALID_OLLAMA_PROXY_OPTIONS');
+      !validWorkerTimeout(timeoutMs)) throw new Error('INVALID_OLLAMA_PROXY_OPTIONS');
 
   const inferenceCounts: RequestCounts = { reserved: 0, succeeded: 0, failed: 0, denied: 0 };
   const metadataCounts: RequestCounts = { ...inferenceCounts };

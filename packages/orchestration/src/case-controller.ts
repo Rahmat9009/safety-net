@@ -1,6 +1,7 @@
 import { createOmega, createWorkflowCheckpointer, defineWorkflow, inputStep, outputStep, SqliteOmegaDurableTaskJournalStore,
   SqliteWorkflowRunStore, tool, toolStep, type ModelProvider } from '@future-agi/omega-core';
 import type { AgentRole, CaseState } from '@safety-net/domain';
+import type { PublicationTree, TwoStageCommitInput } from '@safety-net/integrations';
 import type { WorkerDriver } from '@safety-net/workers';
 import { z } from 'zod';
 import { environmentDigest, sealedDigest, type ChallengePlan } from '../../challenger/src/index.js';
@@ -23,6 +24,13 @@ type ScoutDecision = Omit<Extract<OmegaScoutResult, { status: 'SELECTED' }>, 'se
 type ChallengeBuilder = (candidate: Parameters<NetBuildersOptions['challenge']>[0],
   history: Parameters<NetBuildersOptions['challenge']>[1], selectedGenerators: readonly string[]) => Promise<ChallengePlan>;
 
+export type CaseCommitIntent = Omit<TwoStageCommitInput, 'repoDir'>;
+type CasePublication = { controller: PublicationControllerOptions } & (
+  { request: PublicationRequest; buildCommits?: never } |
+  { request: Pick<PublicationRequest, 'caseId' | 'revision'> & { tree?: never };
+    /** Must write only deterministic Git objects into controller.directory; no refs or external effects. */
+    buildCommits(intent: CaseCommitIntent): PublicationTree | Promise<PublicationTree> });
+
 export interface CaseControllerOptions {
   /** Private, file-backed controller database, shared by all evidence and durable run stores. */
   dbPath: string;
@@ -35,7 +43,7 @@ export interface CaseControllerOptions {
   budget?: ModelBudgetOptions;
   model: { provider: ModelProvider; modelId?: string };
   inventory: { issues: readonly Finding[]; scopeFor(finding: Finding): TargetScope | undefined };
-  netBuilders: Pick<NetBuildersOptions, 'files' | 'pinnedSha' | 'history' | 'freeze' | 'verify'> & {
+  netBuilders: Pick<NetBuildersOptions, 'files' | 'pinnedSha' | 'history' | 'freeze' | 'verify' | 'workerTimeoutMs'> & {
     allowedGenerators: readonly string[];
     challenge: ChallengeBuilder;
   };
@@ -43,7 +51,7 @@ export interface CaseControllerOptions {
     'worker' | 'reviewer' | 'coordination'>;
   /** Live writers use the supervised controller adapter and distinct ephemeral sessions. Drivers are fixture-only. */
   writers: { stateDir: string; netBuilder: WriterOptions; fixer: WriterOptions };
-  publication?: { controller: PublicationControllerOptions; request: PublicationRequest };
+  publication?: CasePublication;
 }
 
 export interface CaseOutcomeReport {
@@ -88,7 +96,10 @@ function bind(options: CaseControllerOptions) {
   const binding = sealedDigest([workflowId, ROLE_POLICY_VERSION, keys, model.provider.id, model.modelId ?? model.provider.id,
     inventory.issues, netBuilders.pinnedSha, netBuilders.files, netBuilders.allowedGenerators, environmentDigest(environment),
     publicContract, callStyle ?? null, entryPath ?? null, historyProbes, requiredHistory, publicProbes, mappedFaults,
-    shrinkVersion, batchTimeoutMs, publication ? [publication.request, publication.controller.policy] : null]);
+    shrinkVersion, batchTimeoutMs, publication ? [publication.request, publication.controller.policy] : null,
+    ...(publication?.buildCommits ? ['dynamic-commits/v1'] : []),
+    ...(netBuilders.workerTimeoutMs === undefined && debtSurgeons.workerTimeoutMs === undefined ? [] :
+      [[netBuilders.workerTimeoutMs ?? null, debtSurgeons.workerTimeoutMs ?? null]])]);
   return { binding, threadId: `${workflowId}:${sealedDigest(caseId)}` };
 }
 

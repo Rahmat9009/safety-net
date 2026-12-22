@@ -6,8 +6,8 @@ import type { PublicationTree } from './publication-tree.js';
 export type EngineeringJob = 'build' | 'types' | 'lint' | 'coverage';
 export interface CheckReceipt { candidateDigest: string; environment: string; startedAtMs: number; passed: boolean }
 export interface EngineeringEvidence {
-  /** Required for publication: the exact commits and Git tree used by the trusted engineering runner. */
-  gitTree?: PublicationTree & { base: string };
+  /** Required for publication: the exact tested Git tree, optionally with already constructed commits. */
+  gitTree?: { base: string } & (PublicationTree | { testedTree: string; testCommit?: never; head?: never });
   build?: CheckReceipt;
   types?: CheckReceipt;
   lint?: CheckReceipt;

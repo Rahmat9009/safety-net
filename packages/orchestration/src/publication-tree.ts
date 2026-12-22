@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import { isAbsolute } from 'node:path';
-import { gitSha } from '@safety-net/integrations';
+import { assertTwoStageCommitTree, type PublicationTree } from '@safety-net/integrations';
 import { repoPath } from './scout.js';
 
-export interface PublicationTree { testCommit: string; head: string; testedTree: string }
+export type { PublicationTree } from '@safety-net/integrations';
 
 /** Read only from a controller-owned checkout. Never execute hooks or resolve a worker-controlled ref. */
 export function readPublicationTree(directory: string, tree: PublicationTree, base: string, sourcePath: string, testPath: string) {
@@ -13,18 +13,11 @@ export function readPublicationTree(directory: string, tree: PublicationTree, ba
     env: { PATH: '/usr/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0' },
   });
   const text = (...args: string[]) => git(...args).toString('utf8');
-  const { testCommit, head, testedTree } = tree;
-  if (!isAbsolute(directory) || ![base, testCommit, head, testedTree].every(oid => gitSha.safeParse(oid).success) ||
-    !repoPath(sourcePath) || !repoPath(testPath) || sourcePath === testPath) deny();
-  function assertLink(parent: string, child: string, path: string) {
-    if (text('rev-list', '--parents', '-n', '1', child).trim() !== `${child} ${parent}`) deny();
-    const fields = text('diff-tree', '--no-commit-id', '--raw', '-z', '--no-renames', '-r', parent, child).split('\0');
-    if (fields.length !== 3 || fields[1] !== path || !/^:100644 100644 [a-f0-9]+ [a-f0-9]+ M$/.test(fields[0] ?? '')) deny();
-  }
-  if (text('rev-parse', 'HEAD').trim() !== head || text('rev-parse', `${head}^{tree}`).trim() !== testedTree ||
+  const { testCommit, head } = tree;
+  if (!isAbsolute(directory)) deny();
+  assertTwoStageCommitTree(directory, tree, base, sourcePath, testPath);
+  if (text('rev-parse', 'HEAD').trim() !== head ||
     text('status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none', '--no-renames') !== '') deny();
-  assertLink(base, testCommit, testPath);
-  assertLink(testCommit, head, sourcePath);
   return (commit: string, path: string) => {
     if (![base, testCommit, head].includes(commit) || !repoPath(path)) deny();
     return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(git('cat-file', 'blob', `${commit}:${path}`));
