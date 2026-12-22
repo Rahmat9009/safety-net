@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { buildIsolatedStrykerConfig, parseStrykerReport, runStrykerWithHarness, type Fault } from '@safety-net/mutation';
 import type { FaultMapping } from '@safety-net/orchestration';
 import { validateTestEdit } from '@safety-net/workers';
@@ -37,9 +37,11 @@ export default { ...config, cacheDir: ${JSON.stringify(join(target.output, 'vite
   ...config.test, include: [${JSON.stringify(testPath)}], cache: false, minWorkers: 1, maxWorkers: 1, fileParallelism: false,
 }};
 `, { flag: 'wx' });
-  // Stryker loads its ESM runner relative to the pinned harness core, not via require() in the controller.
+  // Keep the copied ESM config under the disposable project's node_modules lookup path.
+  const tempDir = '.stryker-tmp';
+  await mkdir(join(target.root, tempDir));
   const config = buildIsolatedStrykerConfig({ harnessDir: options.harnessDir, targetDir: target.root, mutateFiles: [sourcePath],
-    tempDir: join(target.output, 'stryker-sandboxes'), jsonReportPath, vitestConfigFile, ignoreStatic: false, concurrency: 1 });
+    tempDir, jsonReportPath, vitestConfigFile, ignoreStatic: false, concurrency: 1 });
   await writeFile(configPath, JSON.stringify(config), { flag: 'wx' });
   // The production controller already holds the compute lane across freeze and verify.
   const executed = await runStrykerWithHarness({ harnessDir: options.harnessDir, targetDir: target.root,
