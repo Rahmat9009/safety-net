@@ -177,7 +177,7 @@ describe('SQLite shift queue', () => {
     expect(claimJob(upgraded, coordinator, 10)).toMatchObject({ jobKey: 'legacy', attempt: 2 });
   });
 
-  it('bounds transient retries separately from ordinary attempts and keeps dispatch attempts monotonic', () => {
+  it('bounds non-network deferrals separately from ordinary attempts and keeps dispatch attempts monotonic', () => {
     const store = open();
     const shiftId = store.createOrGetShift(scheduled);
     store.enqueueJob(job(shiftId, 'network', 0, 1));
@@ -186,14 +186,43 @@ describe('SQLite shift queue', () => {
     for (const [index, delay] of [5_000, 10_000, 20_000, 0].entries()) {
       const leased = claimJob(store, coordinator, nowMs)!;
       expect(leased.attempt).toBe(index + 1);
-      expect(leased.checkpoint).toEqual(index === 0 ? undefined : checkpoint('{"reason":"TRANSIENT"}'));
-      expect(store.commitJobResult({ ...checkpoint('{"reason":"TRANSIENT"}'), status: 'backoff', reason: 'TRANSIENT',
+      expect(leased.checkpoint).toEqual(index === 0 ? undefined : checkpoint('{"reason":"NON_NETWORK_RETRY"}'));
+      expect(store.commitJobResult({ ...checkpoint('{"reason":"NON_NETWORK_RETRY"}'), status: 'backoff', reason: 'NON_NETWORK_RETRY',
         jobKey: leased.jobKey, leaseToken: leased.leaseToken, expectedAttempt: leased.attempt, nowMs }))
         .toBe(delay ? 'queued' : 'dead_letter');
       if (delay) expect(claimJob(store, coordinator, nowMs + delay - 1)).toBeUndefined();
       nowMs += delay;
     }
     expect(store.getJobStatus('network')).toBe('dead_letter');
+  });
+
+  it.each([false, true])('keeps the coordinator leased through network retries and cutoff (recovers: %s)', async recovers => {
+    const store = open();
+    const observer = open();
+    const shiftId = store.createOrGetShift(scheduled);
+    store.enqueueJob(job(shiftId, 'remote', 2, 1));
+    store.enqueueJob(job(shiftId, 'local', 1, 1));
+    let clock = 0;
+    const now = () => clock;
+    const calls: [string, number, number][] = [];
+    const status = await dispatchShiftQueue({ store, shiftId, workerId: 'worker', stopBeforeMs: 900_000, now,
+      sleep: async ms => {
+        expect(ms).toBeGreaterThan(0);
+        expect(ms).toBeLessThanOrEqual(30_000);
+        clock += ms;
+        expect(observer.acquireShiftLease({ shiftId, workerId: 'intruder', nowMs: clock })).toBeUndefined();
+      }, execute: lease => {
+        calls.push([lease.jobKey, lease.attempt, clock]);
+        return lease.jobKey === 'local' || (recovers && clock >= 600_000) ? success(lease.jobKey) :
+          { ...checkpoint('{"reason":"TRANSIENT"}'), status: 'backoff', reason: 'TRANSIENT' };
+      } });
+    expect(calls).toEqual([['remote', 1, 0], ['local', 1, 0], ['remote', 2, 5_000], ['remote', 3, 15_000],
+      ['remote', 4, 35_000], ['remote', 5, 75_000], ['remote', 6, 155_000], ['remote', 7, 315_000], ['remote', 8, 615_000]]);
+    expect(status).toBe(recovers ? 'drained' : 'cutoff');
+    expect(clock).toBe(recovers ? 615_000 : 900_000);
+    expect(store.listJobs(shiftId, clock)[0]).toMatchObject(recovers ? { status: 'succeeded', attempt: 8 } :
+      { status: 'queued', attempt: 8, retryAfterMs: 15_000, reason: 'TRANSIENT' });
+    expect(observer.acquireShiftLease({ shiftId, workerId: 'next', nowMs: clock })).toBeDefined();
   });
 
   it('renews a running dispatch before the default lease expires', async () => {

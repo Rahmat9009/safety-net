@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { environmentDigest, sealedDigest, type ChallengePlan } from '../../challenger/src/index.js';
 import { ModelBudgetStore, type ModelBudgetOptions, type ModelBudgetSnapshot } from './budget-store.js';
 import { createCaseStages, type CaseProgress } from './case-controller-stages.js';
+import type { PublicCaseReceipt } from './case-evidence.js';
 import type { DebtSurgeonsOptions, RepairResult } from './debt-surgeons.js';
 import { DurableToolJournal, HandoffLedgerStore, resolveWorkflowToolJournal, type RecordedHandoff } from './durable-tool-journal.js';
 import type { NetBuildersOptions } from './net-builders.js';
@@ -68,6 +69,7 @@ export interface CaseOutcomeReport {
   roleDigests: Readonly<Record<AgentRole, string>>;
   handoffs: RecordedHandoff[];
   budgetSnapshot: ModelBudgetSnapshot;
+  publicEvidence?: PublicCaseReceipt;
   scoutDecision?: ScoutDecision;
   challengerPlan?: OmegaChallengerPlanResult;
   challengerReview?: OmegaChallengerVerdict;

@@ -12,6 +12,7 @@ export interface ProductionShiftOptions {
   workerId: string;
   stopBeforeMs: number;
   now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
   budget?: ModelBudgetOptions;
   /** Resolve trusted configuration for a pinned case. The case deadline stays fixed across shift invocations. */
   loadCase(job: Readonly<ShiftWork>): Omit<CaseControllerOptions, 'dbPath' | 'shiftId' | 'caseId' | 'budget' | 'now'>;
@@ -44,11 +45,11 @@ function resultFor(report: CaseOutcomeReport): ShiftJobResult {
 }
 
 /** Production controllers, durable workflow checkpoints and the shift budget all share the private queue DB. */
-export async function runProductionShift({ store, shiftId, workerId, stopBeforeMs, now = Date.now, budget, loadCase }:
+export async function runProductionShift({ store, shiftId, workerId, stopBeforeMs, now = Date.now, sleep, budget, loadCase }:
   ProductionShiftOptions): Promise<ProductionShiftSummary> {
   const mode = store.getShiftMode(shiftId);
   if (!mode) throw new Error('UNKNOWN_SHIFT');
-  const status = await dispatchShiftQueue({ store, shiftId, workerId, stopBeforeMs, now, async execute(lease, signal) {
+  const status = await dispatchShiftQueue({ store, shiftId, workerId, stopBeforeMs, now, ...(sleep ? { sleep } : {}), async execute(lease, signal) {
     const { jobKey, caseId, inputDigest, leaseToken, attempt, checkpoint } = lease;
     const fence = () => ({ jobKey, leaseToken, expectedAttempt: attempt, nowMs: now() });
     const assertActive = () => { signal.throwIfAborted(); store.assertActiveJob(fence()); };

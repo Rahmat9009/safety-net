@@ -21,7 +21,8 @@ export interface ReadinessCheck { name: string; ready: boolean; detail: string }
 export interface LivePorts {
   doctor(settings: Settings): Promise<{ ready: boolean; checks?: readonly ReadinessCheck[] }>;
   inventory?(settings: Settings): Promise<Inventory>;
-  prepare(input: { settings: Settings; dbPath: string; deadline: number }): Promise<PreparedTarget>;
+  prepare(input: { settings: Settings; dbPath: string; deadline: number;
+    isExcluded?(repo: string, issue: string): boolean }): Promise<PreparedTarget>;
   publication?(input: { settings: Settings; caseId: string; dbPath: string }): PublicationControllerOptions;
   /** Check actual unattended activity, live acceptance, CI/Sonar, and owner-approved submission evidence. */
   verifySubmission?(input: { settings: Settings; evidence: SealedShift }): Promise<{ unmet: readonly string[] }>;

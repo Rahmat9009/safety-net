@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, fchmodSync, fstatSync, openSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 
 const leaseTtl = 120_000;
@@ -182,6 +183,13 @@ export class ShiftQueueStore {
       .run(shiftId, workerId, shiftLeaseToken, shiftId, nowMs).changes));
   }
 
+  renewShiftLease(input: z.input<typeof coordinator>): boolean {
+    const { shiftId, workerId, shiftLeaseToken, nowMs } = coordinator.parse(input);
+    return Boolean(this.db.prepare(`UPDATE m6_queue_shifts SET shift_lease_expires_at_ms = MAX(shift_lease_expires_at_ms, ?)
+      WHERE shift_id = ? AND coordinator_id = ? AND shift_lease_token = ? AND shift_lease_expires_at_ms > ?`)
+      .run(time.parse(nowMs + leaseTtl), shiftId, workerId, shiftLeaseToken, nowMs).changes);
+  }
+
   /** Larger priorities run first. Ties are ordered by job key. Expiry and cutoff are exclusive. */
   claimNextJob(input: z.input<typeof claim>, clock?: () => number): ShiftJobLease | undefined {
     const { shiftId, workerId, shiftLeaseToken, nowMs, stopBeforeMs } = claim.parse(input);
@@ -241,13 +249,14 @@ export class ShiftQueueStore {
       const nowMs = currentTime(receipt.nowMs, clock);
       const { attempt, maxAttempts, transientRetries } = this.activeLease({ ...receipt, nowMs });
       const { checkpointJson, checkpointSha256 } = verifyCheckpoint(receipt.checkpointJson, receipt.checkpointSha256);
-      const defer = receipt.status === 'backoff' && transientRetries < maxTransientRetries;
-      // Bound local retries without shortening a remote server's retry window.
+      const remoteOutage = receipt.reason === 'TRANSIENT' || receipt.reason === 'RATE_LIMITED';
+      const defer = receipt.status === 'backoff' && !receipt.terminal && (remoteOutage || transientRetries < maxTransientRetries);
+      // Cap our own backoff, not a server's Retry-After. The dispatcher caps the wait at shift cutoff.
       const retryAt = defer ? Math.min(Number.MAX_SAFE_INTEGER,
-        nowMs + Math.max(5_000 * 2 ** transientRetries, receipt.retryAfterMs ?? 0)) : null;
+        nowMs + Math.max(Math.min(300_000, 5_000 * 2 ** Math.min(6, transientRetries)), receipt.retryAfterMs ?? 0)) : null;
       const status = receipt.status === 'succeeded' || receipt.status === 'held' ? 'succeeded' :
         defer || (receipt.status === 'failed' && !receipt.terminal && attempt < maxAttempts) ? 'queued' : 'dead_letter';
-      // Transient deferrals have a separate bounded allowance; the externally visible attempt still advances.
+      // Deferrals do not consume an ordinary attempt; the externally visible attempt still advances.
       this.db.prepare(`UPDATE m6_queue_jobs SET status = ?, ${clearLease}, checkpoint_json = ?, checkpoint_sha256 = ?, retry_at_ms = ?,
         attempt = ?, transient_retries = ?, outcome_reason = ?, outcome = ? WHERE job_key = ?`)
         .run(status, checkpointJson, checkpointSha256, retryAt, attempt - Number(defer), transientRetries + Number(defer),
@@ -366,13 +375,14 @@ function failureCheckpoint(reason: 'EXECUTION_THROWN' | 'CORRUPT_CHECKPOINT'): S
 export type ShiftDispatchStatus = 'drained' | 'cutoff' | 'deferred' | 'busy' | 'lease_lost';
 export class ShiftDispatchCutoff extends Error {}
 
-/** Drain available work sequentially; neither wait on another coordinator nor spin on deferred retries. */
-export async function dispatchShiftQueue({ store, shiftId, workerId, now, stopBeforeMs, execute }: {
+/** Drain work sequentially, waiting for backed-off work only under an explicit shift deadline. */
+export async function dispatchShiftQueue({ store, shiftId, workerId, now, stopBeforeMs, execute, sleep = delay }: {
   store: ShiftQueueStore;
   shiftId: string;
   workerId: string;
   now: () => number;
   stopBeforeMs?: number;
+  sleep?: (ms: number) => Promise<void>;
   execute: (lease: ShiftJobLease, signal: AbortSignal) => ShiftJobResult | Promise<ShiftJobResult>;
 }): Promise<ShiftDispatchStatus> {
   if (stopBeforeMs !== undefined) time.parse(stopBeforeMs);
@@ -386,10 +396,20 @@ export async function dispatchShiftQueue({ store, shiftId, workerId, now, stopBe
       if (cutoff()) return 'cutoff';
       const lease = store.claimNextJob({ ...owned, nowMs: claimTime, stopBeforeMs }, now);
       if (!lease) {
+        const at = now();
+        if (!store.renewShiftLease({ ...owned, nowMs: at })) return 'lease_lost';
         if (cutoff()) return 'cutoff';
-        const jobs = store.listJobs(shiftId, now());
+        const jobs = store.listJobs(shiftId, at);
         if (jobs.some(entry => entry.status === 'leased')) return 'lease_lost';
-        return jobs.some(entry => entry.status === 'queued') ? 'deferred' : 'drained';
+        const queued = jobs.filter(entry => entry.status === 'queued');
+        if (!queued.length) return 'drained';
+        if (stopBeforeMs === undefined) return 'deferred';
+        const next = Math.min(...queued.map(entry => entry.retryAfterMs ?? 0));
+        // Renew during long waits and never let an expired coordinator seal the shift.
+        const wait = Math.min(next, stopBeforeMs - at, leaseTtl / 4);
+        if (wait > 0) await sleep(wait);
+        if (!store.renewShiftLease({ ...owned, nowMs: now() })) return 'lease_lost';
+        continue;
       }
       const status = await executeLeasedJob(store, lease, now, execute, cutoff);
       if (status) return status;

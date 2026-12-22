@@ -31,14 +31,22 @@ function requireTarget(settings: Settings) {
 }
 
 type Target = ReturnType<typeof requireTarget>;
-async function checkCheckout({ repoDir, targetRevision }: Target) {
-  const host = await realpath(repoDir);
-  const git = async (...args: string[]) => (await exec('/usr/bin/git', ['-c', 'core.fsmonitor=false', ...args], {
-    cwd: host, timeout: 5_000, env: { PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
-      GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0' },
-  })).stdout.trimEnd();
-  if (await git('rev-parse', '--show-toplevel') !== host || await git('rev-parse', '--verify', 'HEAD') !== targetRevision ||
-      await git('status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none')) {
+const readGit = async (host: string, ...args: string[]) => (await exec('/usr/bin/git', ['-c', 'core.fsmonitor=false', ...args], {
+  cwd: host, timeout: 5_000, env: { PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0' },
+})).stdout.trimEnd();
+
+export async function checkTargetHead({ repoDir, targetRevision }: Pick<Target, 'repoDir' | 'targetRevision'>) {
+  const host = await realpath(repoDir).catch(() => { throw new CliError(3, 'DATE_FNS_CHECKOUT_UNAVAILABLE'); });
+  const head = await readGit(host, 'rev-parse', '--verify', 'HEAD').catch(() => { throw new CliError(3, 'DATE_FNS_CHECKOUT_UNAVAILABLE'); });
+  if (head !== targetRevision) throw new CliError(3, 'DATE_FNS_TARGET_REVISION_MISMATCH');
+  return host;
+}
+
+async function checkCheckout(target: Target) {
+  const host = await checkTargetHead(target);
+  if (await readGit(host, 'rev-parse', '--show-toplevel') !== host ||
+      await readGit(host, 'status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none')) {
     throw new CliError(3, 'DATE_FNS_CHECKOUT_NOT_PINNED_AND_CLEAN');
   }
   return host;
@@ -107,13 +115,15 @@ export function createDateFnsLivePorts({ env = process.env, fetch: transport = f
       return { schemaVersion: 1, target: settings.target, revision: source.targetRevision, ...(analysisId ? { analysisId } : {}),
         candidates: cases.map(({ finding: { issueKey, filePath, symbol, rule } }) => ({ issueKey, filePath, symbol, rule })), exclusions };
     },
-    async prepare({ settings, dbPath, deadline }) {
+    async prepare({ settings, dbPath, deadline, isExcluded }) {
       const source = requireTarget(settings);
       const [repoDir, executable] = await Promise.all([checkCheckout(source), resolveTirionElf(source.tirionBin)]);
       const { targetRevision, harnessDir } = source;
       const baseUrl = originFor(source).origin;
       const { cases } = await inventoryFor(settings);
-      if (settings.issueKeys.some(key => !cases.some(({ finding }) => finding.issueKey === key))) throw new CliError(5, 'DATE_FNS_ISSUE_NOT_MAPPED');
+      if (settings.issueKeys.some(key => !cases.some(({ finding }) => finding.issueKey === key) && !isExcluded?.(DATE_FNS_REPO, key))) {
+        throw new CliError(5, 'DATE_FNS_ISSUE_NOT_MAPPED');
+      }
       const root = await realpath(dirname(dbPath));
       const workRoot = join(root, 'date-fns-work');
       const writerState = join(root, 'date-fns-writers');

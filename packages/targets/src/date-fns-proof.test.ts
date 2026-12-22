@@ -16,6 +16,10 @@ it('recognizes the exact calibrated epoch with either literal syntax without los
   expect(args('new Date(Date.UTC(2025, 0, 1))')).toEqual([[new Date(Date.UTC(2025, 0, 1)), "'PP'"]]);
 });
 
+it('preserves an explicit NaN argument as a numeric sentinel', () => {
+  expect(args('NaN')).toEqual([[Number.NaN, "'PP'"]]);
+});
+
 const fault: FaultMapping = { originalFaultId: 'quote fault', testId: 'quoted tokens', assertionId: 'quoted literal',
   kind: 'regex-literal', originalRegex: '/a+/', replacementRegex: '/a/', expected: 'PP', actual: 'MMM d, y' };
 const failure = { id: fault.testId, title: fault.testId, fullName: fault.testId, status: 'failed', failureMessages: [] as string[] };

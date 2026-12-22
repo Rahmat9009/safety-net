@@ -2,6 +2,7 @@ import { closeSync, constants, fchmodSync, fstatSync, openSync } from 'node:fs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { AGENT_ROLES, AgentRoleSchema, type AgentRole } from '@safety-net/domain';
 import { z } from 'zod';
+import { tirionSessionReceipt, type TirionSessionReceipt } from './case-evidence.js';
 
 export { createBudgetedModelProvider, type BudgetedProviderContext } from './budgeted-model-provider.js';
 
@@ -76,6 +77,9 @@ export interface ModelBudgetSnapshot {
   shiftId: string;
   /** Omega, schema retries and auxiliary calls by role. Tirion has its own separate allowance. */
   byRole: RoleCounts;
+  /** All inference requests, including Tirion; metadata is counted separately. */
+  requestsByRole: RoleCounts;
+  failedRequests: number;
   omegaRequests: number;
   tirionSessions: number;
   tirionRequests: number;
@@ -215,12 +219,27 @@ export class ModelBudgetStore {
     });
   }
 
+  caseSessions(shiftId: string, caseId: string): TirionSessionReceipt[] {
+    return this.db.prepare(`SELECT s.session_key AS sessionKey, s.role, s.reserved_at_ms AS reservedAtMs,
+      (SELECT COUNT(*) FROM m55_budget_requests r WHERE r.session_key = s.session_key) AS requests,
+      (SELECT COUNT(*) FROM m6_budget_metadata m WHERE m.session_key = s.session_key) AS metadataRequests
+      FROM m55_budget_sessions s WHERE s.shift_id = ? AND s.case_id = ? ORDER BY s.reserved_at_ms, s.session_key`)
+      .all(id.parse(shiftId), id.parse(caseId)).map(row => tirionSessionReceipt.parse(row));
+  }
+
   getSnapshot(shiftId: string): ModelBudgetSnapshot {
     const key = id.parse(shiftId);
     return this.transaction('DEFERRED', () => {
       const shift = this.db.prepare('SELECT policy FROM m55_budget_shifts WHERE shift_id = ?').get(key);
       const limits = shift ? limitsSchema.parse(JSON.parse(z.string().parse(shift['policy']))) : this.limits;
       const byRole = roleCounts(role => this.roleUsage(key, role));
+      const counts = new Map(this.db.prepare('SELECT role, COUNT(*) AS used FROM m55_budget_requests WHERE shift_id = ? GROUP BY role')
+        .all(key).map(row => [row['role'], count.parse(row['used'])]));
+      const requestsByRole = roleCounts(role => counts.get(role) ?? 0);
+      const failedRequests = count.parse(this.db.prepare(`SELECT
+        (SELECT COUNT(*) FROM m55_budget_requests WHERE shift_id = ? AND json_extract(settlement, '$.status') = 'failed') +
+        (SELECT COUNT(*) FROM m6_budget_metadata m JOIN m55_budget_sessions s USING (session_key)
+          WHERE s.shift_id = ? AND json_extract(m.settlement, '$.status') = 'failed') AS failed`).get(key, key)?.['failed']);
       const omegaRequests = this.omegaUsage(key);
       const sessions = this.db.prepare(`SELECT s.session_key,
         (SELECT COUNT(*) FROM m55_budget_requests r WHERE r.session_key = s.session_key) AS used,
@@ -233,7 +252,7 @@ export class ModelBudgetStore {
       const tirionMetadataRequestsBySession = Object.fromEntries(metadataUsage);
       const tirionMetadataRequests = metadataUsage.reduce((sum, [, used]) => sum + used, 0);
       const totalLocalRequests = this.totalUsage(key);
-      return { shiftId: key, byRole, omegaRequests, tirionSessions: sessions.length, tirionRequests, tirionRequestsBySession,
+      return { shiftId: key, byRole, requestsByRole, failedRequests, omegaRequests, tirionSessions: sessions.length, tirionRequests, tirionRequestsBySession,
         tirionMetadataRequests, tirionMetadataRequestsBySession, totalLocalRequests, remaining: {
           byRole: roleCounts(role => limits.roleCaps[role] - byRole[role]),
           omegaRequests: limits.omegaReasoningCeiling - omegaRequests,

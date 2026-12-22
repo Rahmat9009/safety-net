@@ -318,6 +318,13 @@ it('composes all eight roles with independent artifact intake, budgets and real 
       omegaRequests: 4, tirionSessions: 2, tirionRequests: 2, totalLocalRequests: 6 } });
   expect(Object.keys(result.roleDigests)).toHaveLength(8);
   expect(result.handoffs).toEqual(storedHandoffs(f.options));
+  expect(result.publicEvidence).toMatchObject({ issue: f.options.inventory.issues[0]!.issueKey, symbol: 'distanceLabel',
+    history: { status: 'COMPLETE', revision: f.base }, challenge: { verdict: 'pass', comparisons: { historical: 1, public: 1, hidden: 3 } },
+    faults: [{ disposition: 'NEWLY_CAUGHT', baselineSurvival: expect.any(String), testFailure: expect.stringContaining(edge) }],
+    review: { testCommit: f.options.publication!.request.tree!.testCommit, repairCommit: f.options.publication!.request.tree!.head,
+      newTest: edge, checks: expect.arrayContaining(['Build', 'Mapped fault replay', expect.stringMatching(/^CI run /u)]) },
+    tirionSessions: expect.arrayContaining([{ role: 'Net Builder', requests: 1 }, { role: 'Fixer', requests: 1 }]
+      .map(receipt => expect.objectContaining(receipt))) });
   const canonical = /^[a-f0-9]{64}$/u;
   expect(result.handoffs.flatMap(entry => entry.envelope.artifactDigests).every(value => canonical.test(value))).toBe(true);
   expect(result.scoutDecision).toMatchObject({ decision: { artifactRefs: [expect.stringMatching(canonical)] } });
@@ -616,7 +623,7 @@ function shiftFixture() {
     return f;
   }
   const run = (stopBeforeMs = now() + 60_000, runner = store) => runProductionShift({ store: runner, shiftId,
-    workerId: 'fixture-coordinator', now, stopBeforeMs, loadCase, budget: { totalLocalCeiling: 20 } });
+    workerId: 'fixture-coordinator', now, stopBeforeMs, sleep: async ms => { clock.ms += ms; }, loadCase, budget: { totalLocalCeiling: 20 } });
   function raw(action: (db: DatabaseSync) => void) {
     const db = new DatabaseSync(path);
     try { action(db); } finally { db.close(); }
@@ -760,15 +767,13 @@ it('requeues a transient publication poll on attempt two and resumes at the pers
   const latestCi = gh.latestCi;
   gh.latestCi = vi.fn(latestCi).mockRejectedValueOnce(new RemoteError('TRANSIENT', 8_000))
     .mockRejectedValueOnce(new RemoteError('TRANSIENT', 11_000));
-  await expect(s.run()).resolves.toMatchObject({ status: 'deferred', failed: [],
-    carryover: [{ jobKey: 'network', attempt: 1, retryAfterMs: 8_000, reason: 'TRANSIENT' }] });
-  s.clock.ms += 7_999;
-  await expect(s.run(undefined, s.connect())).resolves.toMatchObject({ status: 'deferred', carryover: [{ attempt: 1, retryAfterMs: 1 }] });
-  s.clock.ms++;
-  await expect(s.run()).resolves.toMatchObject({ status: 'deferred', failed: [],
-    carryover: [{ jobKey: 'network', attempt: 2, retryAfterMs: 11_000, reason: 'TRANSIENT' }] });
-  s.clock.ms += 11_000;
-  await expect(s.run()).resolves.toMatchObject({ status: 'drained', completed: [{ jobKey: 'network', attempt: 3 }], failed: [], carryover: [] });
+  const start = s.now();
+  await expect(s.run(start + 7_999)).resolves.toMatchObject({ status: 'cutoff', failed: [],
+    carryover: [{ jobKey: 'network', attempt: 1, retryAfterMs: 1, reason: 'TRANSIENT' }] });
+  expect(s.now()).toBe(start + 7_999);
+  await expect(s.run(undefined, s.connect())).resolves.toMatchObject({ status: 'drained',
+    completed: [{ jobKey: 'network', attempt: 3 }], failed: [], carryover: [] });
+  expect(s.now()).toBe(start + 19_000);
   expect(f.generate).toHaveBeenCalledTimes(3);
   expect([f.state.pushes, f.state.creates, f.state.publications]).toEqual([1, 1, 1]);
 });

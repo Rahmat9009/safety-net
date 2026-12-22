@@ -86,7 +86,9 @@ export async function readVerifiedShiftBundle(bundleDir: string) {
     const directory = resolve(bundleDir);
     const paths = new Set(await listFiles(directory));
     if (!paths.delete(inventoryName)) throw new ShiftBundleError('MISSING_CHECKSUMS');
-    const inventory = readInventory(decodeEvidence(await readEvidence(directory, inventoryName)));
+    const inventoryText = decodeEvidence(await readEvidence(directory, inventoryName));
+    const inventory = readInventory(inventoryText);
+    assertPublic(inventoryText);
     for (const path of new Set([...requiredFiles, ...inventory.keys()])) {
       if (!paths.has(path) || !inventory.has(path)) throw new ShiftBundleError('MISSING_FILE');
     }

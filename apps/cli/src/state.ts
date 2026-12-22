@@ -8,10 +8,14 @@ import { shiftModes } from '@safety-net/server';
 import { z } from 'zod';
 import { CliError } from './options.js';
 
-export const schemaVersion = 2;
+export const schemaVersion = 3;
+const exclusions = z.array(z.strictObject({ issue: z.string(), caseId: z.string(), symbol: z.string().optional(),
+  reason: z.enum(['ISSUE_EXCLUDED_BY_CONFIG', 'ISSUE_ALREADY_PUBLISHED', 'ISSUE_ALREADY_MERGED', 'ISSUE_PUBLICATION_RECONCILIATION_REQUIRED']) }));
+export type ShiftExclusion = z.infer<typeof exclusions>[number];
 const schema = z.object({ shift_id: z.string(), queue_id: z.string(), mode: z.enum(shiftModes), target: z.enum(['boundary', 'date-fns']),
   repo: z.string(), revision: z.string(), started_ms: z.int(), deadline_ms: z.int(), max_cases: z.int(),
-  bundle_json: z.string().nullable(), plan_digest: z.string().nullable().default(null) });
+  bundle_json: z.string().nullable(), plan_digest: z.string().nullable().default(null),
+  exclusions_json: z.string().nullable().optional() });
 export type RunRow = z.infer<typeof schema>;
 export const statePath = (root: string, mode: ShiftMode) => join(root, mode, 'state.sqlite');
 
@@ -41,7 +45,10 @@ function migrate(db: DatabaseSync) {
     if (!db.prepare('PRAGMA table_info(cli_shifts)').all().some(column => column['name'] === 'plan_digest')) {
       db.exec('ALTER TABLE cli_shifts ADD COLUMN plan_digest TEXT');
     }
-    db.exec('PRAGMA user_version=2');
+    if (!db.prepare('PRAGMA table_info(cli_shifts)').all().some(column => column['name'] === 'exclusions_json')) {
+      db.exec('ALTER TABLE cli_shifts ADD COLUMN exclusions_json TEXT');
+    }
+    db.exec('PRAGMA user_version=3');
   });
 }
 
@@ -81,10 +88,19 @@ export function readRow(db: DatabaseSync, id: string): RunRow | undefined {
   const raw = db.prepare(`${select} WHERE shift_id=?`).get(id);
   return raw && schema.parse(raw);
 }
+export function priorLiveShifts(state: State, repo: string, id: string): RunRow[] {
+  return state.db.prepare(`${select} WHERE mode = 'live' AND repo = ? COLLATE NOCASE AND shift_id <> ? ORDER BY started_ms DESC, shift_id`)
+    .all(repo, id).map(value => schema.parse(value));
+}
+
+export function readExclusions(row: RunRow): ShiftExclusion[] {
+  return row.exclusions_json ? exclusions.parse(JSON.parse(row.exclusions_json)) : [];
+}
+
 export function register(state: State, row: RunRow) {
   state.db.prepare(`INSERT INTO cli_shifts (shift_id, queue_id, mode, target, repo, revision, started_ms, deadline_ms, max_cases,
-    bundle_json, plan_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(row.shift_id, row.queue_id, row.mode, row.target, row.repo,
-    row.revision, row.started_ms, row.deadline_ms, row.max_cases, row.bundle_json, row.plan_digest);
+    bundle_json, plan_digest, exclusions_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(row.shift_id, row.queue_id, row.mode, row.target, row.repo,
+    row.revision, row.started_ms, row.deadline_ms, row.max_cases, row.bundle_json, row.plan_digest, row.exclusions_json ?? null);
 }
 export function saveSnapshot(state: State, row: RunRow, options: Omit<WriteShiftBundleOptions, 'outputDir'>) {
   const result = state.db.prepare('UPDATE cli_shifts SET bundle_json=? WHERE shift_id=? AND bundle_json IS NULL')

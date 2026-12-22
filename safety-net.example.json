@@ -13,6 +13,7 @@
     "snapshot": ".safetynet/date-fns-inventory.json",
     "calibration": ".safetynet/date-fns-calibration.json",
     "issueKeys": [],
+    "excludeIssueKeys": [],
     "harnessDir": "~/.cache/safety-net/stryker-vitest1",
     "publication": { "enabled": false }
   }

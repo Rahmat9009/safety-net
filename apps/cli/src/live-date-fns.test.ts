@@ -4,7 +4,10 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pollSonar } from '@safety-net/integrations';
-import { digestText, TIRION_TOTAL_LOCAL_LIMIT } from '@safety-net/orchestration';
+import { GatekeeperStore, digestText, TIRION_TOTAL_LOCAL_LIMIT } from '@safety-net/orchestration';
+import { branchForCase } from '@safety-net/integrations';
+import { findRun, openState } from './state.js';
+import { h1Candidate, policy } from '../../../tests/fixtures/gatekeeper-platform.js';
 import { resolveTirionElf } from '@safety-net/workers';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { runCli } from './index.js';
@@ -121,6 +124,51 @@ it('constructs pinned live cases, gates scope on calibration, and lets repeated 
     debtSurgeons: { entryPath: sourcePath, callStyle: 'spread', environment: { isolation: 'linux' }, workerTimeoutMs: 1_200_000 } });
   expect(selected.inventory.scopeFor(selected.inventory.issues[0]!)).toMatchObject({ testPath, decisionId: 'boundary' });
   await expect(prepare(await settings('resume', '--issue', 'not-mapped'))).rejects.toThrow('DATE_FNS_ISSUE_NOT_MAPPED');
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('refuses a stale configured revision before calling any live port or registering a shift', async () => {
+  options['targetRevision'] = 'f'.repeat(40);
+  await configure();
+  const live = { doctor: vi.fn(), prepare: vi.fn() };
+  const output = vi.fn<(text: string) => void>();
+  await expect(runCli(['run', '--config', configPath, '--shift-id', 'stale', '--json'], { cwd: root, env, live, write: output }))
+    .resolves.toBe(3);
+  expect(JSON.parse(output.mock.calls[0]![0])).toEqual({ error: 'DATE_FNS_TARGET_REVISION_MISMATCH' });
+  expect(live.doctor).not.toHaveBeenCalled();
+  expect(live.prepare).not.toHaveBeenCalled();
+  await expect(findRun(join(root, 'state'), 'stale', 'live')).resolves.toBeUndefined();
+});
+
+it.each(['PR_PENDING', 'MERGED_PENDING_MAIN'] as const)('skips a previously published %s issue and an explicit exclusion in a new shift', async prior => {
+  options['issueKeys'] = [formatIssue, 'z-second'];
+  if (prior === 'MERGED_PENDING_MAIN') {
+    // Merged findings may no longer appear in the new scan at all.
+    await writeFile(join(root, 'inventory.json'), JSON.stringify({ schemaVersion: 1, revision, analysisId: 'new-scan',
+      issues: issues.filter(item => item.key !== formatIssue) }));
+  }
+  await writeFile(configPath, JSON.stringify({ schemaVersion: 1, mode: 'live', stateDir: 'state',
+    excludeIssueKeys: ['z-second'], dateFns: options }));
+  const state = await openState(join(root, 'state'), 'live');
+  const gatekeeper = new GatekeeperStore(state.queue.databasePath);
+  try {
+    const candidate = { ...h1Candidate, caseId: 'old-case', repo: DATE_FNS_REPO.toLowerCase(), issueKey: formatIssue };
+    gatekeeper.start(undefined, { schemaVersion: 1, candidate, policy: { ...policy, repo: candidate.repo },
+      branch: branchForCase(candidate.caseId), state: prior, pr: 9, prUrl: `https://github.com/${candidate.repo}/pull/9` }, Date.now());
+  } finally { gatekeeper.close(); state.close(); }
+  const fetch = noNetwork();
+  const live = { ...createDateFnsLivePorts({ env, fetch }), doctor: async () => ({ ready: true }) };
+  const output = vi.fn<(text: string) => void>();
+  await expect(runCli(['run', '--config', configPath, '--shift-id', 'next', '--json'], { cwd: root, env, live, write: output }))
+    .resolves.toBe(0);
+  expect(JSON.parse(output.mock.calls[0]![0])).toMatchObject({ status: 'sealed', summary: { counts: { total: 2, uniqueJobs: 0 } } });
+  const stored = await findRun(join(root, 'state'), 'next', 'live');
+  expect(stored?.jobs).toEqual([]);
+  expect(JSON.parse(stored!.row.bundle_json!).cases).toEqual(expect.arrayContaining([
+    expect.objectContaining({ issue: formatIssue, outcome: 'OUT_OF_SCOPE',
+      reason: prior === 'PR_PENDING' ? 'ISSUE_ALREADY_PUBLISHED' : 'ISSUE_ALREADY_MERGED' }),
+    expect.objectContaining({ issue: 'z-second', outcome: 'OUT_OF_SCOPE', reason: 'ISSUE_EXCLUDED_BY_CONFIG' }),
+  ]));
   expect(fetch).not.toHaveBeenCalled();
 });
 
