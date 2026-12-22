@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -142,6 +142,27 @@ it('preserves a failed lint check, missing build evidence, and a failure in a di
   expect(evidence.suites.map(run => run.outcome)).toEqual(['FAIL', 'FAIL']);
   expect(evidence.coverage?.passed).toBe(false);
 }, 60_000);
+
+it('resolves vitest/config from the generated ESM config in a Stryker sandbox', async () => {
+  const options = await fixture(boundary);
+  await createTargetRunner(options)(async target => {
+    // Mimic Stryker copying the configs, without relying on its optional dependency symlinks or harness.
+    const report = await runTargetStryker({ ...target, execute: async (_file, [, configPath]) => {
+      const config = JSON.parse(await readFile(configPath!, 'utf8')) as {
+        tempDirName: string; vitest: { configFile: string }; jsonReporter: { fileName: string };
+      };
+      const sandbox = join(resolve(target.root, config.tempDirName), 'sandbox-fixture');
+      await mkdir(sandbox, { recursive: true });
+      const vitestConfig = join(sandbox, config.vitest.configFile);
+      await copyFile(join(target.root, config.vitest.configFile), vitestConfig);
+      await writeFile(join(sandbox, 'vitest.config.ts'), "import { defineConfig } from 'vitest/config';\nexport default defineConfig({ test: {} });\n");
+      const result = await target.execute(process.execPath, [vitestConfig]);
+      if (result.passed) await writeFile(config.jsonReporter.fileName, JSON.stringify({ schemaVersion: '1.0', files: {} }));
+      return result;
+    } }, options, sourcePath, testPath);
+    expect(report.counts.total).toBe(0);
+  });
+});
 
 const harness = process.env['DATE_FNS_STRYKER_HARNESS'];
 it.runIf(!!harness)('uses real Stryker 8 and Vitest 1 to verify a surviving, then killed, covered fault', async () => {
