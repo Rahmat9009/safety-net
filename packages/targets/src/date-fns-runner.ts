@@ -100,7 +100,10 @@ export function createTargetRunner(options: RunOptions) {
         const env = { PATH: [join(root, 'node_modules/.bin'), dirname(node), '/usr/bin', '/bin'].join(delimiter),
           HOME: output, TMPDIR: temp, CI: 'true', TZ: environment.timezone, LANG: environment.locale, LC_ALL: environment.locale,
           npm_config_offline: 'true', npm_config_userconfig: '/dev/null', npm_config_globalconfig: join(output, 'empty-global.npmrc'),
-          PACKAGE_OUTPUT_PATH: join(output, 'package'), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+          PACKAGE_OUTPUT_PATH: join(output, 'package'), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+          // The pinned packaging script still runs both Babel passes, tsc, and package assembly.
+          ...(file === '/usr/bin/bash' && args.length === 1 && args[0] === 'scripts/build/package.sh' ?
+            { PACKAGE_SKIP_BEAUTIFY: '1', PACKAGE_SKIP_CDN: '1' } : {}) };
         const harnessDeps = harness ? await realpath(join(harnessDir, 'node_modules')) : undefined;
         if (harnessDeps && basename(harnessDeps) !== 'node_modules') throw new Error('UNSAFE_DATE_FNS_HARNESS');
         const argv = ['--unshare-all', '--die-with-parent', '--new-session', '--cap-drop', 'ALL', '--ro-bind', '/usr', '/usr',

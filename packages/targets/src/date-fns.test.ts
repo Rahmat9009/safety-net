@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { environmentDigest } from '@safety-net/challenger';
 import { SonarClient, type SonarIssue } from '@safety-net/integrations';
 import { evaluateProof } from '@safety-net/mutation';
-import { digestText, engineeringGate, mapCandidateFault, mappedFaultPassed, rankInventory,
+import { digestText, engineeringGate, mapCandidateFault, mappedFaultPassed, rankInventory, runMappedFaultCheck,
   type CandidateSnapshot, type FaultMapping } from '@safety-net/orchestration';
 import { createDateFnsAdapters, mapSonarIssuesToFindings, readDateFnsFindings } from './date-fns.js';
 import { exposedArguments, runTargetStryker } from './date-fns-proof.js';
@@ -42,11 +42,12 @@ function git(args: string[]) {
       GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' } }).trim();
 }
 
-async function fixture(source: string, scripts: Record<string, string> = { lint: 'node --check lint.mjs', build: 'tsc --outDir dist' }, extraSuite = false) {
+async function fixture(source: string, scripts: Record<string, string> = { lint: 'node --check lint.mjs', build: 'tsc --outDir dist' },
+  extraSuite = false, originalTests = baseTests) {
   await mkdir(join(repoDir, 'src/format'), { recursive: true });
   await mkdir(join(root, 'work'));
   await writeFile(join(repoDir, sourcePath), source);
-  await writeFile(join(repoDir, testPath), baseTests);
+  await writeFile(join(repoDir, testPath), originalTests);
   await writeFile(join(repoDir, 'package.json'), JSON.stringify({ type: 'module', scripts }));
   await writeFile(join(repoDir, 'tsconfig.json'), JSON.stringify({ include: ['src'], compilerOptions: { target: 'ES2022', module: 'NodeNext',
     moduleResolution: 'NodeNext', strict: true, skipLibCheck: true } }));
@@ -131,6 +132,34 @@ it('binds trusted engineering evidence and mapped Vitest failures to the same tr
   expect(await readFile(join(repoDir, sourcePath), 'utf8')).toBe(boundary);
 }, 60_000);
 
+it.each([true, false])('replays a repaired regex and requires the locked test to catch it (caught: %s)', async catches => {
+  const original = format.replace("?.join('')", `?.map(token => token.replaceAll("'", '')).join('_')`);
+  const source = original.replace('P+p+|P+|p+', 'P+(?:p+)?|p+');
+  const start = original.indexOf(regex);
+  const fault: FaultMapping = { kind: 'regex-literal', originalRegex: regex,
+    replacementRegex: regex.replace(")+('|$)", ")('|$)"), originalFaultId: 'quoted-token-fault',
+    testId: 'quoted tokens', assertionId: 'quoted literal', expected: 'PP', actual: '_PP_' };
+  const originalTests = baseTests.replace("format(3)).toBe('short')", "format('P')).toBe('P')");
+  const options = await fixture(original, {}, false, originalTests);
+  const edited = originalTests +
+    `test('quoted tokens', () => expect(format(${JSON.stringify(catches ? "'PP'" : 'P')})).toBe(${JSON.stringify(catches ? 'PP' : 'P')}));\n`;
+  const candidate = { source, files: { [sourcePath]: source, [testPath]: edited }, digest: digestText(source),
+    testTree: digestText(edited), environment: environmentDigest(environment), acceptedAtMs: Date.now() };
+  const { debtSurgeons } = createDateFnsAdapters(options);
+  const execute = vi.fn(async (mutant: string, mapping: FaultMapping) => {
+    const observation = await debtSurgeons.mapped(candidate, mutant, mapping);
+    expect(observation.mutated.map(run => run.outcome)).toEqual(catches ? ['FAIL', 'FAIL'] : ['PASS', 'PASS']);
+    expect(observation.restored.outcome).toBe('PASS');
+    return observation;
+  });
+  const check = await runMappedFaultCheck({ source, symbol: 'format', helper: undefined, fault, execute,
+    scope: { original, span: { start, end: start + regex.length }, decisionId: 'longFormattingTokensRegExp' },
+    environment: candidate.environment, testTree: candidate.testTree, tests: ['nearby', fault.testId] });
+  expect(execute).toHaveBeenCalledOnce();
+  if (catches) expect(check).toHaveProperty('observation');
+  else expect(check).toEqual({ reason: 'MAPPED_FAULT_DENIED' });
+}, 30_000);
+
 it('preserves a failed lint check, missing build evidence, and a failure in a different test file', async () => {
   const options = await fixture(boundary, { lint: 'node --check invalid.mjs' }, true);
   // An explicitly failing script is not green, and the package test result is not limited to the selected test file.
@@ -141,6 +170,32 @@ it('preserves a failed lint check, missing build evidence, and a failure in a di
   expect(evidence.build).toBeUndefined();
   expect(evidence.suites.map(run => run.outcome)).toEqual(['FAIL', 'FAIL']);
   expect(evidence.coverage?.passed).toBe(false);
+}, 60_000);
+
+it.each([false, true])('passes build-only packaging flags and rejects tracked build writes (writes: %s)', async writes => {
+  const options = await fixture(boundary, { lint: `node --check lint.mjs && node -e 'if (process.env.PACKAGE_SKIP_CDN || process.env.PACKAGE_SKIP_BEAUTIFY) process.exit(1)'` });
+  await mkdir(join(repoDir, 'scripts/build'), { recursive: true });
+  await writeFile(join(repoDir, 'scripts/build/package.sh'), `set -eu
+  test "$PACKAGE_SKIP_BEAUTIFY" = 1
+  test "$PACKAGE_SKIP_CDN" = 1
+  test "$npm_config_offline" = true
+  test -z "\${TEST_FLATTEN-}"
+  ${writes ? "printf 'modified' > lint.mjs" : 'mkdir -p "$PACKAGE_OUTPUT_PATH" && touch "$PACKAGE_OUTPUT_PATH/package.json"'}
+  `);
+  git(['add', 'scripts/build/package.sh']);
+  const targetRevision = git(['commit-tree', git(['write-tree']), '-p', options.targetRevision, '-m', 'fixture package script']);
+  const { debtSurgeons } = createDateFnsAdapters({ ...options, targetRevision });
+  const snapshot = { source: repaired, digest: digestText(repaired), files: { [sourcePath]: repaired, [testPath]: tests },
+    testTree: digestText(tests), acceptedAtMs: Date.now(), environment: environmentDigest(environment) };
+  if (writes) {
+    await expect(debtSurgeons.engineering(snapshot)).rejects.toThrow('update-index --refresh');
+    return;
+  }
+  const evidence = await debtSurgeons.engineering(snapshot);
+  expect(engineeringGate(evidence, { sourcePath, candidateDigest: snapshot.digest, environment: snapshot.environment,
+    tests: ['nearby', 'exact boundary'], afterMs: snapshot.acceptedAtMs, now: Date.now(), testTree: snapshot.testTree })).toBeUndefined();
+  expect(evidence.gitTree?.base).toBe(targetRevision);
+  expect(evidence.coverage?.lcov).toContain(`SF:${sourcePath}`);
 }, 60_000);
 
 it('resolves vitest/config from the generated ESM config in a Stryker sandbox', async () => {
