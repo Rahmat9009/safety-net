@@ -1,5 +1,6 @@
 import ts from 'typescript';
-import { exportedFunction, referencedPrivateInitializers } from '../../workers/src/source-bindings.js';
+import { sourceDigest } from '../../challenger/src/index.js';
+import { exportedFunction, referencedPrivateInitializer, referencedPrivateInitializers } from '../../workers/src/source-bindings.js';
 import type { SuiteRun } from '../../mutation/src/prover.js';
 import type { PublicationTree } from './publication-tree.js';
 
@@ -88,6 +89,62 @@ function regexMatches(file: ts.SourceFile, symbol: string, fault: Extract<FaultM
   return matches;
 }
 
+type RegexScope = { original: string; span: { start: number; end: number }; decisionId?: string };
+type RegexFault = Extract<FaultMapping, { kind: 'regex-literal' }>;
+
+function scopedRegex(file: ts.SourceFile, symbol: string, fault: RegexFault, scope: RegexScope) {
+  const original = ts.createSourceFile('original.ts', scope.original, ts.ScriptTarget.Latest, true);
+  const entry = exportedFunction(original, symbol);
+  const candidate = exportedFunction(file, symbol);
+  if (!entry || !candidate || !scope.decisionId) return;
+  const initializer = referencedPrivateInitializer(original, entry.body, scope.span.start, scope.span.end);
+  const named = (node: ts.Expression) => ts.isVariableDeclaration(node.parent) &&
+    ts.isIdentifier(node.parent.name) && node.parent.name.text === scope.decisionId;
+  if (!initializer || !named(initializer) || !ts.isRegularExpressionLiteral(initializer) ||
+      initializer.getText(original) !== fault.originalRegex) return;
+  const matches = [...referencedPrivateInitializers(file, candidate.body)].filter(named);
+  const [node] = matches;
+  return matches.length === 1 && node && ts.isRegularExpressionLiteral(node) ? node : undefined;
+}
+
+function rebaseRegex(candidate: string, { originalRegex, replacementRegex }: RegexFault) {
+  if (originalRegex === replacementRegex || ![originalRegex, replacementRegex, candidate].every(isRegexLiteral)) return;
+  if (candidate === originalRegex) return replacementRegex;
+  const parts = (literal: string): [string, string] => {
+    const end = literal.lastIndexOf('/');
+    return [literal.slice(1, end), literal.slice(end + 1)];
+  };
+  const [original, flags] = parts(originalRegex);
+  const [replacement, mutatedFlags] = parts(replacementRegex);
+  const [repaired, repairedFlags] = parts(candidate);
+  if (flags !== mutatedFlags) {
+    // A flags-only mutation can move across a pattern repair, but not across a separate flags edit.
+    const mutated = `/${repaired}/${mutatedFlags}`;
+    return original === replacement && repairedFlags === flags && isRegexLiteral(mutated) ? mutated : undefined;
+  }
+  let start = 0;
+  while (start < original.length && original[start] === replacement[start]) start++;
+  let end = original.length;
+  let replacementEnd = replacement.length;
+  while (end > start && replacementEnd > start && original[end - 1] === replacement[replacementEnd - 1]) {
+    end--;
+    replacementEnd--;
+  }
+  // A contiguous edit must retain its local pattern context and identify exactly one site.
+  // Never guess across a rewritten clause or search the flags for a pattern edit.
+  const context = 6;
+  const from = Math.max(0, start - context);
+  const to = Math.min(original.length, end + context);
+  const anchor = original.slice(from, to);
+  if (anchor.length < context) return;
+  const at = repaired.indexOf(anchor);
+  if (at < 0 || repaired.indexOf(anchor, at + 1) >= 0 || (from === 0 && at !== 0) ||
+      (to === original.length && at + anchor.length !== repaired.length)) return;
+  const offset = at + start - from;
+  const mutated = `/${repaired.slice(0, offset)}${replacement.slice(start, replacementEnd)}${repaired.slice(offset + end - start)}/${repairedFlags}`;
+  return mutated !== candidate && isRegexLiteral(mutated) ? mutated : undefined;
+}
+
 function comparisonMatches(file: ts.SourceFile, symbol: string, helper: string | undefined,
   fault: Exclude<FaultMapping, { kind: 'regex-literal' }>) {
   if (!operators.includes(fault.operator) || !operators.includes(fault.replacement) || fault.operator === fault.replacement ||
@@ -112,9 +169,14 @@ function comparisonMatches(file: ts.SourceFile, symbol: string, helper: string |
 }
 
 /** Map a frozen logical fault, not a Stryker ID or stale source offset. Ambiguity is a hold. */
-export function mapCandidateFault(source: string, symbol: string, helper: string | undefined, fault: FaultMapping) {
+export function mapCandidateFault(source: string, symbol: string, helper: string | undefined, fault: FaultMapping, scope?: RegexScope) {
   if (fault.expected === fault.actual) return undefined;
   const file = ts.createSourceFile('candidate.ts', source, ts.ScriptTarget.Latest, true);
+  if (fault.kind === 'regex-literal' && scope) {
+    const node = scopedRegex(file, symbol, fault, scope);
+    const replacement = node && rebaseRegex(node.getText(file), fault);
+    return node && replacement ? source.slice(0, node.getStart(file)) + replacement + source.slice(node.end) : undefined;
+  }
   const matches = fault.kind === 'regex-literal' ? regexMatches(file, symbol, fault) : comparisonMatches(file, symbol, helper, fault);
   const match = matches.length === 1 ? matches[0] : undefined;
   const replacement = fault.kind === 'regex-literal' ? fault.replacementRegex : fault.replacement;
@@ -124,6 +186,22 @@ export function mapCandidateFault(source: string, symbol: string, helper: string
 export interface FaultObservation {
   restored: SuiteRun;
   mutated: readonly (SuiteRun & { failure?: { testId: string; assertionId: string; expected: string; actual: string } })[];
+}
+
+export async function runMappedFaultCheck(input: {
+  source: string; symbol: string; helper: string | undefined; scope: RegexScope; fault: FaultMapping;
+  environment: string; testTree: string; tests: readonly string[];
+  execute(mutated: string, fault: FaultMapping): Promise<FaultObservation>;
+}): Promise<{ observation: FaultObservation } | { reason: 'MAPPED_FAULT_DENIED' }> {
+  const { source, symbol, helper, scope, fault, tests, execute, environment, testTree } = input;
+  const mutated = mapCandidateFault(source, symbol, helper, fault, scope);
+  if (mutated && tests.includes(fault.testId)) {
+    const observation = await execute(mutated, fault);
+    if (mappedFaultPassed(observation, fault, { environment, testTree, tests, restored: sourceDigest(source), mutated: sourceDigest(mutated) })) {
+      return { observation };
+    }
+  }
+  return { reason: 'MAPPED_FAULT_DENIED' };
 }
 
 export function mappedFaultPassed(observation: FaultObservation, fault: FaultMapping, context: {
