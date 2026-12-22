@@ -30,8 +30,10 @@ export async function diagnose(settings: Settings, cwd: string, live: LivePorts 
   } catch { checks.push({ name: 'sqlite', ready: false, detail: 'A writable private state directory is required.' }); }
   finally { if (probe) await rm(probe, { recursive: true, force: true }); }
   if (settings.mode === 'live') {
-    const ready = settings.target !== 'boundary' && live !== undefined && await live.doctor(settings).then(value => value.ready).catch(() => false);
-    checks.push({ name: 'live-adapters', ready, detail: ready ? 'Trusted host readiness check' : 'No verified, authorized live adapters.' });
+    const readiness = settings.target === 'date-fns' && live ? await live.doctor(settings).catch(() => undefined) : undefined;
+    if (readiness?.checks) checks.push(...readiness.checks);
+    checks.push({ name: 'live-adapters', ready: readiness?.ready ?? false,
+      detail: readiness?.ready ? 'Trusted host readiness check' : 'No verified, authorized live adapters.' });
   } else {
     const ready = settings.target === 'boundary' && await fixtureTarget(cwd, settings.stateDir, 1).then(() => true).catch(() => false);
     checks.push({ name: 'boundary', ready, detail: ready ? 'Synthetic boundary control only; not live calibration.' : 'Offline boundary fixture is unavailable.' });

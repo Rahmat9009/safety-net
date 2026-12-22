@@ -1,13 +1,14 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { homedir } from 'node:os';
 import { parseArgs } from 'node:util';
 import { isPublicId } from '@safety-net/server';
 import { z } from 'zod';
 
 export const commands = {
-  doctor: [], discover: ['target'], plan: ['target', 'hours', 'max-cases', 'duration-minutes'],
-  run: ['target', 'max-cases', 'duration-minutes', 'shift-id', 'fixture'], status: ['run'], resume: ['run'],
-  replay: ['case', 'verify'], drill: ['scenario', 'shift-id'], reconcile: ['case'], report: ['run'], serve: ['run', 'host', 'port'],
+  doctor: ['target'], discover: ['target', 'issue'], plan: ['target', 'issue', 'hours', 'max-cases', 'duration-minutes'],
+  run: ['target', 'issue', 'max-cases', 'duration-minutes', 'shift-id', 'fixture'], status: ['run'], resume: ['run', 'target', 'issue'],
+  replay: ['case', 'verify'], drill: ['scenario', 'shift-id'], reconcile: ['case', 'target'], report: ['run'], serve: ['run', 'host', 'port'],
   verify: ['run', 'level'],
 } as const;
 export type Command = keyof typeof commands;
@@ -22,7 +23,8 @@ const stringOptions = ['config', 'mode', 'target', 'hours', 'max-cases', 'durati
 const booleanOptions = ['help', 'json', 'verify'] as const;
 export function argumentsFor(args: readonly string[]) {
   try {
-    const options = { ...Object.fromEntries(stringOptions.map(name => [name, { type: 'string' }] as const)),
+    const options: Record<string, { type: 'string' | 'boolean'; multiple?: true }> = { issue: { type: 'string', multiple: true },
+      ...Object.fromEntries(stringOptions.map(name => [name, { type: 'string' }] as const)),
       ...Object.fromEntries(booleanOptions.map(name => [name, { type: 'boolean' }] as const)) };
     const { values, positionals, tokens } = parseArgs({ args: [...args], options, allowPositionals: true, tokens: true });
     const [name] = positionals;
@@ -31,11 +33,13 @@ export function argumentsFor(args: readonly string[]) {
     const allowed = new Set<string>([...common, ...(command === undefined ? [] : commands[command])]);
     const seen = new Set<string>();
     for (const token of tokens) if (token.kind === 'option') {
-      if (!allowed.has(token.name) || seen.has(token.name)) throw failUsage();
+      if (!allowed.has(token.name) || (token.name !== 'issue' && seen.has(token.name))) throw failUsage();
       seen.add(token.name);
     }
-    return { command, get: (key: (typeof stringOptions)[number]) => typeof values[key] === 'string' ? values[key] : undefined,
-      has: (key: (typeof booleanOptions)[number]) => values[key] === true };
+    return { command, get: (key: (typeof stringOptions)[number]) => {
+      const value = values[key];
+      return typeof value === 'string' ? value : undefined;
+    }, issues: Array.isArray(values['issue']) ? values['issue'] as string[] : [], has: (key: (typeof booleanOptions)[number]) => values[key] === true };
   } catch { throw failUsage(); }
 }
 export type Arguments = ReturnType<typeof argumentsFor>;
@@ -46,9 +50,14 @@ const host = z.enum(['127.0.0.1', '::1']);
 const maxCases = z.int().min(1).max(100);
 const duration = z.int().min(1).max(24 * 60);
 const port = z.int().min(0).max(65_535);
+export const issueKey = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/u);
+const issueKeys = z.array(issueKey).max(1000);
 const schema = z.strictObject({ schemaVersion: z.literal(1), mode: mode.optional(), target: target.optional(), stateDir: short.optional(),
   maxCases: maxCases.optional(), durationMinutes: duration.optional(), host: host.optional(), port: port.optional(),
-  dateFns: z.strictObject({ repoDir: short, targetRevision: z.string().regex(/^[a-f0-9]{40}$/u), snapshot: short }).optional() });
+  dateFns: z.strictObject({ repoDir: short, targetRevision: z.string().regex(/^[a-f0-9]{40}$/u), snapshot: short.optional(),
+    issueKeys: issueKeys.optional(), ollamaBaseUrl: short.optional(), tirionBin: short.optional(), harnessDir: short.optional(),
+    calibration: short.optional(), publication: z.strictObject({ enabled: z.boolean(), workflowId: z.int().positive().optional() }).optional(),
+  }).optional() });
 
 function setting<T>(schema: z.ZodType<T>, raw: unknown): T {
   const result = schema.safeParse(raw);
@@ -76,16 +85,25 @@ export async function loadSettings(args: Arguments, cwd: string, env: NodeJS.Pro
   if (args.get('hours') !== undefined && args.get('duration-minutes') !== undefined) throw failUsage();
   const hours = numeric(args.get('hours'));
   const chosenMode = setting(mode, args.get('mode') ?? file.mode ?? env['SAFETY_NET_MODE'] ?? 'local');
-  return { mode: chosenMode, target: setting(target, args.get('target') ?? file.target ?? (chosenMode === 'live' ? 'date-fns' : 'boundary')),
+  const chosenTarget = setting(target, args.get('target') ?? file.target ?? (chosenMode === 'live' ? 'date-fns' : 'boundary'));
+  if (args.issues.length && chosenTarget !== 'date-fns' && !(args.command === 'resume' && !args.get('target'))) throw failUsage();
+  const dateFns = file.dateFns;
+  const path = (value: string) => resolve(cwd, value.startsWith('~/') ? resolve(homedir(), value.slice(2)) : value);
+  const selectedIssues = [...new Set(args.issues.length ? setting(issueKeys, args.issues) : dateFns?.issueKeys)];
+  return { mode: chosenMode, target: chosenTarget, issueKeys: selectedIssues,
     stateDir: resolve(cwd, setting(short, file.stateDir ?? env['SAFETY_NET_STATE_DIR'] ?? '.safetynet')),
     maxCases: setting(maxCases, numeric(args.get('max-cases')) ?? file.maxCases ?? 1),
     durationMinutes: setting(duration, hours === undefined ? numeric(args.get('duration-minutes')) ?? file.durationMinutes ?? 7 * 60 : hours * 60),
     host: setting(host, args.get('host') ?? file.host ?? '127.0.0.1'), port: setting(port, numeric(args.get('port')) ?? file.port ?? 4317),
-    dateFns: file.dateFns && { ...file.dateFns, repoDir: resolve(cwd, file.dateFns.repoDir), snapshot: resolve(cwd, file.dateFns.snapshot) } };
+    dateFns: dateFns && { ...dateFns, repoDir: path(dateFns.repoDir), snapshot: dateFns.snapshot && path(dateFns.snapshot),
+      calibration: dateFns.calibration && path(dateFns.calibration),
+      ollamaBaseUrl: dateFns.ollamaBaseUrl ?? env['OLLAMA_BASE_URL'],
+      tirionBin: path(dateFns.tirionBin ?? env['TIRION_BIN'] ?? '~/.local/bin/tirion'),
+      harnessDir: path(dateFns.harnessDir ?? '~/.cache/safety-net/stryker-vitest1') } };
 }
 export type Settings = Awaited<ReturnType<typeof loadSettings>>;
 
 export function help(command?: Command): string {
-  if (command) return `Usage: sn ${command} [${[...commands[command], ...common].map(name => `--${name}`).join(' | ')}]`;
+  if (command) return `Usage: sn ${command} [${[...commands[command], ...common].map(name => name === 'issue' ? '--issue <key> (repeatable)' : `--${name}`).join(' | ')}]`;
   return `Safety Net · local-first shift evidence\nUsage: sn <command> [--config <file>] [--mode local|drill|live] [--json]\nCommands: ${Object.keys(commands).join(', ')}\nUse sn <command> --help for its options.`;
 }
