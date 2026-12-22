@@ -28,6 +28,7 @@ interface StageContext {
   activities: DurableToolJournal;
   binding: string;
   generation: number;
+  assertActive(): void;
 }
 
 function setState(progress: CaseProgress, state: CaseState, reason: string = state) {
@@ -50,13 +51,17 @@ function publicationSummary({ state, disposition, reason, pr, prUrl, retryAfterM
     ...(retryAfterMs === undefined ? {} : { retryAfterMs }) };
 }
 
-export function createCaseStages({ options, ledger, budget, activities, binding, generation }: StageContext) {
+export function createCaseStages({ options, ledger, budget, activities, binding, generation, assertActive }: StageContext) {
   const { shiftId, caseId, revision, deadline, dbPath, netBuilders, debtSurgeons, publication, executionMode } = options;
   const identity = { shiftId, caseId, revision };
   const now = options.now ?? Date.now;
   const snapshot = () => budget.getSnapshot(shiftId);
   const allowed = () => ledger.listAllowedArtifacts(caseId, revision);
   const receipts = () => ledger.listHandoffs(caseId, revision);
+  const compute = <T>(run: () => Promise<T>) => runCaseComputeExclusive(() => {
+    assertActive();
+    return run();
+  });
   const register = (producerRole: AgentRole, kind: string, digest: string) => {
     ledger.recordArtifact({ caseId, revision, producerRole, kind, digest });
     return digest;
@@ -81,7 +86,7 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
   async function decide<T>(step: string, execute: () => Promise<T>, uncertain: T): Promise<T> {
     const idempotencyKey = job(step);
     const result = await activities.executeDurableStep({ taskId: binding, epochId: ROLE_POLICY_VERSION, stepId: step,
-      idempotencyKey, stepKind: 'activity', input: identity, execute: async () => JSON.stringify(await runCaseComputeExclusive(execute)),
+      idempotencyKey, stepKind: 'activity', input: identity, execute: async () => JSON.stringify(await compute(execute)),
       reconcileUncertain: () => ({ outcome: 'hold', reason: 'MODEL_DECISION_UNCERTAIN' }) });
     // A crashed dispatch keeps its budget charge. Never issue a replacement on uncertainty.
     if (result.status === 'held' && result.reason === 'JOURNAL_STEP_BUSY') throw new Error(result.reason);
@@ -110,7 +115,7 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
     return async invocation => {
       try {
         const queuedAtMs = now();
-        return await runCaseComputeExclusive(() => {
+        return await compute(() => {
           const timeoutMs = invocation.timeoutMs - Math.max(0, now() - queuedAtMs);
           if (timeoutMs <= 0) throw new Error('INVALID_WORKER_BUDGET');
           return driver({ ...invocation, timeoutMs });
@@ -167,7 +172,9 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
     const planStep = 'challenger-plan';
     const planHold = { status: 'HOLD', reason: 'INVALID_AGENT_OUTPUT', roleDigest: getRoleDigest('Challenger'), attempts: 0 } as const;
     const target = publication?.controller.policy;
-    const net = await runNetBuilders({ ...identity, dbPath, deadline, now, files, pinnedSha, history, freeze, verify,
+    const net = await runNetBuilders({ ...identity, dbPath, deadline, now, files, pinnedSha,
+      history: candidate => { assertActive(); return history(candidate); },
+      freeze: candidate => compute(() => freeze(candidate)), verify: (...args) => compute(() => verify(...args)),
       ...(workerTimeoutMs === undefined ? {} : { workerTimeoutMs }),
       finding: selected, scope: selected.scope, environment: environmentDigest(debtSurgeons.environment),
       ...(target ? { publicationTarget: { repo: target.repo, project: target.project } } : {}), worker: writer('Net Builder', 1),
@@ -227,6 +234,8 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
     const test = lockedTest(permission, testReceiptKey);
     if (test === undefined || !permission.lockedTestPath) { setState(progress, 'HELD', 'PROVER_UNVERIFIED'); return; }
     const debt = await runDebtSurgeons({ ...debtSurgeons, dbPath, deadline, now, permissionId: permission.permissionId, current: permission,
+      engineering: candidate => compute(() => debtSurgeons.engineering(candidate)),
+      mapped: (...args) => compute(() => debtSurgeons.mapped(...args)),
       files: { ...netBuilders.files, [permission.lockedTestPath]: test },
       worker: (invocation, attempt) => writer('Fixer', attempt)(invocation),
       coordination: { ...identity, key: binding, handoff(attempt, candidateDigest, repairDiffDigest) {

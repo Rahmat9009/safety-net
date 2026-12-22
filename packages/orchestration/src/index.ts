@@ -19,3 +19,4 @@ export * from './publication-controller.js';
 export * from './case-controller.js';
 export * from './case-compute-lane.js';
 export * from './shift-queue.js';
+export * from './shift-runner.js';

@@ -14,7 +14,7 @@ import { ModelBudgetStore } from './budget-store.js';
 import { HandoffLedgerStore } from './handoff-ledger-store.js';
 import { runNetBuilders, type NetBuildersOptions } from './net-builders.js';
 import { runOmegaChallengerReview, runOmegaScout } from './omega-model-roles.js';
-import { dispatchShiftQueue, ShiftQueueStore, type ShiftJobResult } from './shift-queue.js';
+import { dispatchShiftQueue, ShiftQueueStore, type ShiftCoordinatorLease, type ShiftJobResult } from './shift-queue.js';
 
 let directory: string;
 let path: string;
@@ -49,6 +49,10 @@ function withRawDb(run: (db: DatabaseSync) => void) {
   try { run(db); } finally { db.close(); }
 }
 
+function claimJob(store: ShiftQueueStore, { shiftId, workerId, shiftLeaseToken }: ShiftCoordinatorLease, nowMs: number) {
+  return store.claimNextJob({ shiftId, workerId, shiftLeaseToken, nowMs });
+}
+
 describe('SQLite shift queue', () => {
   it('C03: deduplicates scheduler ticks by repo, date, policy and mode; enqueue is idempotent', () => {
     const store = open();
@@ -64,10 +68,11 @@ describe('SQLite shift queue', () => {
     withRawDb(db => expect(db.prepare('SELECT COUNT(*) AS count FROM m6_queue_shifts').get()).toEqual({ count: 2 }));
   });
 
-  it('C03: only one of two simultaneous coordinators claims an active job', async () => {
+  it('C03: two worker-thread coordinators cannot lease sibling jobs concurrently', async () => {
     const store = open();
     const shiftId = store.createOrGetShift(scheduled);
-    store.enqueueJob(job(shiftId, 'only-job'));
+    store.enqueueJob(job(shiftId, 'job-1'));
+    store.enqueueJob(job(shiftId, 'job-2'));
     const barrier = new Int32Array(new SharedArrayBuffer(4));
     const script = `
       const { parentPort, workerData } = require('node:worker_threads');
@@ -79,8 +84,10 @@ describe('SQLite shift queue', () => {
           parentPort.postMessage('ready');
           if (Atomics.wait(workerData.barrier, 0, 0, 15000) === 'timed-out') throw new Error('Race barrier timed out');
           const shiftId = store.createOrGetShift(workerData.scheduled);
-          const lease = store.claimNextJob({ shiftId, workerId: workerData.workerId, nowMs: 10 });
-          parentPort.postMessage({ shiftId, lease });
+          const { workerId } = workerData;
+          const coordinator = store.acquireShiftLease({ shiftId, workerId, nowMs: 10 });
+          const lease = store.claimNextJob({ shiftId, workerId, shiftLeaseToken: coordinator?.shiftLeaseToken ?? 'not-owned', nowMs: 10 });
+          parentPort.postMessage({ shiftId, coordinator, lease });
         } finally { store.close(); }
       }
       race().catch(error => { throw error; });
@@ -95,10 +102,20 @@ describe('SQLite shift queue', () => {
       Atomics.notify(barrier, 0);
       const [[a], [b]] = await replies;
       expect([a.shiftId, b.shiftId]).toEqual([shiftId, shiftId]);
+      const winner = a.coordinator ? a : b;
+      expect([a.coordinator, b.coordinator].filter(Boolean)).toHaveLength(1);
       expect([a.lease, b.lease].filter(Boolean)).toEqual([
-        { jobKey: 'only-job', attempt: 1, leaseToken: expect.any(String), leaseExpiresAtMs: 120_010 },
+        { jobKey: 'job-1', caseId: 'case:job-1', inputDigest: hash('job-1'), checkpoint: undefined,
+          attempt: 1, leaseToken: expect.any(String), leaseExpiresAtMs: 120_010 },
       ]);
-      expect(store.claimNextJob({ shiftId, workerId: 'third', nowMs: 11 })).toBeUndefined();
+      expect(store.getJobStatus('job-2')).toBe('queued');
+      expect(store.acquireShiftLease({ shiftId, workerId: 'third', nowMs: 11 })).toBeUndefined();
+      expect(store.claimNextJob({ ...winner.coordinator, nowMs: 11 })).toBeUndefined();
+      expect(store.releaseShiftLease({ ...winner.coordinator, nowMs: 11 })).toBe(false);
+      store.commitJobResult({ ...success('job-1'), jobKey: 'job-1', leaseToken: winner.lease.leaseToken, expectedAttempt: 1, nowMs: 11 });
+      expect(store.releaseShiftLease({ ...winner.coordinator, nowMs: 11 })).toBe(true);
+      const successor = store.acquireShiftLease({ shiftId, workerId: 'third', nowMs: 12 })!;
+      expect(claimJob(store, successor, 12)?.jobKey).toBe('job-2');
     } finally { await Promise.all(workers.map(worker => worker.terminate())); }
   }, 20_000);
 
@@ -137,6 +154,48 @@ describe('SQLite shift queue', () => {
     expect(execute).toHaveBeenCalledTimes(3);
   });
 
+  it('upgrades pre-coordinator databases without stealing a legacy unexpired job', () => {
+    const store = open();
+    const shiftId = store.createOrGetShift(scheduled);
+    store.enqueueJob(job(shiftId, 'legacy'));
+    connections.delete(store);
+    store.close();
+    withRawDb(db => db.exec(`
+      ALTER TABLE m6_queue_shifts DROP COLUMN coordinator_id;
+      ALTER TABLE m6_queue_shifts DROP COLUMN shift_lease_token;
+      ALTER TABLE m6_queue_shifts DROP COLUMN shift_lease_expires_at_ms;
+      ALTER TABLE m6_queue_jobs DROP COLUMN retry_at_ms;
+      ALTER TABLE m6_queue_jobs DROP COLUMN transient_retries;
+      ALTER TABLE m6_queue_jobs DROP COLUMN outcome_reason;
+      ALTER TABLE m6_queue_jobs DROP COLUMN outcome;
+      UPDATE m6_queue_jobs SET status = 'leased', attempt = 1, worker_id = 'legacy', lease_token = 'legacy-token', lease_expires_at_ms = 10;
+    `));
+    const upgraded = open();
+    expect(upgraded.createOrGetShift(scheduled)).toBe(shiftId);
+    expect(upgraded.acquireShiftLease({ shiftId, workerId: 'new', nowMs: 9 })).toBeUndefined();
+    const coordinator = upgraded.acquireShiftLease({ shiftId, workerId: 'new', nowMs: 10 })!;
+    expect(claimJob(upgraded, coordinator, 10)).toMatchObject({ jobKey: 'legacy', attempt: 2 });
+  });
+
+  it('bounds transient retries separately from ordinary attempts and keeps dispatch attempts monotonic', () => {
+    const store = open();
+    const shiftId = store.createOrGetShift(scheduled);
+    store.enqueueJob(job(shiftId, 'network', 0, 1));
+    const coordinator = store.acquireShiftLease({ shiftId, workerId: 'worker', nowMs: 0 })!;
+    let nowMs = 0;
+    for (const [index, delay] of [5_000, 10_000, 20_000, 0].entries()) {
+      const leased = claimJob(store, coordinator, nowMs)!;
+      expect(leased.attempt).toBe(index + 1);
+      expect(leased.checkpoint).toEqual(index === 0 ? undefined : checkpoint('{"reason":"TRANSIENT"}'));
+      expect(store.commitJobResult({ ...checkpoint('{"reason":"TRANSIENT"}'), status: 'backoff', reason: 'TRANSIENT',
+        jobKey: leased.jobKey, leaseToken: leased.leaseToken, expectedAttempt: leased.attempt, nowMs }))
+        .toBe(delay ? 'queued' : 'dead_letter');
+      if (delay) expect(claimJob(store, coordinator, nowMs + delay - 1)).toBeUndefined();
+      nowMs += delay;
+    }
+    expect(store.getJobStatus('network')).toBe('dead_letter');
+  });
+
   it('renews a running dispatch before the default lease expires', async () => {
     vi.useFakeTimers();
     try {
@@ -148,7 +207,7 @@ describe('SQLite shift queue', () => {
       const execute = () => new Promise<ShiftJobResult>(resolve => { setTimeout(() => resolve(success('slow')), 130_000); });
       const dispatched = dispatchShiftQueue({ store, shiftId, workerId: 'runner', now: Date.now, execute });
       await vi.advanceTimersByTimeAsync(125_000);
-      expect(observer.claimNextJob({ shiftId, workerId: 'second', nowMs: Date.now() })).toBeUndefined();
+      expect(observer.acquireShiftLease({ shiftId, workerId: 'second', nowMs: Date.now() })).toBeUndefined();
       await vi.advanceTimersByTimeAsync(5_000);
       await dispatched;
       expect(observer.getJobStatus('slow')).toBe('succeeded');
@@ -160,7 +219,9 @@ describe('SQLite shift queue', () => {
     const store = open();
     const shiftId = store.createOrGetShift(scheduled);
     store.enqueueJob(job(shiftId, 'work'));
-    const first = store.claimNextJob({ shiftId, workerId: 'old', nowMs: 0, leaseTtlMs: 10 })!;
+    const oldCoordinator = store.acquireShiftLease({ shiftId, workerId: 'old', nowMs: 0, leaseTtlMs: 10 })!;
+    const first = claimJob(store, oldCoordinator, 0)!;
+    expect(first.leaseExpiresAtMs).toBe(10);
     const old = { jobKey: first.jobKey, leaseToken: first.leaseToken, expectedAttempt: first.attempt };
     expect(store.renewLease({ ...old, nowMs: 5, leaseTtlMs: 10 })).toBe(15);
     expect(() => store.renewLease({ ...old, nowMs: 15 })).toThrow('STALE_LEASE_TOKEN');
@@ -169,8 +230,10 @@ describe('SQLite shift queue', () => {
     store.close();
 
     const restarted = open();
-    expect(restarted.claimNextJob({ shiftId, workerId: 'new', nowMs: 14 })).toBeUndefined();
-    const second = restarted.claimNextJob({ shiftId, workerId: 'new', nowMs: 15 })!;
+    expect(restarted.acquireShiftLease({ shiftId, workerId: 'new', nowMs: 14 })).toBeUndefined();
+    const replacementCoordinator = restarted.acquireShiftLease({ shiftId, workerId: 'new', nowMs: 15 })!;
+    expect(claimJob(restarted, oldCoordinator, 15)).toBeUndefined();
+    const second = claimJob(restarted, replacementCoordinator, 15)!;
     expect(second).toMatchObject({ jobKey: first.jobKey, attempt: 2, leaseExpiresAtMs: 120_015 });
     expect(second.leaseToken).not.toBe(first.leaseToken);
     const next = { ...old, leaseToken: second.leaseToken };
@@ -179,14 +242,15 @@ describe('SQLite shift queue', () => {
     expect(restarted.commitJobResult({ ...next, ...replacement, expectedAttempt: second.attempt, nowMs: 16 })).toBe('succeeded');
     expect(() => restarted.commitJobResult({ ...old, ...success('late'), nowMs: 17 })).toThrow('STALE_LEASE_TOKEN');
     expect(restarted.readVerifiedCheckpoint('work')).toEqual(checkpoint('{"jobKey":"replacement"}'));
-    expect(restarted.claimNextJob({ shiftId, workerId: 'new', nowMs: 200_000 })).toBeUndefined();
+    expect(claimJob(restarted, replacementCoordinator, 17)).toBeUndefined();
   });
 
   it('D07: rejects wrong hashes and partial JSON on commit, then rejects disk tampering on read', () => {
     const store = open();
     const shiftId = store.createOrGetShift(scheduled);
     store.enqueueJob(job(shiftId, 'work'));
-    const lease = store.claimNextJob({ shiftId, workerId: 'worker', nowMs: 0 })!;
+    const coordinator = store.acquireShiftLease({ shiftId, workerId: 'worker', nowMs: 0 })!;
+    const lease = claimJob(store, coordinator, 0)!;
     const receipt = { ...success('work'), jobKey: lease.jobKey, leaseToken: lease.leaseToken, expectedAttempt: lease.attempt, nowMs: 1 };
     expect(() => store.commitJobResult({ ...receipt, checkpointSha256: hash('other bytes') })).toThrow('CORRUPT_CHECKPOINT');
     expect(() => store.commitJobResult({ ...receipt, ...checkpoint('{"incomplete":') })).toThrow('CORRUPT_CHECKPOINT');
@@ -203,13 +267,17 @@ describe('SQLite shift queue', () => {
     store.enqueueJob(job(shiftId, 'abandoned', 3, 1));
     store.enqueueJob(job(shiftId, 'corrupt', 2));
     store.enqueueJob(job(shiftId, 'healthy', 1));
-    expect(store.claimNextJob({ shiftId, workerId: 'abandoned', nowMs: 0, leaseTtlMs: 5 })?.jobKey).toBe('abandoned');
-    const retry = store.claimNextJob({ shiftId, workerId: 'first', nowMs: 1 })!;
+    const abandoned = store.acquireShiftLease({ shiftId, workerId: 'abandoned', nowMs: 0, leaseTtlMs: 5 })!;
+    expect(claimJob(store, abandoned, 0)?.jobKey).toBe('abandoned');
+    const first = store.acquireShiftLease({ shiftId, workerId: 'first', nowMs: 5 })!;
+    const retry = claimJob(store, first, 5)!;
+    expect(retry.jobKey).toBe('corrupt');
     expect(store.commitJobResult({ ...checkpoint('{"reason":"retry"}'), jobKey: retry.jobKey, leaseToken: retry.leaseToken,
-      expectedAttempt: retry.attempt, nowMs: 2, status: 'failed' })).toBe('queued');
+      expectedAttempt: retry.attempt, nowMs: 6, status: 'failed' })).toBe('queued');
+    expect(store.releaseShiftLease({ ...first, nowMs: 6 })).toBe(true);
     withRawDb(db => db.prepare('UPDATE m6_queue_jobs SET checkpoint_sha256 = ? WHERE job_key = ?').run(hash('altered'), 'corrupt'));
     const execute = vi.fn(({ jobKey }: { jobKey: string }) => success(jobKey));
-    await dispatchShiftQueue({ store, shiftId, workerId: 'second', now: () => 5, execute });
+    await dispatchShiftQueue({ store, shiftId, workerId: 'second', now: () => 6, execute });
     expect(execute.mock.calls.map(([lease]) => lease.jobKey)).toEqual(['healthy']);
     expect(store.getJobStatus('abandoned')).toBe('dead_letter');
     expect(store.getJobStatus('corrupt')).toBe('dead_letter');

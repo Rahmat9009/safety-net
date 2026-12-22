@@ -1,5 +1,5 @@
 import { createOmega, createWorkflowCheckpointer, defineWorkflow, inputStep, outputStep, SqliteOmegaDurableTaskJournalStore,
-  SqliteWorkflowRunStore, tool, toolStep, type ModelProvider } from '@future-agi/omega-core';
+  SqliteWorkflowRunStore, tool, toolStep, type ModelProvider, type WorkflowRunStore } from '@future-agi/omega-core';
 import type { AgentRole, CaseState } from '@safety-net/domain';
 import type { PublicationTree, TwoStageCommitInput } from '@safety-net/integrations';
 import type { WorkerDriver } from '@safety-net/workers';
@@ -78,6 +78,15 @@ const workflowId = 'safety-net-m55-case-controller';
 const identity = z.strictObject({ shiftId: z.string().trim().min(1).max(160), caseId: z.string().trim().min(1).max(160),
   revision: z.string().trim().min(1).max(160), deadline: z.int().positive(), executionMode: z.enum(['live', 'fixture']) });
 const runInput = z.object({ binding: z.string(), generation: z.int().nonnegative(), previous: z.string().optional() });
+
+interface CaseCoordination {
+  store: WorkflowRunStore & Required<Pick<WorkflowRunStore, 'listByThread'>>;
+  assertActive(): void;
+}
+
+export class CaseControllerNotStartedError extends Error {
+  constructor() { super('CASE_CONTROLLER_NOT_STARTED'); }
+}
 const pendingPublication: ReadonlySet<CaseState> = new Set(['PR_PENDING', 'READY_FOR_REVIEW', 'MERGED_PENDING_MAIN']);
 
 function bind(options: CaseControllerOptions) {
@@ -108,16 +117,23 @@ function readReport(output: unknown): CaseOutcomeReport {
   return JSON.parse(report) as CaseOutcomeReport;
 }
 
-async function executeCase(options: CaseControllerOptions, resume: boolean): Promise<CaseOutcomeReport> {
+/** The durable controller identity also pins the queue payload to the scheduled case inputs. */
+export function caseControllerInputDigest(options: CaseControllerOptions): string {
+  return sealedDigest([bind(options).binding, options.inventory.issues.map(issue => options.inventory.scopeFor(issue) ?? null)]);
+}
+
+async function executeCase(options: CaseControllerOptions, resume: boolean, coordination?: CaseCoordination): Promise<CaseOutcomeReport> {
+  coordination?.assertActive();
   const { binding, threadId } = bind(options);
   const ledger = new HandoffLedgerStore(options.dbPath);
   try {
-    const store = await SqliteWorkflowRunStore.open(options.dbPath);
+    const localStore = coordination ? undefined : await SqliteWorkflowRunStore.open(options.dbPath);
+    const store = coordination?.store ?? localStore!;
     try {
       const head = (await store.listByThread(threadId, { limit: 1 }))[0];
       const saved = head && runInput.parse(head.input?.input);
       if (head && (head.workflowId !== workflowId || saved?.binding !== binding)) throw new Error('CASE_CONTROLLER_BINDING_MISMATCH');
-      if (!head && resume) throw new Error('CASE_CONTROLLER_NOT_STARTED');
+      if (!head && resume) throw new CaseControllerNotStartedError();
       let input = saved ?? { binding, generation: 0 };
       if (head?.status === 'succeeded') {
         const report = readReport(head.run.output);
@@ -125,13 +141,13 @@ async function executeCase(options: CaseControllerOptions, resume: boolean): Pro
         input = { binding, generation: input.generation + 1, previous: JSON.stringify(report) };
       } else if (head && !resume) throw new Error('CASE_CONTROLLER_RESUME_REQUIRED');
 
-      return await runCaseWorkflow(options, store, ledger, threadId, input);
-    } finally { await store.close(); }
+      return await runCaseWorkflow(options, store, ledger, threadId, input, coordination?.assertActive ?? (() => {}));
+    } finally { localStore?.close(); }
   } finally { ledger.close(); }
 }
 
-async function runCaseWorkflow(options: CaseControllerOptions, store: SqliteWorkflowRunStore, ledger: HandoffLedgerStore,
-  threadId: string, input: z.infer<typeof runInput>): Promise<CaseOutcomeReport> {
+async function runCaseWorkflow(options: CaseControllerOptions, store: WorkflowRunStore, ledger: HandoffLedgerStore,
+  threadId: string, input: z.infer<typeof runInput>, assertActive: () => void): Promise<CaseOutcomeReport> {
   const budget = new ModelBudgetStore(options.dbPath, options.budget);
   try {
     const activities = await DurableToolJournal.open(options.dbPath);
@@ -139,15 +155,18 @@ async function runCaseWorkflow(options: CaseControllerOptions, store: SqliteWork
       const journal = await SqliteOmegaDurableTaskJournalStore.open(options.dbPath);
       try {
         const previous = input.previous === undefined ? undefined : readReport({ report: input.previous });
-        const stages = createCaseStages({ options, ledger, budget, activities, ...input });
+        const stages = createCaseStages({ options, ledger, budget, activities, ...input, assertActive });
         const initial: CaseProgress = previous ? { ...previous, state: previous.finalState, reason: previous.reason } :
           { state: 'DISCOVERED', reason: 'DISCOVERED' };
         const workflow = defineWorkflow({ id: workflowId, name: 'Safety Net 8-role Case Controller', steps: [inputStep('start'),
           ...stages.map(({ name, run }, index) => toolStep(name, tool({ name: `case_${name}`, description: `Run ${name}`,
             // Re-entry is safe: model dispatches, subworkflows, writers and publication each have their own persistent fences.
             annotations: { idempotent: true }, inputSchema: { snapshot: 'string' }, execute: async args => {
+              assertActive();
               const progress = index === 0 ? structuredClone(initial) : JSON.parse(String(args.snapshot)) as CaseProgress;
-              return run(progress);
+              const output = await run(progress);
+              assertActive();
+              return output;
             },
           }), { arguments: { snapshot: index === 0 ? '{}' : `{{nodes.${stages[index - 1]!.name}.content.snapshot}}` } })),
           outputStep('done', { inputFrom: 'nodes.reporter.content' }),
@@ -157,6 +176,7 @@ async function runCaseWorkflow(options: CaseControllerOptions, store: SqliteWork
           ...(input.previous === undefined ? {} : { previous: input.previous }) };
         const result = await createOmega({ journal: { ...config, store: journal }, contextCapture: 'off' }).runWorkflow(workflow, runArgs,
           { threadId, checkpointer: createWorkflowCheckpointer({ store, durability: 'sync' }) });
+        assertActive();
         if (result.status !== 'succeeded') throw new Error('CASE_CONTROLLER_WORKFLOW_FAILED');
         return readReport(result.output);
       } finally { journal.close(); }
@@ -164,11 +184,11 @@ async function runCaseWorkflow(options: CaseControllerOptions, store: SqliteWork
   } finally { budget.close(); }
 }
 
-export function runCaseController(options: CaseControllerOptions): Promise<CaseOutcomeReport> {
-  return executeCase(options, false);
+export function runCaseController(options: CaseControllerOptions, coordination?: CaseCoordination): Promise<CaseOutcomeReport> {
+  return executeCase(options, false, coordination);
 }
 
 /** Resume the pinned case. Completed local stages never execute again; an active PR can be reconciled. */
-export function resumeCaseController(options: CaseControllerOptions): Promise<CaseOutcomeReport> {
-  return executeCase(options, true);
+export function resumeCaseController(options: CaseControllerOptions, coordination?: CaseCoordination): Promise<CaseOutcomeReport> {
+  return executeCase(options, true, coordination);
 }
