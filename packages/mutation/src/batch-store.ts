@@ -3,6 +3,7 @@ import { closeSync, constants, fchmodSync, fstatSync, openSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
+import { isSingleLinkFile } from './batch-files.js';
 import { parseStrykerReport, type NormalizedMutationReport } from './report.js';
 
 const key = z.string().min(1).max(160).regex(/^[A-Za-z0-9._:/-]+$/u);
@@ -28,17 +29,23 @@ function recover(result: string, checksum: string | null): NormalizedMutationRep
   } catch { throw new MutationBatchError('CORRUPT_MUTATION_BATCH'); }
 }
 
+function secureBatchDatabaseFile(filename: string): void {
+  const flags = constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  const fd = openSync(filename, flags, 0o600);
+  try {
+    if (!isSingleLinkFile(fstatSync(fd))) throw new Error('UNSAFE_MUTATION_BATCH_STORE');
+    fchmodSync(fd, 0o600);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** A private, host-local database. A committed completion is bound to exact controller-selected inputs. */
 export class MutationBatchStore {
   private readonly db: DatabaseSync;
   constructor(path: string) {
     const filename = resolve(path);
-    const fd = openSync(filename, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
-    try {
-      const stat = fstatSync(fd);
-      if (!stat.isFile() || stat.nlink !== 1) throw new Error('UNSAFE_MUTATION_BATCH_STORE');
-      fchmodSync(fd, 0o600);
-    } finally { closeSync(fd); }
+    secureBatchDatabaseFile(filename);
     this.db = new DatabaseSync(filename);
     try {
       this.db.exec('PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;');

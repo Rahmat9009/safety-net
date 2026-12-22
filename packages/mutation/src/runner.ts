@@ -2,6 +2,7 @@ import path from 'node:path';
 import { execFile as nodeExecFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { lstat, readFile } from 'node:fs/promises';
+import { isSingleLinkFile } from './batch-files.js';
 import { MutationBatchError, type MutationBatchIdentity, type MutationBatchStore } from './batch-store.js';
 import type { NormalizedMutationReport } from './report.js';
 
@@ -138,7 +139,7 @@ export async function runStrykerBatches(store: MutationBatchStore, batches: read
       });
       if (existing || !(await runStrykerWithHarness(options, exec)).success) throw new MutationBatchError('MUTATION_BATCH_FAILED');
       const stat = await lstat(jsonReportPath);
-      if (!stat.isFile() || stat.nlink !== 1) throw new MutationBatchError('MUTATION_BATCH_FAILED');
+      if (!isSingleLinkFile(stat)) throw new MutationBatchError('MUTATION_BATCH_FAILED');
       return JSON.parse(await readFile(jsonReportPath, 'utf8')) as unknown;
     }));
   }
