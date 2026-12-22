@@ -194,13 +194,16 @@ it('Net Builder requires a read then a tail-only patch and exposes only public f
     for (const secret of [message, privateInput, String(seed), plan.planDigest, plan.selectionDigest, ...plan.privateHashes]) {
       expect(prompt).not.toContain(secret);
     }
+    const patchArgs = JSON.stringify({ operations: [{ kind: 'search_replace', path: '<file>', search: '<exact last lines of file>',
+      replace: '<exact last lines of file>\n<new Vitest it(...) test asserting expect(symbol(input)).toBe(expected) for each entry in examples>' }],
+      expected_sha256: null });
     expect(JSON.parse(prompt)).toEqual({
-      action: expect.stringMatching(/First use read_slice to inspect the target test file\. Then use apply_patch with a single search_replace operation and expected_sha256: null\./),
+      action: `You MUST edit the target test file before replying. Step 1: call read_slice on file. Step 2: call apply_patch with ${patchArgs}. ` +
+        'Preserve every original byte verbatim. Do not use write_file, touch any other file, or call shell tools. ' +
+        'Step 3: only after apply_patch succeeds, reply "Done."',
       file: testPath, examples: [{ input: '5', expected: 'long' }], contract: contractId, decision: decisionId,
       symbol: 'distanceLabel', sourceHash: options.finding.sourceHash,
     });
-    expect(JSON.parse(prompt).action).toMatch(/Match only the exact tail of the file; replace it with the same bytes followed by the new test\./);
-    expect(JSON.parse(prompt).action).toMatch(/Do not use write_file, touch any other file, or call shell tools\./);
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 60_000);
 
