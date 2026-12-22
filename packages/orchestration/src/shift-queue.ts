@@ -9,21 +9,35 @@ const key = z.string().min(1).max(512).refine(value => value === value.trim() &&
 const time = z.int().nonnegative();
 const positive = z.int().positive();
 const digest = z.string().regex(/^[a-f0-9]{64}$/u);
+const shiftMode = z.enum(['local', 'drill', 'live']);
 const shift = z.strictObject({ scheduleKey: key, targetRepo: key, localDate: z.iso.date(), policyVersion: key,
-  mode: z.enum(['local', 'drill', 'live']), createdAtMs: time });
+  mode: shiftMode, createdAtMs: time });
 const job = z.strictObject({ shiftId: key, jobKey: key, caseId: key, priority: z.int(), maxAttempts: positive, inputDigest: digest });
-const claim = z.strictObject({ shiftId: key, workerId: key, nowMs: time, leaseTtlMs: positive.default(leaseTtl) });
+const acquire = z.strictObject({ shiftId: key, workerId: key, nowMs: time, leaseTtlMs: positive.default(leaseTtl) });
+const coordinator = z.object({ shiftId: key, workerId: key, shiftLeaseToken: key, nowMs: time });
+const claim = coordinator.extend({ stopBeforeMs: time.optional() });
 const fence = z.strictObject({ jobKey: key, leaseToken: key, expectedAttempt: positive, nowMs: time });
 const renewal = fence.extend({ leaseTtlMs: positive.default(leaseTtl) });
-const result = fence.extend({ checkpointJson: z.string(), checkpointSha256: z.string(), status: z.enum(['succeeded', 'failed']) });
+const outcome = z.enum(['succeeded', 'held', 'failed', 'backoff']);
+const result = fence.extend({ checkpointJson: z.string(), checkpointSha256: z.string(), status: outcome,
+  retryAfterMs: time.optional(), terminal: z.boolean().optional(), reason: key.optional() });
 const jobStatus = z.enum(['queued', 'leased', 'succeeded', 'dead_letter']);
 
 export type ShiftJobStatus = z.infer<typeof jobStatus>;
-export interface ShiftJobLease { jobKey: string; leaseToken: string; attempt: number; leaseExpiresAtMs: number }
+export interface ShiftCoordinatorLease { shiftId: string; workerId: string; shiftLeaseToken: string; shiftLeaseExpiresAtMs: number }
+export interface ShiftWork { jobKey: string; caseId: string; inputDigest: string }
+export interface ShiftJobLease extends ShiftWork { leaseToken: string; attempt: number; leaseExpiresAtMs: number; checkpoint: ShiftCheckpoint | undefined }
 export interface ShiftCheckpoint { checkpointJson: string; checkpointSha256: string }
-export interface ShiftJobResult extends ShiftCheckpoint { status: 'succeeded' | 'failed' }
+export type ShiftJobResult = Pick<z.input<typeof result>, keyof ShiftCheckpoint | 'status' | 'retryAfterMs' | 'terminal' | 'reason'>;
+export interface ShiftQueueEntry extends ShiftWork {
+  status: ShiftJobStatus;
+  attempt: number;
+  retryAfterMs?: number;
+  reason?: string;
+  outcome?: z.infer<typeof outcome>;
+}
 
-class ShiftQueueError extends Error {
+export class ShiftQueueError extends Error {
   constructor(readonly code: 'STALE_LEASE_TOKEN' | 'CORRUPT_CHECKPOINT') {
     super(code);
     this.name = 'ShiftQueueError';
@@ -31,6 +45,12 @@ class ShiftQueueError extends Error {
 }
 
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+const currentTime = (at: number, clock?: () => number) => Math.max(at, time.parse(clock?.() ?? at));
+
+export function createShiftCheckpoint(value: unknown): ShiftCheckpoint {
+  const checkpointJson = JSON.stringify(value);
+  return { checkpointJson, checkpointSha256: sha256(checkpointJson) };
+}
 
 function verifyCheckpoint(checkpointJson: SQLOutputValue | undefined, checkpointSha256: SQLOutputValue | undefined): ShiftCheckpoint {
   if (typeof checkpointJson !== 'string' || typeof checkpointSha256 !== 'string' || sha256(checkpointJson) !== checkpointSha256) {
@@ -61,15 +81,32 @@ const schema = `
     CHECK (status <> 'queued' OR attempt = 0 OR checkpoint_json IS NOT NULL)
   ) STRICT;
   CREATE INDEX IF NOT EXISTS m6_queue_jobs_priority ON m6_queue_jobs(shift_id, priority DESC, job_key);
+  CREATE TABLE IF NOT EXISTS m6_queue_workflow_runs (
+    job_key TEXT NOT NULL REFERENCES m6_queue_jobs(job_key), run_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+    created_at TEXT NOT NULL, checkpoint_json TEXT NOT NULL, checkpoint_sha256 TEXT NOT NULL,
+    PRIMARY KEY (job_key, run_id)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS m6_queue_workflow_history ON m6_queue_workflow_runs(job_key, created_at);
 `;
+export type ShiftJobFence = z.input<typeof fence>;
+export interface ShiftWorkflowRecord extends ShiftCheckpoint { runId: string; threadId: string; createdAt: string }
 const clearLease = 'worker_id = NULL, lease_token = NULL, lease_expires_at_ms = NULL';
+const shiftColumns = { coordinator_id: 'TEXT', shift_lease_token: 'TEXT', shift_lease_expires_at_ms: 'INTEGER' };
+const jobColumns = { retry_at_ms: 'INTEGER', transient_retries: 'INTEGER NOT NULL DEFAULT 0', outcome_reason: 'TEXT', outcome: 'TEXT' };
+const maxTransientRetries = 3;
+
+function work(row: Record<string, SQLOutputValue>): ShiftWork {
+  return { jobKey: key.parse(row['job_key']), caseId: key.parse(row['case_id']), inputDigest: digest.parse(row['input_digest']) };
+}
 
 /** The caller supplies a private state directory. Leases fence writes, not external side effects. */
 export class ShiftQueueStore {
   private readonly db: DatabaseSync;
 
+  readonly databasePath: string;
+
   constructor(path: string) {
-    const filename = resolve(path);
+    const filename = this.databasePath = resolve(path);
     const fd = openSync(filename, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
     try {
       const stat = fstatSync(fd);
@@ -80,7 +117,11 @@ export class ShiftQueueStore {
     try {
       this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;');
       if (this.db.prepare('PRAGMA journal_mode = WAL').get()?.['journal_mode'] !== 'wal') throw new Error('SHIFT_QUEUE_WAL_UNAVAILABLE');
-      this.transaction(() => this.db.exec(schema));
+      this.transaction(() => {
+        this.db.exec(schema);
+        this.addColumns('m6_queue_shifts', shiftColumns);
+        this.addColumns('m6_queue_jobs', jobColumns);
+      });
     } catch (error) { this.db.close(); throw error; }
   }
 
@@ -90,13 +131,19 @@ export class ShiftQueueStore {
     const { scheduleKey, targetRepo, localDate, policyVersion, mode, createdAtMs } = shift.parse(input);
     const shiftId = sha256(JSON.stringify([targetRepo, localDate, policyVersion, mode]));
     return this.transaction(() => {
-      this.db.prepare(`INSERT INTO m6_queue_shifts VALUES (?, ?, ?, ?, ?, ?, ?)
+      this.db.prepare(`INSERT INTO m6_queue_shifts (shift_id, schedule_key, target_repo, local_date, policy_version, mode, created_at_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(target_repo, local_date, policy_version, mode) DO NOTHING`)
         .run(shiftId, scheduleKey, targetRepo, localDate, policyVersion, mode, createdAtMs);
       const row = this.db.prepare(`SELECT shift_id FROM m6_queue_shifts
         WHERE target_repo = ? AND local_date = ? AND policy_version = ? AND mode = ?`).get(targetRepo, localDate, policyVersion, mode);
       return key.parse(row?.['shift_id']);
     });
+  }
+
+  getShiftMode(shiftId: string): z.infer<typeof shiftMode> | undefined {
+    const row = this.db.prepare('SELECT mode FROM m6_queue_shifts WHERE shift_id = ?').get(key.parse(shiftId));
+    return row && shiftMode.parse(row['mode']);
   }
 
   /** An exact replay is a no-op; reusing an idempotency key for different work is an error. */
@@ -113,56 +160,110 @@ export class ShiftQueueStore {
     });
   }
 
-  /** Larger priorities run first. Ties are ordered by job key. Expiry is exclusive. */
-  claimNextJob(input: z.input<typeof claim>): ShiftJobLease | undefined {
-    const { shiftId, workerId, nowMs, leaseTtlMs } = claim.parse(input);
-    const leaseExpiresAtMs = time.parse(nowMs + leaseTtlMs);
+  acquireShiftLease(input: z.input<typeof acquire>): ShiftCoordinatorLease | undefined {
+    const { shiftId, workerId, nowMs, leaseTtlMs } = acquire.parse(input);
+    const shiftLeaseToken = randomUUID();
+    const shiftLeaseExpiresAtMs = time.parse(nowMs + leaseTtlMs);
     return this.transaction(() => {
-      this.db.prepare(`UPDATE m6_queue_jobs SET status = 'dead_letter', ${clearLease}
-        WHERE shift_id = ? AND status = 'leased' AND lease_expires_at_ms <= ? AND attempt = max_attempts`).run(shiftId, nowMs);
-      const next = this.db.prepare(`SELECT job_key, attempt, checkpoint_json, checkpoint_sha256 FROM m6_queue_jobs
-        WHERE shift_id = ? AND (status = 'queued' OR (status = 'leased' AND lease_expires_at_ms <= ?))
+      // Also respect unexpired job leases from before the shift-lease migration.
+      const updated = this.db.prepare(`UPDATE m6_queue_shifts SET coordinator_id = ?, shift_lease_token = ?, shift_lease_expires_at_ms = ?
+        WHERE shift_id = ? AND (shift_lease_expires_at_ms IS NULL OR shift_lease_expires_at_ms <= ?)
+        AND NOT EXISTS (SELECT 1 FROM m6_queue_jobs WHERE shift_id = ? AND status = 'leased' AND lease_expires_at_ms > ?)`)
+        .run(workerId, shiftLeaseToken, shiftLeaseExpiresAtMs, shiftId, nowMs, shiftId, nowMs);
+      return updated.changes ? { shiftId, workerId, shiftLeaseToken, shiftLeaseExpiresAtMs } : undefined;
+    });
+  }
+
+  releaseShiftLease(input: z.input<typeof coordinator>): boolean {
+    const { shiftId, workerId, shiftLeaseToken, nowMs } = coordinator.parse(input);
+    return this.transaction(() => Boolean(this.db.prepare(`UPDATE m6_queue_shifts SET coordinator_id = NULL,
+      shift_lease_token = NULL, shift_lease_expires_at_ms = NULL WHERE shift_id = ? AND coordinator_id = ? AND shift_lease_token = ?
+      AND NOT EXISTS (SELECT 1 FROM m6_queue_jobs WHERE shift_id = ? AND status = 'leased' AND lease_expires_at_ms > ?)`)
+      .run(shiftId, workerId, shiftLeaseToken, shiftId, nowMs).changes));
+  }
+
+  /** Larger priorities run first. Ties are ordered by job key. Expiry and cutoff are exclusive. */
+  claimNextJob(input: z.input<typeof claim>, clock?: () => number): ShiftJobLease | undefined {
+    const { shiftId, workerId, shiftLeaseToken, nowMs, stopBeforeMs } = claim.parse(input);
+    return this.transaction(() => {
+      const leaseExpiresAtMs = this.shiftExpiration(shiftId, workerId, shiftLeaseToken);
+      const claimTime = () => currentTime(nowMs, clock);
+      const expired = (at: number) => leaseExpiresAtMs <= at || (stopBeforeMs !== undefined && stopBeforeMs <= at);
+      const startedAt = claimTime();
+      if (expired(startedAt) || this.db.prepare(`SELECT 1 FROM m6_queue_jobs WHERE shift_id = ? AND status = 'leased'
+        AND lease_expires_at_ms > ? LIMIT 1`).get(shiftId, startedAt)) return undefined;
+      this.db.prepare(`UPDATE m6_queue_jobs SET status = 'dead_letter', outcome_reason = 'ATTEMPTS_EXHAUSTED', ${clearLease}
+        WHERE shift_id = ? AND status = 'leased' AND lease_expires_at_ms <= ? AND attempt = max_attempts`).run(shiftId, startedAt);
+      const next = this.db.prepare(`SELECT * FROM m6_queue_jobs WHERE shift_id = ? AND
+        ((status = 'queued' AND (retry_at_ms IS NULL OR retry_at_ms <= ?)) OR (status = 'leased' AND lease_expires_at_ms <= ?))
         ORDER BY priority DESC, job_key LIMIT 1`);
       for (;;) {
-        const row = next.get(shiftId, nowMs);
+        const at = claimTime();
+        if (expired(at)) return undefined;
+        const row = next.get(shiftId, at, at);
         if (!row) return undefined;
-        const jobKey = key.parse(row['job_key']);
-        try { this.checkpoint(row); }
+        const payload = work(row);
+        let checkpoint: ShiftCheckpoint | undefined;
+        try { checkpoint = this.checkpoint(row); }
         catch (error) {
           if (!(error instanceof ShiftQueueError) || error.code !== 'CORRUPT_CHECKPOINT') throw error;
           // Preserve the bad evidence for diagnosis; never run another attempt from it.
-          this.db.prepare(`UPDATE m6_queue_jobs SET status = 'dead_letter', ${clearLease} WHERE job_key = ?`).run(jobKey);
+          this.db.prepare(`UPDATE m6_queue_jobs SET status = 'dead_letter', outcome_reason = 'CORRUPT_CHECKPOINT', ${clearLease}
+            WHERE job_key = ?`).run(payload.jobKey);
           continue;
         }
+        if (expired(claimTime())) return undefined;
         const attempt = time.parse(row['attempt']) + 1;
         const leaseToken = randomUUID();
-        this.db.prepare(`UPDATE m6_queue_jobs SET status = 'leased', worker_id = ?, lease_token = ?, lease_expires_at_ms = ?, attempt = ?
-          WHERE job_key = ?`).run(workerId, leaseToken, leaseExpiresAtMs, attempt, jobKey);
-        return { jobKey, leaseToken, attempt, leaseExpiresAtMs };
+        this.db.prepare(`UPDATE m6_queue_jobs SET status = 'leased', worker_id = ?, lease_token = ?, lease_expires_at_ms = ?,
+          attempt = ?, retry_at_ms = NULL, outcome_reason = NULL, outcome = NULL WHERE job_key = ?`).run(workerId, leaseToken, leaseExpiresAtMs, attempt, payload.jobKey);
+        return { ...payload, checkpoint, leaseToken, attempt: attempt + time.parse(row['transient_retries']), leaseExpiresAtMs };
       }
     });
   }
 
-  renewLease(input: z.input<typeof renewal>): number {
+  renewLease(input: z.input<typeof renewal>, clock?: () => number): number {
     const lease = renewal.parse(input);
-    const proposed = time.parse(lease.nowMs + lease.leaseTtlMs);
     return this.transaction(() => {
-      const { expiresAt } = this.activeLease(lease);
+      const nowMs = currentTime(lease.nowMs, clock);
+      const proposed = time.parse(nowMs + lease.leaseTtlMs);
+      const { expiresAt, shiftId } = this.activeLease({ ...lease, nowMs });
       const expiration = Math.max(proposed, expiresAt);
       this.db.prepare('UPDATE m6_queue_jobs SET lease_expires_at_ms = ? WHERE job_key = ?').run(expiration, lease.jobKey);
+      this.db.prepare('UPDATE m6_queue_shifts SET shift_lease_expires_at_ms = ? WHERE shift_id = ?').run(expiration, shiftId);
       return expiration;
     });
   }
 
-  commitJobResult(input: z.input<typeof result>): ShiftJobStatus {
+  commitJobResult(input: z.input<typeof result>, clock?: () => number): ShiftJobStatus {
     const receipt = result.parse(input);
     return this.transaction(() => {
-      const { maxAttempts } = this.activeLease(receipt);
+      const nowMs = currentTime(receipt.nowMs, clock);
+      const { attempt, maxAttempts, transientRetries } = this.activeLease({ ...receipt, nowMs });
       const { checkpointJson, checkpointSha256 } = verifyCheckpoint(receipt.checkpointJson, receipt.checkpointSha256);
-      const status = receipt.status === 'succeeded' ? 'succeeded' : receipt.expectedAttempt >= maxAttempts ? 'dead_letter' : 'queued';
-      this.db.prepare(`UPDATE m6_queue_jobs SET status = ?, ${clearLease}, checkpoint_json = ?, checkpoint_sha256 = ? WHERE job_key = ?`)
-        .run(status, checkpointJson, checkpointSha256, receipt.jobKey);
+      const defer = receipt.status === 'backoff' && transientRetries < maxTransientRetries;
+      // Bound local retries without shortening a remote server's retry window.
+      const retryAt = defer ? Math.min(Number.MAX_SAFE_INTEGER,
+        nowMs + Math.max(5_000 * 2 ** transientRetries, receipt.retryAfterMs ?? 0)) : null;
+      const status = receipt.status === 'succeeded' || receipt.status === 'held' ? 'succeeded' :
+        defer || (receipt.status === 'failed' && !receipt.terminal && attempt < maxAttempts) ? 'queued' : 'dead_letter';
+      // Transient deferrals have a separate bounded allowance; the externally visible attempt still advances.
+      this.db.prepare(`UPDATE m6_queue_jobs SET status = ?, ${clearLease}, checkpoint_json = ?, checkpoint_sha256 = ?, retry_at_ms = ?,
+        attempt = ?, transient_retries = ?, outcome_reason = ?, outcome = ? WHERE job_key = ?`)
+        .run(status, checkpointJson, checkpointSha256, retryAt, attempt - Number(defer), transientRetries + Number(defer),
+          receipt.reason ?? null, receipt.status, receipt.jobKey);
       return status;
+    });
+  }
+
+  returnUnstartedJob(input: ShiftJobFence, clock?: () => number): void {
+    this.transaction(() => {
+      const { attempt } = this.activeLease(fence.parse({ ...input, nowMs: currentTime(input.nowMs, clock) }));
+      // An abandoned prior attempt can have an Omega checkpoint without ever writing a queue receipt.
+      const marker = createShiftCheckpoint({ reason: 'RECOVER_ABANDONED_ATTEMPT' });
+      this.db.prepare(`UPDATE m6_queue_jobs SET status = 'queued', ${clearLease}, attempt = ?,
+        checkpoint_json = COALESCE(checkpoint_json, ?), checkpoint_sha256 = COALESCE(checkpoint_sha256, ?) WHERE job_key = ?`)
+        .run(attempt - 1, attempt > 1 ? marker.checkpointJson : null, attempt > 1 ? marker.checkpointSha256 : null, input.jobKey);
     });
   }
 
@@ -181,12 +282,71 @@ export class ShiftQueueStore {
     return verifyCheckpoint(row['checkpoint_json'], row['checkpoint_sha256']);
   }
 
-  private activeLease(lease: z.infer<typeof fence>): { expiresAt: number; maxAttempts: number } {
-    const row = this.db.prepare(`SELECT lease_expires_at_ms, max_attempts FROM m6_queue_jobs
-      WHERE job_key = ? AND status = 'leased' AND lease_token = ? AND attempt = ? AND lease_expires_at_ms > ?`)
-      .get(lease.jobKey, lease.leaseToken, lease.expectedAttempt, lease.nowMs);
+  assertActiveJob(input: ShiftJobFence): void { this.activeLease(fence.parse(input)); }
+
+  readWorkflowRuns(binding: () => ShiftJobFence, filter: { runId: string } | { limit: number } | undefined): ShiftWorkflowRecord[] {
+    return this.transaction(() => {
+      const input = fence.parse(binding());
+      this.activeLease(input);
+      const base = 'SELECT * FROM m6_queue_workflow_runs WHERE job_key = ?';
+      const rows = !filter ? this.db.prepare(`${base} ORDER BY created_at, rowid`).all(input.jobKey) :
+        'runId' in filter ? this.db.prepare(`${base} AND run_id = ?`).all(input.jobKey, filter.runId) :
+          this.db.prepare(`${base} ORDER BY created_at DESC, rowid DESC LIMIT ?`).all(input.jobKey, filter.limit);
+      return rows.map(row => this.workflowRecord(row));
+    });
+  }
+
+  /** Atomically fence and checksum each Omega save, including compare-and-save on resume. */
+  saveWorkflowRun(binding: () => ShiftJobFence, runId: string, build: (current: ShiftWorkflowRecord | undefined) => ShiftWorkflowRecord | undefined) {
+    return this.transaction(() => {
+      const input = fence.parse(binding());
+      this.activeLease(input);
+      const row = this.db.prepare('SELECT * FROM m6_queue_workflow_runs WHERE job_key = ? AND run_id = ?').get(input.jobKey, runId);
+      const next = build(row && this.workflowRecord(row));
+      if (!next) return;
+      if (next.runId !== runId) throw new Error('SHIFT_WORKFLOW_RUN_MISMATCH');
+      const { checkpointJson, checkpointSha256 } = verifyCheckpoint(next.checkpointJson, next.checkpointSha256);
+      this.db.prepare(`INSERT INTO m6_queue_workflow_runs VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(job_key, run_id) DO UPDATE SET checkpoint_json = excluded.checkpoint_json,
+        checkpoint_sha256 = excluded.checkpoint_sha256`).run(input.jobKey, runId, next.threadId, next.createdAt, checkpointJson, checkpointSha256);
+    });
+  }
+
+  private workflowRecord(row: Record<string, SQLOutputValue>): ShiftWorkflowRecord {
+    return { ...verifyCheckpoint(row['checkpoint_json'], row['checkpoint_sha256']), runId: key.parse(row['run_id']),
+      threadId: key.parse(row['thread_id']), createdAt: key.parse(row['created_at']) };
+  }
+
+  listJobs(shiftId: string, nowMs: number): ShiftQueueEntry[] {
+    return this.db.prepare(`SELECT * FROM m6_queue_jobs WHERE shift_id = ? ORDER BY priority DESC, job_key`).all(key.parse(shiftId))
+      .map(row => ({ ...work(row), status: jobStatus.parse(row['status']),
+        attempt: time.parse(row['attempt']) + time.parse(row['transient_retries']),
+        ...(typeof row['retry_at_ms'] === 'number' ? { retryAfterMs: Math.max(0, row['retry_at_ms'] - nowMs) } : {}),
+        ...(typeof row['outcome_reason'] === 'string' ? { reason: row['outcome_reason'] } : {}),
+        ...(row['outcome'] === null ? {} : { outcome: outcome.parse(row['outcome']) }),
+      }));
+  }
+
+  private shiftExpiration(shiftId: string, workerId: string, token: string): number {
+    const row = this.db.prepare(`SELECT shift_lease_expires_at_ms FROM m6_queue_shifts
+      WHERE shift_id = ? AND coordinator_id = ? AND shift_lease_token = ?`).get(shiftId, workerId, token);
+    return row ? time.parse(row['shift_lease_expires_at_ms']) : -1;
+  }
+
+  private activeLease(lease: z.infer<typeof fence>) {
+    const row = this.db.prepare(`SELECT j.shift_id, j.lease_expires_at_ms, j.attempt, j.max_attempts, j.transient_retries
+      FROM m6_queue_jobs j JOIN m6_queue_shifts s ON s.shift_id = j.shift_id AND s.coordinator_id = j.worker_id
+      WHERE j.job_key = ? AND j.status = 'leased' AND j.lease_token = ? AND j.attempt + j.transient_retries = ?
+        AND j.lease_expires_at_ms > ? AND s.shift_lease_expires_at_ms > ?`)
+      .get(lease.jobKey, lease.leaseToken, lease.expectedAttempt, lease.nowMs, lease.nowMs);
     if (!row) throw new ShiftQueueError('STALE_LEASE_TOKEN');
-    return { expiresAt: time.parse(row['lease_expires_at_ms']), maxAttempts: positive.parse(row['max_attempts']) };
+    return { shiftId: key.parse(row['shift_id']), expiresAt: time.parse(row['lease_expires_at_ms']), attempt: positive.parse(row['attempt']),
+      maxAttempts: positive.parse(row['max_attempts']), transientRetries: time.parse(row['transient_retries']) };
+  }
+
+  private addColumns(table: 'm6_queue_shifts' | 'm6_queue_jobs', columns: Record<string, string>) {
+    const existing = new Set(this.db.prepare(`PRAGMA table_info(${table})`).all().map(row => row['name']));
+    for (const [name, type] of Object.entries(columns)) if (!existing.has(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
   }
 
   private transaction<T>(action: () => T): T {
@@ -200,44 +360,76 @@ export class ShiftQueueStore {
 }
 
 function failureCheckpoint(reason: 'EXECUTION_THROWN' | 'CORRUPT_CHECKPOINT'): ShiftJobResult {
-  const checkpointJson = JSON.stringify({ reason });
-  return { status: 'failed', checkpointJson, checkpointSha256: sha256(checkpointJson) };
+  return { status: 'failed', reason, ...(reason === 'CORRUPT_CHECKPOINT' ? { terminal: true } : {}), ...createShiftCheckpoint({ reason }) };
 }
 
-/** Drain available work; an active lease held elsewhere is not a reason to wait or duplicate it. */
-export async function dispatchShiftQueue({ store, shiftId, workerId, now, execute }: {
+export type ShiftDispatchStatus = 'drained' | 'cutoff' | 'deferred' | 'busy' | 'lease_lost';
+export class ShiftDispatchCutoff extends Error {}
+
+/** Drain available work sequentially; neither wait on another coordinator nor spin on deferred retries. */
+export async function dispatchShiftQueue({ store, shiftId, workerId, now, stopBeforeMs, execute }: {
   store: ShiftQueueStore;
   shiftId: string;
   workerId: string;
   now: () => number;
+  stopBeforeMs?: number;
   execute: (lease: ShiftJobLease, signal: AbortSignal) => ShiftJobResult | Promise<ShiftJobResult>;
-}): Promise<void> {
-  for (;;) {
-    const lease = store.claimNextJob({ shiftId, workerId, nowMs: now() });
-    if (!lease) return;
-    const binding = { jobKey: lease.jobKey, leaseToken: lease.leaseToken, expectedAttempt: lease.attempt };
-    const controller = new AbortController();
-    let renewalFailure: { error: unknown } | undefined;
-    const heartbeat = setInterval(() => {
-      if (controller.signal.aborted) return;
-      try { store.renewLease({ ...binding, nowMs: now() }); }
-      catch (error) { renewalFailure = { error }; controller.abort(error); }
-    }, 30_000);
-    heartbeat.unref();
-    try {
-      let receipt: ShiftJobResult;
-      try { receipt = await execute(lease, controller.signal); }
-      catch { receipt = failureCheckpoint('EXECUTION_THROWN'); }
-      if (renewalFailure) throw renewalFailure.error;
-      const nowMs = now();
-      try { store.commitJobResult({ ...receipt, ...binding, nowMs }); }
-      catch (error) {
-        if (!(error instanceof ShiftQueueError) || error.code !== 'CORRUPT_CHECKPOINT') throw error;
-        store.commitJobResult({ ...failureCheckpoint('CORRUPT_CHECKPOINT'), ...binding, nowMs });
+}): Promise<ShiftDispatchStatus> {
+  if (stopBeforeMs !== undefined) time.parse(stopBeforeMs);
+  const cutoff = () => stopBeforeMs !== undefined && now() >= stopBeforeMs;
+  if (cutoff()) return 'cutoff';
+  const owned = store.acquireShiftLease({ shiftId, workerId, nowMs: now() });
+  if (!owned) return 'busy';
+  try {
+    for (;;) {
+      const claimTime = now();
+      if (cutoff()) return 'cutoff';
+      const lease = store.claimNextJob({ ...owned, nowMs: claimTime, stopBeforeMs }, now);
+      if (!lease) {
+        if (cutoff()) return 'cutoff';
+        const jobs = store.listJobs(shiftId, now());
+        if (jobs.some(entry => entry.status === 'leased')) return 'lease_lost';
+        return jobs.some(entry => entry.status === 'queued') ? 'deferred' : 'drained';
       }
+      const status = await executeLeasedJob(store, lease, now, execute, cutoff);
+      if (status) return status;
+    }
+  } finally { store.releaseShiftLease({ ...owned, nowMs: now() }); }
+}
+
+async function executeLeasedJob(store: ShiftQueueStore, lease: ShiftJobLease, now: () => number,
+  execute: (lease: ShiftJobLease, signal: AbortSignal) => ShiftJobResult | Promise<ShiftJobResult>, cutoff: () => boolean) {
+  const binding = { jobKey: lease.jobKey, leaseToken: lease.leaseToken, expectedAttempt: lease.attempt };
+  const controller = new AbortController();
+  const heartbeat = setInterval(() => {
+    if (controller.signal.aborted) return;
+    try { store.renewLease({ ...binding, nowMs: now() }, now); }
+    catch (error) { controller.abort(error); }
+  }, 30_000);
+  heartbeat.unref();
+  try {
+    let receipt: ShiftJobResult;
+    try {
+      if (cutoff()) throw new ShiftDispatchCutoff();
+      receipt = await execute(lease, controller.signal);
     } catch (error) {
-      if (!(error instanceof ShiftQueueError) || error.code !== 'STALE_LEASE_TOKEN') throw error;
-      // A replacement can commit independently. This dispatcher has no authority over that result.
-    } finally { clearInterval(heartbeat); }
-  }
+      if (error instanceof ShiftDispatchCutoff) {
+        store.returnUnstartedJob({ ...binding, nowMs: now() }, now);
+        return 'cutoff';
+      }
+      if (error instanceof ShiftQueueError && error.code === 'STALE_LEASE_TOKEN') throw error;
+      receipt = failureCheckpoint(error instanceof ShiftQueueError && error.code === 'CORRUPT_CHECKPOINT' ? error.code : 'EXECUTION_THROWN');
+    }
+    controller.signal.throwIfAborted();
+    const nowMs = now();
+    try { store.commitJobResult({ ...receipt, ...binding, nowMs }, now); }
+    catch (error) {
+      if (!(error instanceof ShiftQueueError) || error.code !== 'CORRUPT_CHECKPOINT') throw error;
+      store.commitJobResult({ ...failureCheckpoint('CORRUPT_CHECKPOINT'), ...binding, nowMs }, now);
+    }
+  } catch (error) {
+    if (!(error instanceof ShiftQueueError) || error.code !== 'STALE_LEASE_TOKEN') throw error;
+    return 'lease_lost';
+  } finally { clearInterval(heartbeat); }
+  return undefined;
 }

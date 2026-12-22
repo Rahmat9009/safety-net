@@ -1,23 +1,26 @@
 import type { AgentRole, CaseState } from '@safety-net/domain';
+import { assertTwoStageCommitTree, type PublicationTree } from '@safety-net/integrations';
 import type { WorkerDriver } from '@safety-net/workers';
 import { canonicalSerialize, environmentDigest, PrivateChallengeStore, sealedDigest } from '../../challenger/src/index.js';
 import { BudgetExhaustedError, type ModelBudgetStore } from './budget-store.js';
-import type { CaseControllerOptions, CaseOutcomeReport } from './case-controller.js';
+import { runCaseComputeExclusive } from './case-compute-lane.js';
+import type { CaseCommitIntent, CaseControllerOptions, CaseOutcomeReport } from './case-controller.js';
 import { runDebtSurgeons } from './debt-surgeons.js';
 import type { DurableToolJournal, HandoffLedgerStore } from './durable-tool-journal.js';
 import type { Handoff } from './handoff.js';
 import { runNetBuilders, type NetBuildersHandoff } from './net-builders.js';
 import { NetBuildersStore, type ScopedPermission } from './net-builders-store.js';
 import { runOmegaChallengerPlan, runOmegaChallengerReview, runOmegaScout, type OmegaChallengerPlanResult, type OmegaScoutResult } from './omega-model-roles.js';
-import { PublicationController, type PublicationResult } from './publication-controller.js';
+import { PublicationController, publicationTreeSchema, type PublicationResult } from './publication-controller.js';
 import { proverKey, repairKey, type AcceptedRepair, type ProverArtifact } from './publication-evidence.js';
 import { getRoleDigest, ROLE_INSTRUCTION_DIGESTS, ROLE_POLICY_VERSION } from './role-instructions.js';
 import { digestText, rankInventory, type Candidate } from './scout.js';
 import { createControllerTirionDriver } from './tirion-controller-adapter.js';
+import { verifyPermission } from './verify-publication.js';
 
 type RoleResults = Pick<CaseOutcomeReport, 'scoutDecision' | 'challengerPlan' | 'challengerReview' | 'netBuilders' | 'debtSurgeons' | 'publication'>;
 export type CaseProgress = RoleResults & { state: CaseState; reason: string; selected?: Candidate;
-  protectedCase?: { permission: ScopedPermission; testReceiptKey: string } };
+  protectedCase?: { permission: ScopedPermission; testReceiptKey: string }; commitTree?: PublicationTree };
 interface StageContext {
   options: CaseControllerOptions;
   ledger: HandoffLedgerStore;
@@ -25,6 +28,7 @@ interface StageContext {
   activities: DurableToolJournal;
   binding: string;
   generation: number;
+  assertActive(): void;
 }
 
 function setState(progress: CaseProgress, state: CaseState, reason: string = state) {
@@ -47,19 +51,24 @@ function publicationSummary({ state, disposition, reason, pr, prUrl, retryAfterM
     ...(retryAfterMs === undefined ? {} : { retryAfterMs }) };
 }
 
-export function createCaseStages({ options, ledger, budget, activities, binding, generation }: StageContext) {
+export function createCaseStages({ options, ledger, budget, activities, binding, generation, assertActive }: StageContext) {
   const { shiftId, caseId, revision, deadline, dbPath, netBuilders, debtSurgeons, publication, executionMode } = options;
   const identity = { shiftId, caseId, revision };
   const now = options.now ?? Date.now;
   const snapshot = () => budget.getSnapshot(shiftId);
   const allowed = () => ledger.listAllowedArtifacts(caseId, revision);
   const receipts = () => ledger.listHandoffs(caseId, revision);
+  const compute = <T>(run: () => Promise<T>) => runCaseComputeExclusive(() => {
+    assertActive();
+    return run();
+  });
   const register = (producerRole: AgentRole, kind: string, digest: string) => {
     ledger.recordArtifact({ caseId, revision, producerRole, kind, digest });
     return digest;
   };
-  const model = () => ({ ...identity, ...options.model, budgetStore: budget, allowedArtifacts: allowed() });
   const job = (step: string) => `${binding}:${step}`;
+  const model = (step: string) => ({ ...identity, ...options.model, budgetStore: budget, allowedArtifacts: allowed(),
+    artifactLedger: ledger, artifactScopeKey: job(step) });
 
   function handoff(state: CaseState, sender: Handoff['sender'], receiver: AgentRole, requestedAction: string,
     artifactDigests: readonly string[], step = requestedAction, allowAfterDeadline = false) {
@@ -77,7 +86,7 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
   async function decide<T>(step: string, execute: () => Promise<T>, uncertain: T): Promise<T> {
     const idempotencyKey = job(step);
     const result = await activities.executeDurableStep({ taskId: binding, epochId: ROLE_POLICY_VERSION, stepId: step,
-      idempotencyKey, stepKind: 'activity', input: identity, execute: async () => JSON.stringify(await execute()),
+      idempotencyKey, stepKind: 'activity', input: identity, execute: async () => JSON.stringify(await compute(execute)),
       reconcileUncertain: () => ({ outcome: 'hold', reason: 'MODEL_DECISION_UNCERTAIN' }) });
     // A crashed dispatch keeps its budget charge. Never issue a replacement on uncertainty.
     if (result.status === 'held' && result.reason === 'JOURNAL_STEP_BUSY') throw new Error(result.reason);
@@ -104,7 +113,14 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
     } : createControllerTirionDriver({ ...config, ...identity, role, attemptId, budgetStore: budget,
       journal: activities, stateDir: options.writers.stateDir });
     return async invocation => {
-      try { return await driver(invocation); }
+      try {
+        const queuedAtMs = now();
+        return await compute(() => {
+          const timeoutMs = invocation.timeoutMs - Math.max(0, now() - queuedAtMs);
+          if (timeoutMs <= 0) throw new Error('INVALID_WORKER_BUDGET');
+          return driver({ ...invocation, timeoutMs });
+        });
+      }
       catch (error) {
         if (error instanceof BudgetExhaustedError) throw new Error('BUDGET_EXHAUSTED', { cause: error });
         throw error;
@@ -124,7 +140,8 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
       return;
     }
     if (now() >= deadline && !await activities.getRecord(job('scout-decision'))) { setState(progress, 'HELD', 'DEADLINE_EXPIRED'); return; }
-    const result = await decide<OmegaScoutResult>('scout-decision', () => runOmegaScout({ ...model(), candidates: ranking.candidates, now }),
+    const step = 'scout-decision';
+    const result = await decide<OmegaScoutResult>(step, () => runOmegaScout({ ...model(step), candidates: ranking.candidates, now }),
       { status: 'HOLD', reason: 'INVALID_AGENT_OUTPUT', roleDigest: getRoleDigest('Scout'), attempts: 0 });
     if (result.status === 'HOLD') { progress.scoutDecision = result; setState(progress, 'HELD', result.reason); return; }
     const { selected, ...decision } = result;
@@ -151,16 +168,19 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
   async function buildNet(progress: CaseProgress) {
     if (generation > 0 || !progress.selected) return;
     const { selected } = progress;
-    const { allowedGenerators, challenge, files, pinnedSha, history, freeze, verify } = netBuilders;
+    const { allowedGenerators, challenge, files, pinnedSha, history, freeze, verify, workerTimeoutMs } = netBuilders;
     const planStep = 'challenger-plan';
     const planHold = { status: 'HOLD', reason: 'INVALID_AGENT_OUTPUT', roleDigest: getRoleDigest('Challenger'), attempts: 0 } as const;
     const target = publication?.controller.policy;
-    const net = await runNetBuilders({ ...identity, dbPath, deadline, now, files, pinnedSha, history, freeze, verify,
+    const net = await runNetBuilders({ ...identity, dbPath, deadline, now, files, pinnedSha,
+      history: candidate => { assertActive(); return history(candidate); },
+      freeze: candidate => compute(() => freeze(candidate)), verify: (...args) => compute(() => verify(...args)),
+      ...(workerTimeoutMs === undefined ? {} : { workerTimeoutMs }),
       finding: selected, scope: selected.scope, environment: environmentDigest(debtSurgeons.environment),
       ...(target ? { publicationTarget: { repo: target.repo, project: target.project } } : {}), worker: writer('Net Builder', 1),
       coordination: { key: binding, recordArtifact: register, handoff: receiveNetEvidence },
       challenge: async (candidate, observedHistory) => {
-        const plan = await decide<OmegaChallengerPlanResult>(planStep, () => runOmegaChallengerPlan({ ...model(), allowedGenerators,
+        const plan = await decide<OmegaChallengerPlanResult>(planStep, () => runOmegaChallengerPlan({ ...model(planStep), allowedGenerators,
           symbol: candidate.symbol, rule: candidate.rule, publicContract: debtSurgeons.publicContract,
           historySummary: `${observedHistory.status}; ${observedHistory.publicExamples?.length ?? 0} supported public examples.` }), planHold);
         if (plan.status === 'HOLD') return undefined;
@@ -214,6 +234,8 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
     const test = lockedTest(permission, testReceiptKey);
     if (test === undefined || !permission.lockedTestPath) { setState(progress, 'HELD', 'PROVER_UNVERIFIED'); return; }
     const debt = await runDebtSurgeons({ ...debtSurgeons, dbPath, deadline, now, permissionId: permission.permissionId, current: permission,
+      engineering: candidate => compute(() => debtSurgeons.engineering(candidate)),
+      mapped: (...args) => compute(() => debtSurgeons.mapped(...args)),
       files: { ...netBuilders.files, [permission.lockedTestPath]: test },
       worker: (invocation, attempt) => writer('Fixer', attempt)(invocation),
       coordination: { ...identity, key: binding, handoff(attempt, candidateDigest, repairDiffDigest) {
@@ -223,8 +245,9 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
       } },
       reviewer: ({ candidateDigest, challenge }) => {
         register('Challenger', 'differential-summary', sealedDigest([candidateDigest, challenge]));
-        // Only the executed comparison and candidate digest enter the fresh model context; no Fixer transcript.
-        return decide(`challenger-review:${candidateDigest}`, () => runOmegaChallengerReview({ ...model(), candidateDigest, challenge }), 'insufficient');
+        // Scope the review to this exact candidate; no Fixer transcript enters its model context.
+        const step = `challenger-review:${candidateDigest}`;
+        return decide(step, () => runOmegaChallengerReview({ ...model(step), candidateDigest, challenge }), 'insufficient');
       },
     });
     progress.debtSurgeons = debt;
@@ -242,6 +265,44 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
     } finally { artifacts.close(); }
   }
 
+  async function commitRepair(progress: CaseProgress) {
+    if (!publication?.buildCommits || (generation === 0 && progress.state !== 'PR_PENDING')) return;
+    const { buildCommits, controller } = publication;
+    const stepId = 'build-publication-commits';
+    const idempotencyKey = job(stepId);
+    const record = await activities.getRecord(idempotencyKey);
+    if (record?.status === 'succeeded') { progress.commitTree = publicationTreeSchema.parse(record.result); return; }
+    if (now() >= deadline) return;
+    const artifacts = new PrivateChallengeStore(dbPath);
+    const permits = new NetBuildersStore(dbPath);
+    try {
+      const accepted = artifacts.read<AcceptedRepair>(repairKey(caseId, revision), 'accepted');
+      if (!accepted || accepted.caseId !== caseId || accepted.revision !== revision || accepted.state !== 'PR_PENDING') return;
+      const permit = verifyPermission(permits, accepted);
+      const testPath = permit.lockedTestPath!;
+      const testContent = accepted.files[testPath];
+      const tested = accepted.engineering.gitTree;
+      if (testContent === undefined || tested?.base !== permit.baselineSha) return;
+      const intent: CaseCommitIntent = { baseSha: permit.baselineSha, sourcePath: permit.approvedFile, sourceContent: accepted.scope.source,
+        testPath, testContent, timestampSec: Math.floor(accepted.verifiedAtMs / 1_000),
+        testMessage: 'test: protect verified behavior', sourceMessage: 'refactor: repair verified finding',
+        authorName: 'Safety Net', authorEmail: 'safety-net@users.noreply.github.com' };
+      const result = await activities.executeDurableStep({ taskId: binding, epochId: ROLE_POLICY_VERSION, stepId, idempotencyKey,
+        stepKind: 'compute', input: { ...identity, timestampSec: intent.timestampSec, intentDigest: sealedDigest(intent),
+          repairDigest: sealedDigest(accepted), testedTree: tested.testedTree },
+        // A dead owner cannot change a ref or publish; object writes with the same input converge to the same SHAs.
+        reconcileUncertain: () => ({ outcome: 'retry_safe' }), execute: async () => {
+          const { testCommit, head, testedTree } = await buildCommits(intent);
+          const tree = { testCommit, head, testedTree };
+          assertTwoStageCommitTree(controller.directory, tree, intent.baseSha, intent.sourcePath, testPath);
+          if (testedTree !== tested.testedTree) throw new Error('GIT_TREE_MISMATCH');
+          return tree;
+        } });
+      if (result.status === 'held') throw new Error(result.reason);
+      progress.commitTree = result.result;
+    } finally { permits.close(); artifacts.close(); }
+  }
+
   async function gatekeeper(progress: CaseProgress) {
     if (!publication || (generation === 0 && progress.state !== 'PR_PENDING')) return;
     const action = 'PUBLISH_VERIFIED_REPAIR';
@@ -252,7 +313,10 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
     let started: boolean;
     try { started = permits.publication(caseId) !== undefined; } finally { permits.close(); }
     const controller = new PublicationController(publication.controller);
-    const published = started ? await controller.resume(caseId) : await controller.start(publication.request);
+    const tree = publication.request.tree ?? progress.commitTree;
+    const published = started ? await controller.resume(caseId) : tree ? await controller.start({ caseId, revision, tree,
+      ...(publication.buildCommits ? { treeBinding: 'deferred-commits' as const } : {}) }) : undefined;
+    if (!published) { setState(progress, 'PR_PENDING', 'PUBLICATION_COMMIT_INTENT_MISSING'); return; }
     progress.publication = publicationSummary(published);
     setState(progress, published.state, published.reason);
   }
@@ -275,5 +339,6 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
     return { snapshot: JSON.stringify(progress) };
   } });
   return [stage('scout', scout), stage('net_builders', buildNet), stage('debt_surgeons', repair),
+    ...(publication?.buildCommits ? [stage('commit_repair', commitRepair)] : []),
     stage('gatekeeper', gatekeeper), { name: 'reporter', run: reporter }];
 }

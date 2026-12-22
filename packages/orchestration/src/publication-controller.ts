@@ -1,4 +1,4 @@
-import { caseKey, gitSha, systemClock, type ReviewBody } from '@safety-net/integrations';
+import { caseKey, gitSha, systemClock, withPublicationCheckout, type ReviewBody } from '@safety-net/integrations';
 import { z } from 'zod';
 import { PrivateChallengeStore, sealedDigest } from '../../challenger/src/index.js';
 import { Gatekeeper, type GatekeeperOptions } from './gatekeeper.js';
@@ -10,8 +10,9 @@ import { NetBuildersStore } from './net-builders-store.js';
 import { readPublicationTree } from './publication-tree.js';
 import { EvidenceDenied, verifyPublication } from './verify-publication.js';
 
+export const publicationTreeSchema = z.strictObject({ testCommit: gitSha, head: gitSha, testedTree: gitSha });
 const requestSchema = z.strictObject({ caseId: caseKey, revision: z.string().min(1).max(160),
-  tree: z.strictObject({ testCommit: gitSha, head: gitSha, testedTree: gitSha }) });
+  tree: publicationTreeSchema, treeBinding: z.literal('deferred-commits').optional() });
 const intentSchema = z.strictObject({ schemaVersion: z.literal(1), request: requestSchema, manifest: z.string().regex(/^[a-f0-9]{64}$/) });
 export type PublicationRequest = z.infer<typeof requestSchema>;
 export type PublicationResult = GatekeeperResult & { prUrl?: string; reviewReceipt?: ReviewRecord; reworkHandoffs?: Handoff[] };
@@ -80,12 +81,24 @@ export class PublicationController {
       const request = saved?.request ?? requested!;
       const artifacts = new PrivateChallengeStore(dbPath);
       try {
-        const proof = await verifyPublication({ ...request, directory, permissions, artifacts, now }).catch(async (error: unknown) => {
-          if (!saved) throw error;
-          return this.invalidate(request, error instanceof EvidenceDenied ? error.message : 'PUBLICATION_EVIDENCE_INVALID');
-        });
-        if ('disposition' in proof) return proof;
-        return await this.publish(request, proof, permissions, artifacts, now, saved?.manifest);
+        let entered = false;
+        const check = async (checkout: string) => {
+          entered = true;
+          const { treeBinding, ...input } = request;
+          const proof = await verifyPublication({ ...input, directory: checkout, permissions, artifacts, now,
+            ...(treeBinding ? { treeBinding } : {}) }).catch(async (error: unknown) => {
+            if (!saved) throw error;
+            return this.invalidate(request, error instanceof EvidenceDenied ? error.message : 'PUBLICATION_EVIDENCE_INVALID');
+          });
+          if ('disposition' in proof) return proof;
+          return this.publish(request, proof, permissions, artifacts, now, checkout, saved?.manifest);
+        };
+        try {
+          return await (request.treeBinding ? withPublicationCheckout(directory, request.tree.head, check) : check(directory));
+        } catch (error) {
+          if (!saved || entered) throw error;
+          return await this.invalidate(request, 'PUBLICATION_EVIDENCE_INVALID');
+        }
       } finally { artifacts.close(); }
     } catch (error) {
       return this.hold(error instanceof EvidenceDenied ? error.message : 'PUBLICATION_EVIDENCE_INVALID');
@@ -108,8 +121,8 @@ export class PublicationController {
   }
 
   private async publish(request: PublicationRequest, proof: Awaited<ReturnType<typeof verifyPublication>>, permissions: NetBuildersStore,
-    artifacts: PrivateChallengeStore, now: () => number, priorManifest?: string): Promise<PublicationResult> {
-    const { dbPath, directory, github, sonar, clock } = this.options;
+    artifacts: PrivateChallengeStore, now: () => number, directory: string, priorManifest?: string): Promise<PublicationResult> {
+    const { dbPath, github, sonar, clock } = this.options;
     const policy = gatekeeperPolicy.parse(this.options.policy);
     const { caseId, revision, tree } = request;
     const { accepted, permit, prover, challenger } = proof;

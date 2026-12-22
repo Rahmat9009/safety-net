@@ -21,13 +21,14 @@ export function validateSourceEdit(original: string, candidate: string, scope: S
   const nextFile = parse(candidate);
   const { start, end } = scope.span;
   const target = exportedFunction(oldFile, scope.symbol);
+  const priorBodies = new Map<string, ts.Block>();
   const initializer = target && !containsSpan(target.body, start, end)
     ? referencedPrivateInitializer(oldFile, target.body, start, end) : undefined;
   if (initializer) {
     const revised = matchingInitializer(nextFile, initializer);
     if (!revised || original.slice(0, initializer.getStart()) !== candidate.slice(0, revised.getStart()) ||
         original.slice(initializer.end) !== candidate.slice(revised.end)) return deny('SOURCE_SCOPE_OR_API_CHANGED');
-    inspectEditable(revised, nextFile);
+    inspectEditable(revised, nextFile, initializer);
   } else if (project(oldFile, true).trimEnd() !== project(nextFile, false).trimEnd()) {
     // Trimming only the outer tail admits an appended explicitly authorized helper.
     deny('SOURCE_SCOPE_OR_API_CHANGED');
@@ -35,13 +36,29 @@ export function validateSourceEdit(original: string, candidate: string, scope: S
   const printer = ts.createPrinter({ removeComments: true });
   if (printer.printFile(oldFile) === printer.printFile(nextFile)) deny('NO_SEMANTIC_SOURCE_EDIT');
 
-  function inspectEditable(node: ts.Node, file: ts.SourceFile) {
+  function inspectEditable(node: ts.Node, file: ts.SourceFile, prior?: ts.Node) {
+    // Permit only byte-identical assertions, once per original occurrence in this editable region.
+    const priorAs = new Map<string, number>();
+    function collect(child: ts.Node): void {
+      if (ts.isAsExpression(child)) {
+        const text = child.getText(oldFile);
+        priorAs.set(text, (priorAs.get(text) ?? 0) + 1);
+      }
+      ts.forEachChild(child, collect);
+    }
+    if (prior) collect(prior);
     directive.lastIndex = 0;
     const suppressed = directive.test(node.getFullText(file));
     directive.lastIndex = 0;
     if (suppressed) deny('ANALYZER_SUPPRESSION');
     function inspect(child: ts.Node): void {
-      if (ts.isAsExpression(child) || ts.isTypeAssertionExpression(child) || child.kind === ts.SyntaxKind.ImportKeyword ||
+      if (ts.isAsExpression(child)) {
+        const text = child.getText(file);
+        const count = priorAs.get(text) ?? 0;
+        if (count === 0) deny('UNSUPPORTED_SOURCE_ESCAPE');
+        priorAs.set(text, count - 1);
+      }
+      if (ts.isTypeAssertionExpression(child) || child.kind === ts.SyntaxKind.ImportKeyword ||
           (ts.isIdentifier(child) && /^(eval|Function|globalThis|global|process|require|constructor|fetch|Bun|Deno)$/.test(child.text))) {
         deny('UNSUPPORTED_SOURCE_ESCAPE');
       }
@@ -64,7 +81,8 @@ export function validateSourceEdit(original: string, candidate: string, scope: S
       if (prior && !helper && (!node.type || scope.span.start < node.body.getStart(file) ||
           scope.span.end > node.body.end || scope.span.start >= scope.span.end)) deny('UNBOUND_SOURCE_SPAN');
       const body = node.body;
-      if (!prior) inspectEditable(body, file);
+      if (prior) priorBodies.set(name, body);
+      else inspectEditable(body, file, priorBodies.get(name));
       if (helper) {
         if (directive.test(node.getFullText(file))) { directive.lastIndex = 0; deny('ANALYZER_SUPPRESSION'); }
         directive.lastIndex = 0;

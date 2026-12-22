@@ -28,6 +28,16 @@ it('forwards the Vitest config file for the date-fns target', () => {
   });
 });
 
+it('defaults to one worker and per-test coverage without preventing an explicit override', () => {
+  expect(buildIsolatedStrykerConfig(configOptions)).toMatchObject({ concurrency: 1, coverageAnalysis: 'perTest' });
+  expect(buildIsolatedStrykerConfig({ ...configOptions, concurrency: 2, coverageAnalysis: 'all' }))
+    .toMatchObject({ concurrency: 2, coverageAnalysis: 'all' });
+});
+
+it.each([0, -1, 1.5, Infinity, NaN])('rejects invalid concurrency %j', concurrency => {
+  expect(() => buildIsolatedStrykerConfig({ ...configOptions, concurrency })).toThrow('Invalid Stryker concurrency');
+});
+
 it('emits ignoreStatic: false to retain static mutants', () => {
   const options = { ...configOptions, ignoreStatic: false };
   expect(buildIsolatedStrykerConfig(options)).toHaveProperty('ignoreStatic', false);

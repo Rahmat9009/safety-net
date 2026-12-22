@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { createTirionLoopbackDriver, readTirionAttempt, runDurableTirionEdit, validateOllamaModel, validateProductionWorkerResult,
+import { createTirionLoopbackDriver, readTirionAttempt, runDurableTirionEdit, validateOllamaModel, validateProductionWorkerResult, validWorkerTimeout,
   type TirionAttempt, type TirionLoopbackOptions, type WorkerDriver, type WorkerExit, type WorkerInvocation } from '@safety-net/workers';
 import { z } from 'zod';
 import { canonicalSerialize } from '../../challenger/src/plan.js';
@@ -52,7 +52,7 @@ function checkInvocation(invocation: WorkerInvocation, stateDir: string): void {
   if (!isAbsolute(invocation.root) || resolve(invocation.root) !== invocation.root || containedBy(invocation.root, stateDir)) {
     throw new Error('UNSAFE_WORKER_STATE');
   }
-  if (!Number.isSafeInteger(invocation.timeoutMs) || invocation.timeoutMs < 1 || invocation.timeoutMs > 900_000 ||
+  if (!validWorkerTimeout(invocation.timeoutMs) ||
       typeof invocation.prompt !== 'string' || invocation.prompt.length > 32_768) throw new Error('INVALID_WORKER_BUDGET');
   if (!safeTirionPath(invocation.testPath)) throw new Error('UNSAFE_PATH');
 }

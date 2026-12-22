@@ -1,0 +1,178 @@
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { environmentDigest } from '@safety-net/challenger';
+import { SonarClient, type SonarIssue } from '@safety-net/integrations';
+import { evaluateProof } from '@safety-net/mutation';
+import { digestText, engineeringGate, mapCandidateFault, mappedFaultPassed, rankInventory,
+  type CandidateSnapshot, type FaultMapping } from '@safety-net/orchestration';
+import { createDateFnsAdapters, mapSonarIssuesToFindings, readDateFnsFindings } from './date-fns.js';
+import { exposedArguments, runTargetStryker } from './date-fns-proof.js';
+import { createTargetRunner } from './date-fns-runner.js';
+
+const sourcePath = 'src/format/index.ts';
+const testPath = 'src/format/test.ts';
+const environment = { timezone: 'UTC', locale: 'C.UTF-8', isolation: 'local-fixture' } as const;
+// The module-scoped longFormattingTokensRegExp expression and public export name from date-fns v4.1.0.
+const regex = "/P+p+|P+|p+|''|'(''|[^'])+('|$)|./g";
+const format = `const longFormattingTokensRegExp = ${regex};\r\n` +
+  'export function format(value: string): string {\r\n  return /* 📅 */ value.match(longFormattingTokensRegExp)?.join(\'\') ?? \'\';\r\n}\r\n';
+const boundary = "export function format(value: number): string {\n  return value < 5 ? 'short' : 'long';\n}\n";
+const repaired = boundary.replace("return value < 5 ? 'short' : 'long';", "if (value < 5) return 'short';\n  return 'long';");
+const baseTests = "import { expect, test } from 'vitest';\nimport { format } from './index.js';\ntest('nearby', () => expect(format(3)).toBe('short'));\n";
+const tests = `${baseTests}test('exact boundary', () => expect(format(5)).toBe('long'));\n`;
+const project = 'fixture:date-fns';
+const mapping: FaultMapping = { originalFaultId: 'fixture-boundary-fault', testId: 'exact boundary', assertionId: 'boundary label',
+  operator: '<', replacement: '<=', threshold: 5, expected: 'long', actual: 'short' };
+let root: string;
+let repoDir: string;
+
+beforeEach(async () => {
+  root = await mkdtemp(join(tmpdir(), 'date-fns-adapter-test-'));
+  repoDir = join(root, 'target');
+  await mkdir(repoDir);
+});
+afterEach(async () => { await rm(root, { recursive: true, force: true }); });
+
+function git(args: string[]) {
+  return execFileSync('/usr/bin/git', args, { cwd: repoDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    env: { PATH: '/usr/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 'Fixture',
+      GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' } }).trim();
+}
+
+async function fixture(source: string, scripts: Record<string, string> = { lint: 'node --check lint.mjs', build: 'tsc --outDir dist' }, extraSuite = false) {
+  await mkdir(join(repoDir, 'src/format'), { recursive: true });
+  await mkdir(join(root, 'work'));
+  await writeFile(join(repoDir, sourcePath), source);
+  await writeFile(join(repoDir, testPath), baseTests);
+  await writeFile(join(repoDir, 'package.json'), JSON.stringify({ type: 'module', scripts }));
+  await writeFile(join(repoDir, 'tsconfig.json'), JSON.stringify({ include: ['src'], compilerOptions: { target: 'ES2022', module: 'NodeNext',
+    moduleResolution: 'NodeNext', strict: true, skipLibCheck: true } }));
+  await writeFile(join(repoDir, 'vitest.config.ts'), 'export default { test: { include: ["src/**/test.ts"] } };\n');
+  await writeFile(join(repoDir, 'lint.mjs'), 'export const valid = true;\n');
+  if (extraSuite) {
+    await mkdir(join(repoDir, 'src/other'));
+    await writeFile(join(repoDir, 'src/other/test.ts'), "import { test, expect } from 'vitest';\ntest('other scope', () => expect(1).toBe(2));\n");
+  }
+  git(['init']);
+  git(['add', '.']);
+  const targetRevision = git(['commit-tree', git(['write-tree']), '-m', 'fixture baseline']);
+  git(['update-ref', 'HEAD', targetRevision]);
+  return { repoDir, targetRevision, sourcePath, environment, workRoot: join(root, 'work'), harnessDir: resolve('.'),
+    dependenciesDir: resolve('node_modules'), deadline: Date.now() + 120_000 };
+}
+
+function issue(name: string, expression: string, rule = 'typescript:S8786'): SonarIssue {
+  const start = format.indexOf(expression);
+  const leading = format.slice(0, start).split('\r\n');
+  const startLine = leading.length;
+  const startOffset = leading.at(-1)!.length;
+  return { key: name, project, rule, component: `${project}:${sourcePath}`, status: 'OPEN', message: 'Review this expression',
+    textRange: { startLine, endLine: startLine, startOffset, endOffset: startOffset + expression.length } };
+}
+
+it('maps pinned date-fns format module-const and body spans through the real Sonar client and Scout', async () => {
+  const options = await fixture(format);
+  await writeFile(join(repoDir, sourcePath), 'unrelated working tree bytes');
+  const issues = [issue('regexp', regex), issue('anchor', "('|$)", 'typescript:S5850'), issue('body', 'value.match')];
+  const transport = vi.fn<typeof fetch>().mockImplementation(async url => Response.json({ paging: { pageIndex: 1, pageSize: 100,
+    total: String(url).includes('/api/issues/') ? issues.length : 1 }, ...(String(url).includes('/api/issues/') ? { issues } :
+    { analyses: [{ key: 'baseline', revision: options.targetRevision }] }) }));
+  const sonar = new SonarClient({ projectKey: project, token: 'local_fixture', fetch: transport });
+  const findings = await readDateFnsFindings(sonar, options);
+  expect(findings.map(item => [item.issueKey, item.symbol, format.slice(item.start, item.end)])).toEqual([
+    ['regexp', 'format', regex], ['anchor', 'format', "('|$)"], ['body', 'format', 'value.match'],
+  ]);
+  expect(findings[0]).toMatchObject({ filePath: sourcePath, testPath, baselineSha: options.targetRevision, sourceHash: digestText(format) });
+  const ranked = rankInventory(findings, () => ({ sha: options.targetRevision, source: format }), item => ({ testPath, contractId: 'format',
+    decisionId: item.issueKey, directPublicContract: true, clearDecisionLink: true, isolatedTest: true, fastRunner: true, singleSmallEdit: true,
+    baselineMs: 10, exclusions: [] }));
+  expect(ranked.candidates).toHaveLength(3);
+  expect(transport).toHaveBeenCalledTimes(3);
+  await expect(readDateFnsFindings(sonar, { ...options, targetRevision: 'f'.repeat(40) })).rejects.toThrow('DATE_FNS_SONAR_MISSING');
+});
+
+it('does not map unsafe, imprecise, stale or ambiguously shared initializer locations', async () => {
+  const options = await fixture(`${format}export function alias(value: string) { return value.match(longFormattingTokensRegExp); }\n`);
+  const valid = issue('scope', regex);
+  const noStart = { ...valid.textRange! };
+  delete noStart.startOffset;
+  expect(mapSonarIssuesToFindings({ ...options, issues: [valid, { ...valid, textRange: noStart },
+    { ...valid, textRange: { ...valid.textRange!, endOffset: 900 } }, { ...valid, component: `${project}:../${sourcePath}` },
+    { ...valid, component: `wrong:${sourcePath}` }, { ...valid, component: `${project}:src/missing/index.ts` },
+  ] })).toEqual([]);
+});
+
+it('binds trusted engineering evidence and mapped Vitest failures to the same tree published by the commit builder', async () => {
+  const options = await fixture(boundary);
+  const { debtSurgeons, publication } = createDateFnsAdapters(options);
+  const candidate: CandidateSnapshot = { source: repaired, files: { [sourcePath]: repaired, [testPath]: tests }, digest: digestText(repaired),
+    environment: environmentDigest(environment), acceptedAtMs: Date.now(), testTree: digestText('locked workspace tree') };
+  const evidence = await debtSurgeons.engineering(candidate);
+  const testIds = ['nearby', 'exact boundary'];
+  expect(engineeringGate(evidence, { sourcePath, candidateDigest: candidate.digest, environment: candidate.environment,
+    tests: testIds, afterMs: candidate.acceptedAtMs, now: Date.now(), testTree: candidate.testTree })).toBeUndefined();
+  expect(evidence.coverage?.lcov).toContain(`SF:${sourcePath}`);
+  const mutated = mapCandidateFault(repaired, 'format', undefined, mapping)!;
+  const observation = await debtSurgeons.mapped(candidate, mutated, mapping);
+  expect(mappedFaultPassed(observation, mapping, { environment: candidate.environment, testTree: candidate.testTree,
+    tests: testIds, restored: candidate.digest, mutated: digestText(mutated) })).toBe(true);
+  const misleading = await debtSurgeons.mapped(candidate, mutated, { ...mapping, testId: 'nearby' });
+  expect(misleading.mutated.every(run => run.outcome === 'FAIL' && !run.failure)).toBe(true);
+  const intent = { testPath, sourcePath, testContent: tests, sourceContent: repaired, baseSha: options.targetRevision,
+    authorName: 'Fixture', authorEmail: 'fixture@example.invalid', testMessage: 'test: boundary', sourceMessage: 'refactor: format', timestampSec: 1_800_000_000 };
+  const tree = publication.buildCommits(intent);
+  expect(publication.buildCommits(intent)).toEqual(tree);
+  expect(evidence.gitTree).toEqual({ base: options.targetRevision, testedTree: tree.testedTree });
+  expect(git(['rev-parse', 'HEAD'])).toBe(options.targetRevision);
+  expect(git(['status', '--porcelain'])).toBe('');
+  expect(await readFile(join(repoDir, sourcePath), 'utf8')).toBe(boundary);
+}, 60_000);
+
+it('preserves a failed lint check, missing build evidence, and a failure in a different test file', async () => {
+  const options = await fixture(boundary, { lint: 'node --check invalid.mjs' }, true);
+  // An explicitly failing script is not green, and the package test result is not limited to the selected test file.
+  const { debtSurgeons } = createDateFnsAdapters(options);
+  const evidence = await debtSurgeons.engineering({ source: repaired, digest: digestText(repaired), files: { [sourcePath]: repaired, [testPath]: tests },
+    testTree: digestText(tests), acceptedAtMs: Date.now(), environment: environmentDigest(environment) });
+  expect(evidence.lint?.passed).toBe(false);
+  expect(evidence.build).toBeUndefined();
+  expect(evidence.suites.map(run => run.outcome)).toEqual(['FAIL', 'FAIL']);
+  expect(evidence.coverage?.passed).toBe(false);
+}, 60_000);
+
+const harness = process.env['DATE_FNS_STRYKER_HARNESS'];
+it.runIf(!!harness)('uses real Stryker 8 and Vitest 1 to verify a surviving, then killed, covered fault', async () => {
+  const fixtureOptions = await fixture(boundary);
+  const options = { ...fixtureOptions, harnessDir: harness!, dependenciesDir: join(harness!, 'node_modules'), deadline: Date.now() + 180_000 };
+  const report = await createTargetRunner(options)(target => runTargetStryker(target, options, sourcePath, testPath));
+  const fault = [...report.faults.values()].find(item => item.mutant.replacement === 'value <= 5');
+  expect(fault?.status).toBe('Survived');
+  expect(fault?.mutant.coveredBy).toHaveLength(1);
+  const scope = { testPath, contractId: 'format a label', decisionId: 'the value < 5 check', directPublicContract: true,
+    clearDecisionLink: true, isolatedTest: true, fastRunner: true, singleSmallEdit: true, baselineMs: 1, exclusions: [] };
+  const related = { issueKey: 'fixture', filePath: sourcePath, contractId: scope.contractId, decisionId: scope.decisionId };
+  const start = boundary.indexOf('value < 5');
+  const candidate = { ...related, symbol: 'format', start, end: start + 'value < 5'.length, scope, score: 10,
+    baselineSha: options.targetRevision, sourceHash: digestText(boundary), message: 'fixture', rule: 'typescript:S3358' };
+  const { netBuilders } = createDateFnsAdapters({ ...options, faultControls: [{ issueKey: candidate.issueKey, args: [5],
+    mapping: { ...mapping, originalFaultId: fault!.fingerprint } }] });
+  const gap = await netBuilders.freeze(candidate);
+  expect(gap.faults).toHaveLength(1);
+  const addedTests = ['exact boundary'];
+  const verified = await netBuilders.verify(candidate, gap, tests, addedTests);
+  const proof = evaluateProof({ issue: related, baseline: gap.baseline, oldTestTree: digestText(baseTests),
+    newTestTree: digestText(tests), environment: environmentDigest(environment), sourceTree: candidate.sourceHash,
+    additive: verified.additive, restored: verified.restored, addedTests,
+    mandatoryFaults: [{ ...gap.faults[0]!, ...verified.faults[0]! }] });
+  expect(proof, JSON.stringify(proof)).toMatchObject({ sourceEligible: true, newKills: 1 });
+}, 180_000);
+
+it('extracts every added public call, including Date inputs, without executing worker code', () => {
+  const appended = `${tests}test('another', () => expect(format(new Date(Date.UTC(2025, 0, 1)), 'PP')).toBe('January 1'));\n`;
+  expect(exposedArguments(baseTests, appended, 'format')).toEqual([[5], [new Date('2025-01-01T00:00:00.000Z'), 'PP']]);
+  expect(() => exposedArguments(baseTests, `${tests}test('invalid', () => expect(format(process.env.SECRET)).toBe('no'));`, 'format'))
+    .toThrow('UNSUPPORTED_ASSERTION');
+});

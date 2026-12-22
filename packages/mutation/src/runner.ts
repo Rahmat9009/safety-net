@@ -13,6 +13,8 @@ export interface StrykerConfigOpts {
   testRunner?: string;
   vitestConfigFile?: string;
   ignoreStatic?: boolean;
+  concurrency?: number;
+  coverageAnalysis?: 'off' | 'all' | 'perTest';
   timeoutMS?: number;
   safetyNetRoot?: string;
 }
@@ -36,11 +38,15 @@ export function buildIsolatedStrykerConfig(opts: StrykerConfigOpts) {
   }
 
   const testRunner = opts.testRunner || 'vitest';
+  const concurrency = opts.concurrency ?? 1;
+  if (!Number.isSafeInteger(concurrency) || concurrency < 1) throw new Error('Invalid Stryker concurrency');
 
   return {
     $schema: './node_modules/@stryker-mutator/core/schema/stryker-schema.json',
     mutate: opts.mutateFiles,
     testRunner,
+    concurrency,
+    coverageAnalysis: opts.coverageAnalysis ?? 'perTest',
     reporters: ['json'],
     jsonReporter: {
       fileName: opts.jsonReportPath,

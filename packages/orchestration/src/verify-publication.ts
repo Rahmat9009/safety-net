@@ -7,7 +7,7 @@ import { evaluateProof } from '../../mutation/src/index.js';
 import { validateSourceEdit } from '../../workers/src/index.js';
 import { withSourceWorkspace } from '../../workers/src/workspace.js';
 import type { NetBuildersStore, ScopedPermission } from './net-builders-store.js';
-import { historyProbesMatch, proverKey, repairKey, type AcceptedRepair, type ProverArtifact } from './publication-evidence.js';
+import { challengeProbes, historyProbesMatch, proverKey, repairKey, type AcceptedRepair, type ProverArtifact } from './publication-evidence.js';
 import { readPublicationTree, type PublicationTree } from './publication-tree.js';
 import { engineeringGate, mapCandidateFault, mappedFaultPassed } from './repair-gates.js';
 
@@ -74,8 +74,8 @@ async function verifyScope(directory: string, tree: PublicationTree, a: Accepted
 }
 
 export async function verifyPublication(input: { caseId: string; revision: string; directory: string; tree: PublicationTree;
-  permissions: NetBuildersStore; artifacts: PrivateChallengeStore; now: () => number }) {
-  const { caseId, revision, directory, tree, permissions, artifacts, now } = input;
+  permissions: NetBuildersStore; artifacts: PrivateChallengeStore; now: () => number; treeBinding?: 'deferred-commits' }) {
+  const { caseId, revision, directory, tree, permissions, artifacts, now, treeBinding } = input;
   const accepted = artifacts.read<AcceptedRepair>(repairKey(caseId, revision), 'accepted');
   requireEvidence(accepted?.schemaVersion === 1 && accepted.state === 'PR_PENDING' && accepted.caseId === caseId &&
     accepted.revision === revision, 'REPAIR_NOT_ACCEPTED');
@@ -87,8 +87,9 @@ export async function verifyPublication(input: { caseId: string; revision: strin
     accepted.challenge.requiredHistory), 'HISTORY_PROBES_UNVERIFIED');
   await verifyScope(directory, tree, accepted, p, prover);
   const tested = accepted.engineering.gitTree;
-  requireEvidence(tested && tested.base === p.baselineSha && tested.testCommit === tree.testCommit &&
-    tested.head === tree.head && tested.testedTree === tree.testedTree, 'GIT_TREE_MISMATCH');
+  requireEvidence(tested && tested.base === p.baselineSha && tested.testedTree === tree.testedTree &&
+    ((tested.testCommit === tree.testCommit && tested.head === tree.head) ||
+      (treeBinding === 'deferred-commits' && tested.testCommit === undefined && tested.head === undefined)), 'GIT_TREE_MISMATCH');
   const candidate = accepted.scope.source;
   const candidateDigest = sourceDigest(candidate);
   const tests = p.lockedTestIds!;
@@ -104,8 +105,7 @@ export async function verifyPublication(input: { caseId: string; revision: strin
   requireEvidence(plan && sealedDigest(plan) === prover.selection && plan.status === 'READY' && plan.caseId === caseId && plan.revision === revision &&
     plan.planDigest === p.challengePlanDigest && plan.selectionDigest === p.finalInputSelectionDigest &&
     plan.historyDigest === p.historyDigest && environmentDigest(accepted.challenge.environment) === p.environmentDigest, 'SEALED_PLAN_MISMATCH');
-  const probes = [...accepted.challenge.publicProbes,
-    ...plan.privateInputs.map((input, i) => ({ id: `sealed-${i}`, input, lane: 'hidden' as const }))];
+  const probes = challengeProbes(accepted.challenge.publicProbes, plan);
   const { entryPath, files } = accepted.challenge;
   requireEvidence(entryPath === undefined ? files === undefined : entryPath === p.approvedFile && files &&
     Object.entries(files).every(([path, source]) => Object.hasOwn(accepted.files, path) && accepted.files[path] === source),

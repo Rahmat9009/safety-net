@@ -3,3 +3,4 @@ export * from './sonar.js';
 export * from './sonar-poll.js';
 export * from './github.js';
 export * from './git-branch.js';
+export * from './git-commit.js';

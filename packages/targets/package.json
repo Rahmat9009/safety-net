@@ -1,0 +1,18 @@
+{
+  "name": "@safety-net/targets",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@safety-net/challenger": "0.1.0",
+    "@safety-net/integrations": "0.1.0",
+    "@safety-net/mutation": "0.1.0",
+    "@safety-net/orchestration": "0.1.0",
+    "@safety-net/workers": "0.1.0",
+    "typescript": "~5.9.3",
+    "zod": "^4.6.7"
+  }
+}

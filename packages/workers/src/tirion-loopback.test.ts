@@ -484,7 +484,7 @@ describe('restricted Ollama Unix-socket bridge', () => {
 });
 
 type NativeChat = { model: string; stream?: boolean; messages?: { role: string; content: unknown }[];
-  tools?: { function: { name: string } }[] };
+  tools?: { function: { name: string; parameters?: unknown } }[] };
 type NativeToolCall = { function: { name: string; arguments: object } };
 
 function nativeOllama(chat: (body: NativeChat, response: ServerResponse) => void): UpstreamHandler {
@@ -520,12 +520,14 @@ function answerChat(response: ServerResponse, request: NativeChat, call?: Native
 }
 
 function scriptedEdit(path: string, search: string, replace: string) {
+  const patchArgs = { operations: [{ kind: 'search_replace', path, search, replace, expected_sha256: null }] };
   const script: NativeToolCall[] = [
     { function: { name: 'read_slice', arguments: { path } } },
-    { function: { name: 'apply_patch', arguments: { operations: [{ kind: 'search_replace', path, search, replace }] } } },
+    { function: { name: 'apply_patch', arguments: patchArgs } },
   ];
   const sent: string[] = [];
   const toolResults: string[] = [];
+  let patchSchema: unknown;
   const handler = nativeOllama((body, response) => {
     for (const message of body.messages ?? []) {
       if (message.role === 'tool') toolResults.push(JSON.stringify(message.content));
@@ -533,11 +535,14 @@ function scriptedEdit(path: string, search: string, replace: string) {
     const call = script[sent.length];
     if (call) {
       expect(body.tools?.map(tool => tool.function.name)).toContain(call.function.name);
+      if (call.function.name === 'apply_patch') {
+        patchSchema = body.tools?.find(tool => tool.function.name === 'apply_patch')?.function.parameters;
+      }
       sent.push(call.function.name);
     }
     answerChat(response, body, call);
   });
-  return { handler, sent, toolResults };
+  return { handler, sent, toolResults, patchArgs, get patchSchema() { return patchSchema; } };
 }
 
 type RealDriverFixture = {
@@ -547,7 +552,8 @@ type RealDriverFixture = {
 };
 
 function withRealDriver<T>(handler: UpstreamHandler, run: (fixture: RealDriverFixture) => Promise<T>,
-  options: { signal?: AbortSignal; onBeforeStagingVerification?: (root: string) => Promise<void> } = {}) {
+  { onInstructions, ...options }: { onInstructions?: (text: string) => void; signal?: AbortSignal;
+    onBeforeStagingVerification?: (root: string) => Promise<void> } = {}) {
   const executable = tirion;
   if (!executable) throw new Error('Tirion executable not found');
   return withTemp(dir => withOllama(handler, async (ollamaTarget, calls) => {
@@ -555,6 +561,7 @@ function withRealDriver<T>(handler: UpstreamHandler, run: (fixture: RealDriverFi
     const stateDir = join(dir, 'state');
     const children: { file: string; argv: readonly string[]; child: ChildProcess }[] = [];
     const spawn = (file: string, argv: readonly string[], opts: SpawnOptions) => {
+      if (onInstructions) onInstructions(readFileSync(join(dirname(String(opts.cwd)), 'instructions'), 'utf8'));
       const child = spawnChild(file, argv, opts); // Never fake bwrap, Tirion, or their exit statuses.
       children.push({ file, argv, child });
       return child;
@@ -618,6 +625,13 @@ describe('loopback driver with Node child processes', () => {
           expect(lstatSync(join(staging, name)).mode & 0o7777).toBe(0o600);
         }
         expect(readFileSync(join(staging, 'passwd'), 'utf8')).toContain(':/sandbox/home:/bin/false\n');
+        const instructions = readFileSync(join(staging, 'instructions'), 'utf8');
+        const patchArgs = JSON.stringify({ operations: [{ kind: 'search_replace', path: lockedPath === sourcePath ? testPath : sourcePath,
+          search: '<exact existing lines>', replace: '<replacement lines>', expected_sha256: null }] });
+        expect(instructions).toContain(`Read the file with read_slice first. Then call apply_patch with ${patchArgs} and omit then_run. ` +
+          'Only stop after apply_patch succeeds with a non-empty edit.');
+        expect(instructions).not.toContain('write_file');
+        expect(opts.stdio).toEqual(['pipe', 'pipe', 'pipe']);
         const child = spawnChild(process.execPath, ['--input-type=commonjs', '-e', script], opts);
         if (abort) child.stdout!.once('data', () => abort.abort());
         return child;
@@ -647,6 +661,7 @@ describe('loopback driver with Node child processes', () => {
           '--tmpfs', '/sandbox', '--chmod', '0700', '/sandbox',
           '--dir', '/sandbox/home', '--chmod', '0700', '/sandbox/home',
           '--dir', '/sandbox/scratch', '--chmod', '0700', '/sandbox/scratch',
+          '--dir', '/sandbox/session', '--chmod', '0700', '/sandbox/session',
           '--ro-bind', join(staging, 'passwd'), '/etc/passwd',
           '--ro-bind', join(staging, 'settings.toml'), '/sandbox/home/.tirion/config/user-settings.toml',
           '--ro-bind', join(staging, 'instructions'), '/sandbox/instructions',
@@ -655,6 +670,9 @@ describe('loopback driver with Node child processes', () => {
         const mountStart = argv.indexOf('--tmpfs');
         expect(argv.slice(mountStart, mountStart + privateMounts.length)).toEqual(privateMounts);
         expect(argv[argv.indexOf('--instructions-file') + 1]).toBe('/sandbox/instructions');
+        expect(argv[argv.indexOf('--session-storage-dir') + 1]).toBe('/sandbox/session');
+        expect(argv).not.toContain('--ephemeral');
+        expect(argv).not.toContain('write_file');
         expect(argv[argv.indexOf('-c') + 1]).toContain("upstream.connect('/sandbox/ollama.sock')");
         expect(env).toMatchObject({ HOME: '/sandbox/home', TMPDIR: '/sandbox/scratch',
           TIRION_HOME: '/sandbox/home/.tirion', TIRION_OFFLINE: '1' });
@@ -739,6 +757,23 @@ describe('loopback driver with Node child processes', () => {
     });
   });
 
+  it('attaches only bounded redacted stderr to an EMPTY_DIFF error', async () => {
+    const script = nodeEdit(testPath, original, testRequest.prompt, `
+      process.stderr.write('patch left unchanged at ' + process.cwd() + '\\n');
+      process.stderr.write('Authorization: Bearer private-fixture-value\\n');
+      process.stderr.write('request sk-fixture-token failed\\n');
+      process.stderr.write('x\\n'.repeat(16 * 1024) + 'truncated-sentinel');`);
+    await withNodeDriver(script, async driver => {
+      const error = await runScopedTestEdit(testRequest, checkUnchanged(driver, files)).catch((error: unknown) => error);
+      expect(error).toMatchObject({ message: 'EMPTY_DIFF', cause: { stderr: expect.any(String) } });
+      const { stderr } = (error as { cause: { stderr: string } }).cause;
+      expect(stderr).toContain('patch left unchanged at [path]');
+      expect(stderr).toContain('request [redacted credential] failed');
+      expect(stderr).not.toMatch(/safety-net-staged-|private-fixture-value|sk-fixture-token|truncated-sentinel/);
+      expect(Buffer.byteLength(stderr)).toBeLessThanOrEqual(16 * 1024);
+    });
+  });
+
   it.each([
     { reason: 'a socket inside the canonical root', inside: 'socket', error: 'UNSAFE_WORKER_STATE' },
     { reason: 'a state directory inside the canonical root', inside: 'state', error: 'UNSAFE_WORKER_STATE' },
@@ -768,6 +803,23 @@ describe('loopback driver with Node child processes', () => {
     }, { abort, exit: 'SIGKILL' });
   });
 
+  it('keeps a bounded redacted stderr diagnostic on failure without publishing worker output', async () => {
+    const script = `process.stderr.write('launch failed at ' + process.cwd() + '\\n');
+      process.stderr.write('Authorization: Bearer sensitive-fixture-value\\n');
+      process.stderr.write('request sk-fixture-token failed\\n');
+      process.stderr.write('x'.repeat(100) + '\\n'.repeat(32 * 1024) + 'truncated-sentinel');
+      process.exitCode = 7;`;
+    await withNodeDriver(script, async driver => {
+      const error = await runScopedTestEdit(testRequest, checkUnchanged(driver, files)).catch((error: unknown) => error);
+      expect(error).toMatchObject({ message: 'WORKER_EXIT', cause: { stderr: expect.any(String) } });
+      const { stderr } = (error as { cause: { stderr: string } }).cause;
+      expect(stderr).toContain('launch failed at [path]');
+      expect(stderr).toContain('request [redacted credential] failed');
+      expect(stderr).not.toMatch(/safety-net-staged-|sensitive-fixture-value|sk-fixture-token|truncated-sentinel/);
+      expect(Buffer.byteLength(stderr)).toBeLessThanOrEqual(16 * 1024);
+    }, { exit: 7 });
+  });
+
   it.each([
     { reason: 'timer expiry', script: 'setInterval(() => {}, 1000);', timeoutMs: 150, exit: 'SIGKILL', error: 'WORKER_TIMEOUT' },
     { reason: 'exit 143', script: 'process.exitCode = 143;', exit: 143, error: 'WORKER_TIMEOUT' },
@@ -783,10 +835,21 @@ describe('loopback driver with Node child processes', () => {
 });
 
 describe.runIf(canRunRealBwrap)('real bwrap + Tirion against mock Ollama (no cloud or live Ollama)', () => {
-  it('runs an additive test edit through workspace.verify and validateTestEdit', async () => {
+  // A cold Tirion startup can take several seconds even though Ollama is mocked.
+  const realTestRequest = { ...testRequest, timeoutMs: 15_000 };
+  const realTestTimeout = 20_000;
+
+  it('applies the documented patch shape on the first call with zero tool errors', async () => {
     const mock = scriptedEdit(testPath, original, edited);
     await withRealDriver(mock.handler, async ({ driver, assertStopped }) => {
-      const result = await runScopedTestEdit(testRequest, driver);
+      const result = await runScopedTestEdit(realTestRequest, async invocation => {
+        const exit = await driver(invocation);
+        expect(JSON.parse(exit.stdout).tools).toMatchObject({ calls: 2, successes: 2, errors: 0, denials: 0 });
+        return exit;
+      });
+      expect(mock.patchSchema).toMatchObject({ additionalProperties: false, required: ['operations'],
+        properties: { operations: { items: { properties: { expected_sha256: { type: ['string', 'null'] } } } } } });
+      expect(mock.patchSchema).not.toHaveProperty('properties.expected_sha256');
       expect(result.test).toBe(edited);
       expect(result.before).not.toBe(result.after);
       expect(result.addedTests).toEqual(['boundary']);
@@ -794,8 +857,13 @@ describe.runIf(canRunRealBwrap)('real bwrap + Tirion against mock Ollama (no clo
       expect(result.sessionId).toMatch(/\S/);
       expect(mock.sent).toEqual(['read_slice', 'apply_patch']);
       await assertStopped();
-    });
-  }, 5000);
+    }, { onInstructions: instructions => {
+      const example = instructions.match(/call apply_patch with (\{[^\n]+\}) and omit then_run/)?.[1];
+      expect(example).toBeDefined();
+      expect(JSON.parse(example!)).toEqual({ operations: [{ ...mock.patchArgs.operations[0],
+        search: '<exact existing lines>', replace: '<replacement lines>' }] });
+    } });
+  }, realTestTimeout);
 
   it('runs a scoped source edit through workspace.verify and validateSourceEdit', async () => {
     const lockedFiles = { ...files, [testPath]: edited };
@@ -806,7 +874,7 @@ describe.runIf(canRunRealBwrap)('real bwrap + Tirion against mock Ollama (no clo
     const mock = scriptedEdit(sourcePath, 'n <= 5', 'n < 5');
     await withRealDriver(mock.handler, async ({ driver, assertStopped }) => {
       const result = await runScopedSourceEdit({ files: lockedFiles, sourcePath, testPath, acceptedTreeDigest,
-        testDiffDigest, scope, timeoutMs: 4000, prompt: 'Fix the threshold boundary without editing the locked test.',
+        testDiffDigest, scope, timeoutMs: realTestRequest.timeoutMs, prompt: 'Fix the threshold boundary without editing the locked test.',
       }, checkUnchanged(driver, { [testPath]: edited }));
       expect(result.source).toBe(fixed);
       expect(result.before).not.toBe(result.after);
@@ -816,17 +884,17 @@ describe.runIf(canRunRealBwrap)('real bwrap + Tirion against mock Ollama (no clo
       expect(mock.sent).toEqual(['read_slice', 'apply_patch']);
       await assertStopped();
     });
-  }, 5000);
+  }, realTestTimeout);
 
   it('reports EBUSY from the sandbox edit of a locked sibling and keeps both canonical files unchanged', async () => {
     const mock = scriptedEdit(sourcePath, 'n <= 5', 'n < 5');
     await withRealDriver(mock.handler, async ({ driver, assertStopped }) => {
-      await expect(runScopedTestEdit(testRequest, checkUnchanged(driver, files))).rejects.toThrow(/EMPTY_DIFF|WORKER_EXIT|EBUSY/);
+      await expect(runScopedTestEdit(realTestRequest, checkUnchanged(driver, files))).rejects.toThrow(/EMPTY_DIFF|WORKER_EXIT|EBUSY/);
       expect(mock.sent).toEqual(['read_slice', 'apply_patch']);
       expect(mock.toolResults.some(result => /\bEBUSY\b|(?:device or )?resource busy|os error 16/i.test(result))).toBe(true);
       await assertStopped();
     });
-  }, 5000);
+  }, realTestTimeout);
 
   it.each(['file', 'symlink'] as const)('rejects a stray staging %s before writeback', async kind => {
     const mock = scriptedEdit(testPath, original, edited);
@@ -838,12 +906,12 @@ describe.runIf(canRunRealBwrap)('real bwrap + Tirion against mock Ollama (no clo
       else await symlink(testPath, stray);
     });
     await withRealDriver(mock.handler, async ({ driver, assertStopped }) => {
-      await expect(runScopedTestEdit(testRequest, checkUnchanged(driver, files))).rejects.toThrow('UNAUTHORIZED_DIFF');
+      await expect(runScopedTestEdit(realTestRequest, checkUnchanged(driver, files))).rejects.toThrow('UNAUTHORIZED_DIFF');
       expect(onBeforeStagingVerification).toHaveBeenCalledOnce();
       expect(mock.sent).toEqual(['read_slice', 'apply_patch']);
       await assertStopped();
     }, { onBeforeStagingVerification });
-  }, 5000);
+  }, realTestTimeout);
 
   it.each(['abort', 'process error'] as const)('cleans up the active bridge and child on %s', async reason => {
     const controller = new AbortController();
@@ -855,19 +923,19 @@ describe.runIf(canRunRealBwrap)('real bwrap + Tirion against mock Ollama (no clo
     });
     await withRealDriver(mock, async ({ driver, killWorker, assertStopped }) => {
       interrupt = reason === 'abort' ? () => controller.abort() : killWorker;
-      await expect(runScopedTestEdit(testRequest, checkUnchanged(driver, files)))
+      await expect(runScopedTestEdit(realTestRequest, checkUnchanged(driver, files)))
         .rejects.toThrow(reason === 'abort' ? 'WORKER_ABORTED' : 'WORKER_EXIT');
       await assertStopped();
       await expect.poll(() => upstreamClosed.mock.calls.length, { timeout: 500 }).toBe(1);
     }, { signal: controller.signal });
-  }, 5000);
+  }, realTestTimeout);
 });
 
 describe('loopback launch validation', () => {
   it.each([
     ['relative executable', { executable: 'tirion' }, 'UNSAFE_LAUNCH'],
     ['unapproved executable', { executable: '/usr/bin/true' }, 'UNSAFE_LAUNCH'],
-    ['executable control characters', { executable: '/tmp/invalid\n/tirion' }, 'UNSAFE_LAUNCH'],
+    ['executable control characters', { executable: join(tmpdir(), 'invalid\n', 'tirion') }, 'UNSAFE_LAUNCH'],
     ['cloud model', { model: 'qwen3:8b-cloud' }, 'UNSAFE_OLLAMA_MODEL'],
     ['remote model URI', { model: 'https://example.invalid/model' }, 'UNSAFE_OLLAMA_MODEL'],
     ['model TOML injection', { model: `${model}"\n[fixture]\nvalue = "x` }, 'UNSAFE_OLLAMA_MODEL'],

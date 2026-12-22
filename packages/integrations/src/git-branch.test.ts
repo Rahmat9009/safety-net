@@ -47,7 +47,7 @@ function fixture() {
   return { directory, remote, first, second, third, unrelated };
 }
 
-it.each(['git', './git', '/tmp/git', '/usr/local/bin/git', '/usr/bin/../bin/git'])('rejects executable override %s', gitExecutable => {
+it.each(['git', './git', join(tmpdir(), 'git-override', 'git'), '/usr/local/bin/git', '/usr/bin/../bin/git'])('rejects executable override %s', gitExecutable => {
   expect(() => createGitBranchPublisher({ ...config, directory: '/fixture/controller', gitExecutable }))
     .toThrow('UNAPPROVED_TARGET');
   expect(execFile).not.toHaveBeenCalled();
@@ -55,7 +55,7 @@ it.each(['git', './git', '/tmp/git', '/usr/local/bin/git', '/usr/bin/../bin/git'
 
 it.each([undefined, '/usr/bin/git', '/bin/git'])('uses only the fixed Git executable (%s) and a minimal environment', async gitExecutable => {
   const { directory } = fixture();
-  vi.stubEnv('PATH', '/tmp/writable-fixture');
+  vi.stubEnv('PATH', join(tmpdir(), 'writable-fixture'));
   vi.stubEnv('GIT_SSH_COMMAND', 'fixture-must-not-be-inherited');
   const publish = createGitBranchPublisher({ ...config, directory, ...(gitExecutable ? { gitExecutable } : {}) });
   const absent = 'f'.repeat(40);

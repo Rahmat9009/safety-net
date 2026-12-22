@@ -133,6 +133,46 @@ it('local-fixture: Omega reaches PROTECTED and consumes the exact permission onl
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 60_000);
 
+it.each([
+  { name: 'coupled static', isStatic: true, coupled: true, expected: 'PROTECTED' },
+  { name: 'coupled non-static', isStatic: false, coupled: true, expected: 'HELD' },
+  { name: 'unrelated static', isStatic: true, coupled: false, expected: 'HELD' },
+])('preflights an uncovered $name fault as $expected', async ({ isStatic, coupled, expected }) => {
+  const root = await mkdtemp(join(tmpdir(), 'local-fixture-static-preflight-'));
+  try {
+    const { options, holder } = await fixture(join(root, 'controller.db'));
+    const uncovered = (run: MutatedRun) => ({ ...run, covered: false });
+    const verify = vi.fn<NetBuildersOptions['verify']>(async (...args) => {
+      const proof = await options.verify(...args);
+      return { ...proof, faults: proof.faults.map(fault => ({ ...fault,
+        strengthenedRuns: fault.strengthenedRuns.map(uncovered),
+        ...(fault.removal ? { removal: { ...fault.removal, covered: false } } : {}) })) };
+    });
+    const result = await runNetBuilders({ ...options, verify, freeze: async candidate => {
+      const gap = await options.freeze(candidate);
+      return { ...gap, faults: gap.faults.map(item => ({ ...item,
+        fault: { ...item.fault, mutant: { ...item.fault.mutant, static: isStatic } },
+        coupling: coupled ? item.coupling! : { ...item.coupling!, decisionId: 'unrelated decision' },
+        originalRuns: item.originalRuns.map(uncovered),
+      })) };
+    } });
+    expect(result.state, result.reason).toBe(expected);
+    if (expected === 'PROTECTED') {
+      expect(result.transitions.slice(2)).toEqual(['BASELINING', 'GAP_CONFIRMED', 'TESTING', 'PROTECTED']);
+      const proof: Awaited<ReturnType<NetBuildersOptions['verify']>> = await verify.mock.results[0]!.value;
+      expect(proof.faults[0]?.strengthenedRuns.map(({ status }) => status)).toEqual(['Killed', 'Killed']);
+      expect(proof.faults[0]?.removal).toMatchObject({ disposable: true, status: 'Survived' });
+      expect(result.permission?.newTestKills).toBe(1);
+    } else {
+      expect(result.transitions.slice(2)).toEqual(['BASELINING', 'HELD']);
+      expect(result.reason).toBe('NO_VERIFIED_GAP');
+      expect(result.permission).toBeUndefined();
+      expect(holder.calls).toBe(0);
+      expect(verify).not.toHaveBeenCalled();
+    }
+  } finally { await rm(root, { recursive: true, force: true }); }
+}, 60_000);
+
 it('Net Builder requires a read then a tail-only patch and exposes only public fields', async () => {
   const root = await mkdtemp(join(tmpdir(), 'local-fixture-net-builder-prompt-'));
   try {
@@ -154,13 +194,16 @@ it('Net Builder requires a read then a tail-only patch and exposes only public f
     for (const secret of [message, privateInput, String(seed), plan.planDigest, plan.selectionDigest, ...plan.privateHashes]) {
       expect(prompt).not.toContain(secret);
     }
+    const patchArgs = JSON.stringify({ operations: [{ kind: 'search_replace', path: '<file>', search: '<exact last lines of file>',
+      replace: '<exact last lines of file>\n<new Vitest it(...) test asserting expect(symbol(input)).toBe(expected) for each entry in examples>',
+      expected_sha256: null }] });
     expect(JSON.parse(prompt)).toEqual({
-      action: expect.stringMatching(/First use read_slice to inspect the target test file\. Then use apply_patch with a single search_replace operation and expected_sha256: null\./),
+      action: `You MUST edit the target test file before replying. Step 1: call read_slice on file. Step 2: call apply_patch with ${patchArgs}. ` +
+        'Preserve every original byte verbatim. Do not use write_file, touch any other file, or call shell tools. ' +
+        'Step 3: only after apply_patch succeeds, reply "Done."',
       file: testPath, examples: [{ input: '5', expected: 'long' }], contract: contractId, decision: decisionId,
       symbol: 'distanceLabel', sourceHash: options.finding.sourceHash,
     });
-    expect(JSON.parse(prompt).action).toMatch(/Match only the exact tail of the file; replace it with the same bytes followed by the new test\./);
-    expect(JSON.parse(prompt).action).toMatch(/Do not use write_file, touch any other file, or call shell tools\./);
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 60_000);
 
@@ -246,7 +289,7 @@ describe('M3/M4 to M5 publication (local fixture)', () => {
       } } : {}),
       challenge: async (_candidate, history) => buildChallengePlan({
         caseId: local.options.caseId, revision: attempt, historyDigest: history.digest, generatorVersion: 'local-fixture/integer',
-        comparatorVersion: '1', seed: 798121, exhaustiveDomain: [8, 11, 'sealed-bridge-fixture-sentinel'],
+        comparatorVersion: '1', seed: 798121, targetCount: 3, exhaustiveDomain: [5, 8, 11, 'sealed-bridge-fixture-sentinel'],
         publicExclusions: history.publicExamples?.map(example => example.input) ?? [],
       }),
     });
@@ -264,7 +307,7 @@ describe('M3/M4 to M5 publication (local fixture)', () => {
       return { ...rest, run: { ...run, testTree: p.testTreeDigest } };
     };
     const repaired = await runDebtSurgeons({ dbPath, permissionId, current: p, files: { [filePath]: source, [testPath]: acceptedTests },
-      publicContract: contractId, environment: runtime, historyProbes: [], requiredHistory: [], publicProbes: [{ id: 'edge', input: 5 }],
+      publicContract: contractId, environment: runtime, historyProbes: [], requiredHistory: [], publicProbes: [{ id: 'visible', input: 3 }],
       mappedFaults: [{ originalFaultId: local.fault.fingerprint, operator: '<', replacement: '<=', threshold: 5, testId: edge,
         assertionId: 'threshold label assertion', expected: 'long', actual: 'short' }], deadline: p.expiresAtMs,
       worker: async ({ root: workspace }) => { await writeFile(join(workspace, filePath), good); return success; },
@@ -292,6 +335,7 @@ describe('M3/M4 to M5 publication (local fixture)', () => {
     const prepared = await prepareRepair(root);
     ({ directory, dbPath, request, base, permissionId, certificateKey, good, acceptedTests } = prepared);
     expect(prepared.repaired.state, JSON.stringify(prepared.repaired)).toBe('PR_PENDING');
+    expect(prepared.repaired.attempts[0]?.challenger?.comparisons).toEqual({ historical: 0, public: 2, hidden: 3 });
   }, 90_000);
 
   it('holds M4 when M3 supported historical behavior but no historical probes are supplied', async () => {

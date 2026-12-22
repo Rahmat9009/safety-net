@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { promisify, stripVTControlCharacters } from 'node:util';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 
@@ -117,7 +117,10 @@ export async function searchHistory(input: SearchHistoryInput): Promise<HistoryR
         if (!line.trim()) continue;
         const [sha, timestamp, authorDate, ...subject] = line.split('\t');
         if (sha && timestamp && authorDate && !candidates.has(sha)) {
-          candidates.set(sha, { timestamp: Number(timestamp), commit: { sha, authorDate, subject: subject.join('\t') } });
+          // Subjects are display data, never instructions. Remove terminal/bidi controls and line separators
+          // before persisting; prompt consumers receive the history disposition, not the subject text.
+          const text = stripVTControlCharacters(subject.join('\t')).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ').trim();
+          candidates.set(sha, { timestamp: Number(timestamp), commit: { sha, authorDate, subject: text } });
         }
       }
     } catch {

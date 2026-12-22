@@ -82,6 +82,15 @@ it('M5.5: maps a regex literal in a private const referenced directly by the exp
     .toBe(format.replace(formatRegex, formatReplacement));
 });
 
+it('maps an inlined regex in the export, but still rejects two reachable matches', () => {
+  const inlined = format.replace('pattern.match(longFormattingTokensRegExp)', `pattern.match(${formatRegex})`);
+  const fault = regexFault(formatRegex, formatReplacement);
+  expect(mapCandidateFault(inlined, 'format', undefined, fault))
+    .toBe(inlined.replace(`pattern.match(${formatRegex})`, `pattern.match(${formatReplacement})`));
+  expect(mapCandidateFault(inlined.replace('); }', ') ?? pattern.match(longFormattingTokensRegExp); }'),
+    'format', undefined, fault)).toBeUndefined();
+});
+
 it('M5.5: maps a regex literal in a private const object referenced through a module-local helper', () => {
   expect(mapCandidateFault(parseISO, 'parseISO', 'splitDateString', regexFault(timezoneRegex, timezoneReplacement)))
     .toBe(parseISO.replace(timezoneRegex, timezoneReplacement));

@@ -55,6 +55,24 @@ it.each(['v8 ignore next', 'c8 ignore next', 'istanbul ignore next', 'tslint:dis
   expect(() => validateSourceEdit(original, candidate, scope)).toThrow('ANALYZER_SUPPRESSION');
 });
 
+const castSource = original.replace('return n < 5;', 'const value = n as number; return value < 5;');
+const castStart = castSource.indexOf('value < 5');
+const castScope = { ...scope, span: { start: castStart, end: castStart + 'value < 5'.length } };
+const castRefactor = castSource.replace('const value', 'const threshold = 5; const value').replace('value < 5', 'value < threshold');
+
+it('allows an unchanged pre-existing as expression in the edited body', () => {
+  expect(() => validateSourceEdit(castSource, castRefactor, castScope)).not.toThrow();
+});
+
+it.each([
+  ['new', castRefactor.replace('value < threshold', '(value as number) < threshold')],
+  ['duplicate', castRefactor.replace('return value', 'const extra = n as number; return value')],
+  ['modified', castRefactor.replace('n as number', 'n as any')],
+  ['angle-bracket assertion', castRefactor.replace('n as number', '<number>n')],
+])('rejects a %s assertion in the edited body', (_name, candidate) => {
+  expect(() => validateSourceEdit(castSource, candidate, castScope)).toThrow('UNSUPPORTED_SOURCE_ESCAPE');
+});
+
 const privateBindingCases = [
   {
     symbol: 'format', fragment: '/P+p+|P+|p+/g', replacement: '/(?:P+p+|P+|p+)/g',

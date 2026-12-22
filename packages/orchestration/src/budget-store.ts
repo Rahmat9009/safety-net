@@ -7,7 +7,7 @@ export { createBudgetedModelProvider, type BudgetedProviderContext } from './bud
 
 export const TIRION_REQUEST_LIMIT = 8;
 export const TIRION_TOTAL_LOCAL_LIMIT = 108;
-export const TIRION_METADATA_LIMIT = 16;
+export const TIRION_METADATA_LIMIT = 32; // Three probes per inference turn plus eight startup probes.
 
 const count = z.int().nonnegative();
 const id = z.string().min(1).max(160).refine(value =>
