@@ -176,6 +176,10 @@
       ],
       "scope": "After clock-injected expiry, runProductionShift reclaims via a new SQLite connection and resumeCaseController returns the persisted report without more inference. The late receipt fails with STALE_LEASE_TOKEN. Changed JSON bytes in either the queue receipt or the persisted Omega workflow are rejected as CORRUPT_CHECKPOINT without more inference."
     },
+    "D08": { "result": "PASS", "file": "packages/reports/src/reports.test.ts", "scope": "Byte-identical rebuilds, exact outcome totals, and immutable seal-bound late confirmation addenda" },
+    "D09": { "result": "PASS", "file": "packages/reports/src/reports.test.ts", "scope": "Isolated local, drill, and live timelines; rejection of mixed records, fabricated elapsed times, and idle heartbeats" },
+    "D12": { "result": "PASS", "file": "packages/reports/src/reports.test.ts", "scope": "Static offline HTML artifact checks: inert hostile text, only existing local evidence links, and no private challenge artifacts" },
+    "D13": { "result": "PASS", "file": "packages/reports/src/reports.test.ts", "scope": "Redaction and fail-closed verification for missing or changed artifacts, forged totals, unsafe paths, and rehashed leaks" },
     "E01": { "file": "packages/history/src/history-bound.test.ts", "result": "PASS", "scope": "Combined commit bound" },
     "E05": { "file": "packages/challenger/src/challenger.test.ts", "result": "PASS", "scope": "Generation, exhaustion and reserve controls" },
     "E06": { "file": "packages/orchestration/src/debt-surgeons.test.ts", "result": "PASS", "scope": "Local Fixer payload, workspace projection and plan binding; no real-model calibration" },

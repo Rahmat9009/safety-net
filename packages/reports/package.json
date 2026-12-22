@@ -1,0 +1,13 @@
+{
+  "name": "@safety-net/reports",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@safety-net/domain": "0.1.0",
+    "zod": "^4.6.7"
+  }
+}
