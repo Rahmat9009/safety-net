@@ -132,7 +132,7 @@ function literalValue(expr: ts.Expression): unknown {
   if (expr.kind === ts.SyntaxKind.FalseKeyword) return false;
   if (expr.kind === ts.SyntaxKind.NullKeyword) return null;
   if (ts.isIdentifier(expr) && expr.text === 'undefined') return undefined;
-  if (ts.isIdentifier(expr) && expr.text === 'NaN') return NaN;
+  if (ts.isIdentifier(expr) && expr.text === 'NaN') return Number.NaN;
   if (ts.isArrayLiteralExpression(expr)) return expr.elements.map(literalValue);
   if (ts.isObjectLiteralExpression(expr)) return Object.fromEntries(expr.properties.map(property => {
     if (!ts.isPropertyAssignment(property) || (!ts.isIdentifier(property.name) && !ts.isStringLiteralLike(property.name) &&

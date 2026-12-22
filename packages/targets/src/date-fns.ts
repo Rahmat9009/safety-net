@@ -124,7 +124,7 @@ test('controller public witness', () => expect(subject(...${JSON.stringify(args)
     async verify(candidate, gap, tests, added) {
       assertCandidate(candidate);
       const exposedInputs = exposedArguments(oldTest, tests, candidate.symbol);
-      const exposed = new Set(exposedInputs.map(canonicalSerialize));
+      const exposed = new Set(exposedInputs.map(input => canonicalSerialize(input)));
       const calibrated = gap.faults.map(({ fault, witness }) => {
         const control = controls.find(item => item.issueKey === candidate.issueKey && item.mapping.originalFaultId === fault.fingerprint);
         if (!control || !witness || !added.includes(control.mapping.testId) || !hasNamedControlTest(oldTest, tests, control.mapping.testId) ||
