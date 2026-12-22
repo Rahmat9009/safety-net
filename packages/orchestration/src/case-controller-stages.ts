@@ -106,8 +106,8 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
         idempotencyKey: `${attemptId}:fixture-writer`, stepKind: 'activity', input: { ...identity, role,
           invocationDigest: sealedDigest([invocation.testPath, invocation.prompt]) },
         reconcileUncertain: () => ({ outcome: 'hold', reason: 'WRITER_RECONCILIATION_REQUIRED' }), execute: async () => {
-          if (snapshot().remaining.totalLocalRequests === 0 ||
-              !budget.reserveTirionSession({ shiftId, caseId, role, sessionKey: attemptId }, 6)) throw new Error('BUDGET_EXHAUSTED');
+          if (snapshot().remaining.totalLocalRequests <= 0 ||
+              !budget.reserveTirionSession({ shiftId, caseId, role, sessionKey: attemptId })) throw new Error('BUDGET_EXHAUSTED');
           const { code, stdout } = await fixtureDriver(attemptId)(invocation);
           return { code, stdout };
         } });

@@ -124,6 +124,23 @@ it('seals backed-off work as CARRYOVER at the overnight cutoff', async () => {
   expect(result.cases).toMatchObject([{ outcome: 'CARRYOVER', reason: 'TRANSIENT', job: { attempts: 4 } }]);
 });
 
+it('passes the configured budget to shift dispatch and refuses an unfinished plan with changed limits', async () => {
+  const budget = { omegaReasoningCeiling: 48, maxTirionSessions: 24, totalLocalCeiling: 240, roleCaps: { Scout: 12, Challenger: 24 } };
+  const live = ports(['format-issue']);
+  vi.mocked(runProductionShift).mockRejectedValueOnce(new Error('fixture interrupted before first dispatch'));
+  await expect(executeShift(await settings({ budget }), cwd, 'budget', live)).rejects.toThrow('fixture interrupted');
+  expect(runProductionShift).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ budget: {
+    ...budget, maxRequestsPerTirionSession: 8,
+    roleCaps: { Scout: 12, Challenger: 24, Historian: 3, 'Net Builder': 3, Prover: 3, Fixer: 3, Gatekeeper: 0, Reporter: 2 },
+  } }));
+  await expect(executeShift(await settings(), cwd, 'budget', live)).rejects.toThrow('SHIFT_PLAN_CONFLICT');
+  expect(runProductionShift).toHaveBeenCalledOnce();
+  vi.mocked(runProductionShift).mockRejectedValueOnce(new Error('fixture resumed with the same limits'));
+  await expect(executeShift(await settings({ budget: { ...budget, roleCaps: { ...budget.roleCaps, Historian: 3 }, paidSpendUsdCents: 0 } }),
+    cwd, 'budget', live)).rejects.toThrow('fixture resumed with the same limits');
+  expect(runProductionShift).toHaveBeenCalledTimes(2);
+});
+
 it('seals verified case, mutation, challenge, commit and budget evidence', async () => {
   scriptedDispatch((job, options, budget) => {
     const identity = { shiftId: options.shiftId, caseId: job.caseId };

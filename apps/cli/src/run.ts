@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { caseControllerInputDigest, digestText, GatekeeperStore, ModelBudgetStore, publicCaseReceiptSchema, runProductionShift, ROLE_POLICY_VERSION, ShiftQueueError,
+import { caseControllerInputDigest, digestText, GatekeeperStore, ModelBudgetStore, publicCaseReceiptSchema, resolveModelBudgetLimits, runProductionShift, ROLE_POLICY_VERSION, ShiftQueueError,
   type ProductionShiftSummary, type ShiftQueueEntry } from '@safety-net/orchestration';
 import { assertPublic, writeShiftBundle, type CaseEvidence, type ShiftEvent, type WriteShiftBundleOptions } from '@safety-net/reports';
 import { bundlePath, isPublicId } from '@safety-net/server';
@@ -164,7 +164,11 @@ export async function executeShift(settings: Settings, cwd: string, id: string, 
         const inputDigest = caseControllerInputDigest({ ...options, caseId, shiftId: queueId, dbPath: state.queue.databasePath });
         return { caseId, inputDigest, options };
       });
-      const planDigest = digestText(JSON.stringify(keyed.map(item => [item.caseId, item.inputDigest])));
+      const plannedCases = keyed.map(item => [item.caseId, item.inputDigest]);
+      const budgetPolicy = resolveModelBudgetLimits(settings.budget);
+      // Preserve existing default-policy plans, but bind every non-default shift to its effective limits.
+      const defaultBudget = JSON.stringify(budgetPolicy) === JSON.stringify(resolveModelBudgetLimits());
+      const planDigest = digestText(JSON.stringify(defaultBudget ? plannedCases : [plannedCases, budgetPolicy]));
       if (new Set(keyed.map(item => item.caseId)).size !== keyed.length) throw new CliError(5, 'DUPLICATE_PLANNED_CASE');
       if (row && (row.revision !== target.targetRevision || row.repo !== target.targetRepo || row.plan_digest !== planDigest)) {
         throw new CliError(4, 'SHIFT_PLAN_CONFLICT');
@@ -179,7 +183,7 @@ export async function executeShift(settings: Settings, cwd: string, id: string, 
       keyed.forEach((item, index) => state.queue.enqueueJob({ shiftId: queueId, jobKey: `job-${item.caseId}`, caseId: item.caseId,
         priority: keyed.length - index, maxAttempts: 2, inputDigest: item.inputDigest }));
       const result = await runProductionShift({ store: state.queue, shiftId: queueId, stopBeforeMs: deadline, workerId: randomUUID(),
-        now, ...(sleep ? { sleep } : {}),
+        now, budget: budgetPolicy, ...(sleep ? { sleep } : {}),
         loadCase: ({ caseId }) => {
           const item = cases.get(caseId);
           if (!item) throw new CliError(5, 'UNKNOWN_PLANNED_CASE');

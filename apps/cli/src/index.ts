@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { digestText, ModelBudgetStore, PublicationController } from '@safety-net/orchestration';
+import { digestText, PublicationController, resolveModelBudgetLimits } from '@safety-net/orchestration';
 import { redactPublicValue, ShiftBundleError, type ShiftMode } from '@safety-net/reports';
 import { CatalogError, createBundleCatalog, startReadOnlyServer, type SealedShift } from '@safety-net/server';
 import { argumentsFor, CliError, help, loadSettings, publicId, type Arguments, type ExitCode, type Settings } from './options.js';
@@ -118,16 +118,13 @@ async function commandResult(args: Arguments, settings: Settings, cwd: string, i
     }
     case 'plan': {
       const result = await inventory(settings, cwd, io.live);
-      const state = await openState(root, settings.mode);
-      const budget = new ModelBudgetStore(state.queue.databasePath, {}, { readOnly: true });
-      try {
-        const plan = { schemaVersion: 1, target: result.target, revision: result.revision, mode: settings.mode,
-          durationMinutes: settings.durationMinutes, maxCases: settings.maxCases, localRequestCeiling: budget.getSnapshot('plan-preview').remaining.totalLocalRequests,
-          mappedFindings: result.candidates.length,
-          ...(settings.mode === 'live' ? { plannedIssueKeys: result.candidates.slice(0, settings.maxCases).map(item => item.issueKey) } : {}),
-          exclusions: result.exclusions, capacity: 'not measured', reserveWorkload: 'not qualified' };
-        return { ...plan, planId: await recordInput(settings, 'plan', plan) };
-      } finally { budget.close(); state.close(); }
+      const { totalLocalCeiling } = resolveModelBudgetLimits(settings.budget);
+      const plan = { schemaVersion: 1, target: result.target, revision: result.revision, mode: settings.mode,
+        durationMinutes: settings.durationMinutes, maxCases: settings.maxCases, localRequestCeiling: totalLocalCeiling,
+        mappedFindings: result.candidates.length,
+        ...(settings.mode === 'live' ? { plannedIssueKeys: result.candidates.slice(0, settings.maxCases).map(item => item.issueKey) } : {}),
+        exclusions: result.exclusions, capacity: 'not measured', reserveWorkload: 'not qualified' };
+      return { ...plan, planId: await recordInput(settings, 'plan', plan) };
     }
     case 'run': {
       const fixture = args.get('fixture');

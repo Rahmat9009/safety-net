@@ -70,6 +70,17 @@ describe('durable model and writer budgets', () => {
     expect(store.reserveModelRequest(model('next-shift', { shiftId: 'tomorrow' }))).toBe(true);
   });
 
+  it('keeps default limits for omitted fields and honors explicit zero ceilings', () => {
+    const store = open({ omegaReasoningCeiling: 0, maxTirionSessions: 0, roleCaps: { Scout: 0 } });
+    exhausted(() => store.reserveModelRequest(model('no-scout')), 'role');
+    exhausted(() => store.reserveModelRequest(model('no-omega', { role: 'Challenger' })), 'omega');
+    exhausted(() => store.reserveTirionSession(session('no-writer')), 'tirion_sessions');
+    expect(store.reserveModelRequest(model('still-auxiliary', { role: 'Challenger', kind: 'auxiliary' }))).toBe(true);
+    expect(open().getSnapshot('shift').remaining).toMatchObject({
+      byRole: { Scout: 0, Challenger: 5, Gatekeeper: 0 }, omegaRequests: 0, tirionSessions: 0, totalLocalRequests: 107,
+    });
+  });
+
   it('counts schema retries against the role and default 24 Omega ceiling; auxiliary calls do not consume reasoning slots', () => {
     const store = open({ roleCaps: { Scout: 30 } });
     for (let i = 0; i < 23; i++) store.reserveModelRequest(model(`model-${i}`));
@@ -91,7 +102,32 @@ describe('durable model and writer budgets', () => {
     exhausted(() => store.reserveTirionRequest(writerRequest('writer-5', 'writer-extra')), 'total_local');
     expect(store.getSnapshot('shift')).toMatchObject({ omegaRequests: 24, tirionSessions: 6, tirionRequests: 47,
       totalLocalRequests: 108, remaining: { totalLocalRequests: 0, tirionRequestsBySession: { 'writer-5': 1 } } });
-  });
+  }, 20_000);
+
+  it('shares the seven-hour profile across roles, reasoning and Tirion up to the configured ceilings', () => {
+    const store = open({ omegaReasoningCeiling: 48, maxTirionSessions: 24, totalLocalCeiling: 240,
+      roleCaps: { Scout: 12, Challenger: 24 }, paidSpendUsdCents: 0 });
+    for (const [role, cap] of [['Scout', 12], ['Challenger', 24], ['Historian', 3], ['Prover', 3], ['Fixer', 3], ['Net Builder', 3]] as const) {
+      for (let i = 0; i < cap; i++) store.reserveModelRequest(model(`${role}-${i}`, { role }));
+    }
+    exhausted(() => store.reserveModelRequest(model('scout-extra')), 'role');
+    exhausted(() => store.reserveModelRequest(model('challenge-extra', { role: 'Challenger' })), 'role');
+    exhausted(() => store.reserveModelRequest(model('reasoning-extra', { role: 'Reporter' })), 'omega');
+    exhausted(() => store.reserveModelRequest(model('gate', { role: 'Gatekeeper', kind: 'auxiliary' })), 'role');
+    for (let i = 0; i < 24; i++) {
+      const key = `expanded-writer-${i}`;
+      store.reserveTirionSession(session(key));
+      for (let call = 0; call < (i === 23 ? 7 : 8); call++) store.reserveTirionRequest(writerRequest(key, `${key}-${call}`));
+    }
+    exhausted(() => store.reserveTirionSession(session('writer-extra')), 'tirion_sessions');
+    exhausted(() => store.reserveTirionRequest(writerRequest('expanded-writer-0', 'turn-extra')), 'tirion_session_requests');
+    exhausted(() => store.reserveTirionRequest(writerRequest('expanded-writer-23', 'host-tightened'), { perSession: 8, totalLocal: 239 }), 'total_local');
+    store.reserveModelRequest(model('last-auxiliary', { role: 'Reporter', kind: 'auxiliary' }));
+    exhausted(() => store.reserveTirionRequest(writerRequest('expanded-writer-23', 'shift-extra'), { perSession: 8, totalLocal: 250 }), 'total_local');
+    expect(store.getSnapshot('shift')).toMatchObject({ byRole: { Scout: 12, Challenger: 24 },
+      omegaRequests: 48, tirionSessions: 24, tirionRequests: 191, totalLocalRequests: 240,
+      remaining: { omegaRequests: 0, tirionSessions: 0, totalLocalRequests: 0 } });
+  }, 20_000);
 
   it('limits a shift to six Tirion sessions and each session to eight requests with independent role budgets', () => {
     const store = open();
@@ -123,7 +159,7 @@ describe('durable model and writer budgets', () => {
     store.settleReservation('probe', 'uncertain');
     for (let i = 0; i < 8; i++) store.reserveTirionRequest(writerRequest('writer', `chat-${i}`), { perSession: 20, totalLocal: 120 });
     exhausted(() => store.reserveTirionRequest(writerRequest('writer', 'chat-extra')), 'tirion_session_requests');
-    for (let i = 0; i < 100; i++) store.reserveModelRequest(model(`aux-${i}`, { kind: 'auxiliary' }));
+    for (let i = 0; i < 112; i++) store.reserveModelRequest(model(`aux-${i}`, { kind: 'auxiliary' }));
     stores.delete(store);
     store.close();
 
@@ -134,8 +170,8 @@ describe('durable model and writer budgets', () => {
     for (let i = 0; i < 32; i++) reopened.reserveTirionMetadataRequest(writerRequest('other', `probe-${i}`));
     exhausted(() => reopened.reserveTirionMetadataRequest(writerRequest('other', 'probe-extra')), 'tirion_metadata_requests');
     expect(reopened.getSnapshot('shift')).toMatchObject({ tirionMetadataRequests: 33,
-      tirionMetadataRequestsBySession: { writer: 1, other: 32 }, tirionRequests: 8, totalLocalRequests: 108 });
-  });
+      tirionMetadataRequestsBySession: { writer: 1, other: 32 }, tirionRequests: 8, totalLocalRequests: 120 });
+  }, 20_000);
 
   it('persists 32 metadata probes and eight inference turns without sharing their slots', () => {
     const store = open();
@@ -206,7 +242,7 @@ describe('durable model and writer budgets', () => {
   });
 
   it('rejects invalid configuration, reservation fields and settlements at the storage boundary', () => {
-    const badOptions = [{ totalLocalCeiling: -1 }, { omegaReasoningCeiling: NaN }, { maxTirionSessions: 1.5 },
+    const badOptions = [{ totalLocalCeiling: -1 }, { omegaReasoningCeiling: Number.NaN }, { maxTirionSessions: 1.5 }, { paidSpendUsdCents: 1 },
       { maxRequestsPerTirionSession: Number.MAX_SAFE_INTEGER + 1 }, { roleCaps: { Gatekeeper: 1 } },
       { roleCaps: { Scout: -1 } }, { roleCaps: { Writer: 1 } }, { typo: true }, { totalLocalCeiling: '108' }];
     for (const options of badOptions) expect(() => open(options as ModelBudgetOptions)).toThrow();

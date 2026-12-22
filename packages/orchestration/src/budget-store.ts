@@ -7,21 +7,22 @@ import { tirionSessionReceipt, type TirionSessionReceipt } from './case-evidence
 export { createBudgetedModelProvider, type BudgetedProviderContext } from './budgeted-model-provider.js';
 
 export const TIRION_REQUEST_LIMIT = 8;
-export const TIRION_TOTAL_LOCAL_LIMIT = 108;
 export const TIRION_METADATA_LIMIT = 32; // Three probes per inference turn plus eight startup probes.
 
 const count = z.int().nonnegative();
 const id = z.string().min(1).max(160).refine(value =>
   value === value.trim() && !['\0', '\r', '\n'].some(character => value.includes(character)));
-const optionsSchema = z.strictObject({
+export const shiftModelBudgetSchema = z.strictObject({
   totalLocalCeiling: count.optional(), omegaReasoningCeiling: count.optional(),
-  roleCaps: z.partialRecord(AgentRoleSchema, count).optional(),
-  maxTirionSessions: count.optional(), maxRequestsPerTirionSession: count.optional(),
+  roleCaps: z.partialRecord(AgentRoleSchema, count).refine(caps => (caps.Gatekeeper ?? 0) === 0,
+    'GATEKEEPER_MUST_BE_DETERMINISTIC').optional(),
+  maxTirionSessions: count.optional(), paidSpendUsdCents: z.literal(0).optional(),
 });
+const optionsSchema = shiftModelBudgetSchema.extend({ maxRequestsPerTirionSession: count.optional() });
 export type ModelBudgetOptions = z.input<typeof optionsSchema>;
 type RoleCounts = Record<AgentRole, number>;
 const defaults = {
-  totalLocalCeiling: TIRION_TOTAL_LOCAL_LIMIT,
+  totalLocalCeiling: 108,
   omegaReasoningCeiling: 24,
   roleCaps: { Scout: 4, Historian: 3, 'Net Builder': 3, Prover: 3, Fixer: 3, Challenger: 6, Gatekeeper: 0, Reporter: 2 },
   maxTirionSessions: 6,
@@ -33,9 +34,8 @@ const limitsSchema = z.strictObject({
   maxTirionSessions: count, maxRequestsPerTirionSession: count,
 });
 
-function resolveLimits(options: ModelBudgetOptions): Limits {
+export function resolveModelBudgetLimits(options: ModelBudgetOptions = {}): Limits {
   const parsed = optionsSchema.parse(options);
-  if ((parsed.roleCaps?.Gatekeeper ?? 0) !== 0) throw new Error('GATEKEEPER_MUST_BE_DETERMINISTIC');
   return {
     totalLocalCeiling: parsed.totalLocalCeiling ?? defaults.totalLocalCeiling,
     omegaReasoningCeiling: parsed.omegaReasoningCeiling ?? defaults.omegaReasoningCeiling,
@@ -130,7 +130,7 @@ export class ModelBudgetStore {
   private readonly policy: string;
 
   constructor(path: string, options: ModelBudgetOptions = {}, access: { readOnly?: boolean } = {}) {
-    this.limits = resolveLimits(options);
+    this.limits = resolveModelBudgetLimits(options);
     this.policy = JSON.stringify(this.limits);
     const mode = access.readOnly ? constants.O_RDONLY : constants.O_CREAT | constants.O_RDWR;
     const fd = openSync(path, mode | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
@@ -177,8 +177,8 @@ export class ModelBudgetStore {
   reserveTirionRequest(input: TirionRequestReservation, upperLimits?: { perSession: number; totalLocal: number }): boolean {
     const perSession = Math.min(TIRION_REQUEST_LIMIT, this.limits.maxRequestsPerTirionSession,
       count.parse(upperLimits?.perSession ?? TIRION_REQUEST_LIMIT));
-    const totalLocal = Math.min(TIRION_TOTAL_LOCAL_LIMIT, this.limits.totalLocalCeiling,
-      count.parse(upperLimits?.totalLocal ?? TIRION_TOTAL_LOCAL_LIMIT));
+    const totalLocal = Math.min(this.limits.totalLocalCeiling,
+      count.parse(upperLimits?.totalLocal ?? this.limits.totalLocalCeiling));
     return this.reserveRequest({ ...tirionRequest.parse(input), kind: 'tirion' }, perSession, totalLocal);
   }
 

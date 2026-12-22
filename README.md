@@ -10,6 +10,12 @@ GPT-6.2 Sol through Tirion is the primary development model; Tirion is the sole 
 
 Supervised development uses the owner’s existing ChatGPT and Google AI Pro subscriptions with no additional API spending, billing credits or paid fallback. Overnight execution is separate and strictly free-only: local Ollama is the default, and any optional Gemini calls must use a verified free route under the [build specification](BUILD_SPEC.md#12-model-budget-and-unattended-workload). The supervised subscriptions and Neon advisory bridge are not used overnight.
 
+## Overnight shift budget
+
+The optional `budget` block in `safety-net.example.json` shows a seven-hour profile: 48 Omega reasoning requests, 24 Tirion writer sessions, and 240 local inference requests total, with Scout capped at 12 and Challenger at 24. Omit the block to keep the legacy defaults (24 Omega requests, six writer sessions, 108 local requests, Scout four, Challenger six). Omitted role caps keep their defaults. A resume of an unfinished shift must use the same effective limits.
+
+Gatekeeper stays deterministic (`roleCaps.Gatekeeper: 0`), paid spend stays at `$0.00`, and each Tirion session still has at most eight inference requests and 32 separate metadata requests. These are ceilings, not measured capacity: set `maxCases` and `durationMinutes` separately for the qualified backlog. An empty queue does not establish a seven-hour run.
+
 ## Planned Workflow
 
 Safety Net is a Night Shift hackathon project designed to orchestrate robust test-driven software repairs. Omega will own durable handoffs and restart recovery, while deterministic controllers enforce permissions and verification gates. The multi-agent architecture coordinates durable execution and automated verification through eight specialized agents: Scout, Historian, Net Builder, Prover, Fixer, Challenger, Gatekeeper, and Reporter.

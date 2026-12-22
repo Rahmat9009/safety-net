@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pollSonar } from '@safety-net/integrations';
-import { GatekeeperStore, digestText, TIRION_TOTAL_LOCAL_LIMIT } from '@safety-net/orchestration';
+import { GatekeeperStore, digestText } from '@safety-net/orchestration';
 import { branchForCase } from '@safety-net/integrations';
 import { findRun, openState } from './state.js';
 import { h1Candidate, policy } from '../../../tests/fixtures/gatekeeper-platform.js';
@@ -185,7 +185,7 @@ it('routes live plan and discovery only through injected ports and preserves the
   }
   expect(await cli('discover')).toEqual({ code: 3, data: { error: 'AUTHORIZED_LIVE_ADAPTER_REQUIRED' } });
   expect(await cli('discover', live)).toMatchObject({ code: 0, data: { candidates: [{ issueKey: formatIssue }], analysisId: 'pinned-scan' } });
-  expect(await cli('plan', live)).toMatchObject({ code: 0, data: { plannedIssueKeys: [formatIssue], localRequestCeiling: TIRION_TOTAL_LOCAL_LIMIT } });
+  expect(await cli('plan', live)).toMatchObject({ code: 0, data: { plannedIssueKeys: [formatIssue], localRequestCeiling: 108 } });
   expect(fetch).not.toHaveBeenCalled();
 });
 

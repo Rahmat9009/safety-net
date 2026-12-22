@@ -5,7 +5,7 @@ import { createTirionLoopbackDriver, readTirionAttempt, runDurableTirionEdit, va
   type TirionAttempt, type TirionLoopbackOptions, type WorkerDriver, type WorkerExit, type WorkerInvocation } from '@safety-net/workers';
 import { z } from 'zod';
 import { canonicalSerialize } from '../../challenger/src/plan.js';
-import { createBudgetedOllamaProxy, ollamaOrigin, TIRION_REQUEST_LIMIT, TIRION_TOTAL_LOCAL_LIMIT } from './budgeted-ollama-proxy.js';
+import { createBudgetedOllamaProxy, ollamaOrigin } from './budgeted-ollama-proxy.js';
 import { BudgetExhaustedError, type ModelBudgetStore } from './budget-store.js';
 import { DurableToolJournal, type DurableStepRecord } from './durable-tool-journal.js';
 import { safeTirionPath, tirionTreeDigest } from './tirion-workspace-digest.js';
@@ -29,7 +29,6 @@ export interface ControllerTirionOptions {
   readonly validateProduction?: boolean;
 }
 
-const TIRION_SESSION_LIMIT = 6;
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const writerIntent = z.strictObject({ invocationDigest: digest });
@@ -105,10 +104,10 @@ export function createControllerTirionDriver(options: ControllerTirionOptions): 
       if (previous) return await replayExit(journal, exitKey, previous, invocationDigest);
       if (existing) throw reconciliationRequired();
       const budget = budgetStore.getSnapshot(shiftId);
-      if (budget.remaining.tirionSessions === 0 || budget.tirionSessions >= TIRION_SESSION_LIMIT) {
+      if (budget.remaining.tirionSessions <= 0) {
         throw new BudgetExhaustedError('tirion_sessions');
       }
-      if (budget.remaining.totalLocalRequests === 0 || budget.totalLocalRequests >= TIRION_TOTAL_LOCAL_LIMIT) {
+      if (budget.remaining.totalLocalRequests <= 0) {
         throw new BudgetExhaustedError('total_local');
       }
       const treeDigest = await tirionTreeDigest(call.root);
@@ -116,11 +115,10 @@ export function createControllerTirionDriver(options: ControllerTirionOptions): 
         stepKind: 'activity', input: { invocationDigest }, reconcileUncertain: () => ({ outcome: 'hold', reason: 'WRITER_RECONCILIATION_REQUIRED' }),
         execute: async () => {
           // The SQLite session is a second fence, including when another controller uses a different journal.
-          if (await readTirionAttempt(location) || !budgetStore.reserveTirionSession(session, TIRION_SESSION_LIMIT)) throw reconciliationRequired();
-          const { remaining, totalLocalRequests } = budgetStore.getSnapshot(shiftId);
-          const remainingTotal = Math.min(remaining.totalLocalRequests, TIRION_TOTAL_LOCAL_LIMIT - totalLocalRequests);
-          if (remainingTotal <= 0) throw new BudgetExhaustedError('total_local');
-          const maxRequests = Math.min(TIRION_REQUEST_LIMIT, remainingTotal, remaining.tirionRequestsBySession[attemptId] ?? 0);
+          if (await readTirionAttempt(location) || !budgetStore.reserveTirionSession(session)) throw reconciliationRequired();
+          const { remaining } = budgetStore.getSnapshot(shiftId);
+          if (remaining.totalLocalRequests <= 0) throw new BudgetExhaustedError('total_local');
+          const maxRequests = Math.min(remaining.totalLocalRequests, remaining.tirionRequestsBySession[attemptId] ?? 0);
           if (maxRequests === 0) throw new BudgetExhaustedError('tirion_session_requests');
           const proxy = !injected && loopback ? await createBudgetedOllamaProxy({ ...session, budgetStore, model: loopback.model,
             maxRequests, timeoutMs: call.timeoutMs, ...(upstream === undefined ? {} : { upstreamUrl: upstream }) }) : undefined;
