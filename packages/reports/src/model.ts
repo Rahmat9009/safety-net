@@ -1,4 +1,4 @@
-import { CASE_STATES } from '@safety-net/domain';
+import { AgentRoleSchema, CASE_STATES } from '@safety-net/domain';
 import { z } from 'zod';
 import { redactPublicText, redactPublicValue, scanForLeaks, type PublicValue } from './redact.js';
 
@@ -22,7 +22,11 @@ const count = z.int().nonnegative();
 const measuredCount = count.nullable();
 const identity = z.strictObject({ shiftId: id, mode: z.enum(['local', 'drill', 'live']) });
 const budget = z.strictObject({ totalLocalRequests: measuredCount, verifiedFreeRequests: measuredCount,
-  paidSpendUsdCents: measuredCount, failedRequests: measuredCount.optional() });
+  paidSpendUsdCents: measuredCount, failedRequests: measuredCount.optional(),
+  requestsByRole: z.record(AgentRoleSchema, count).optional(), tirionSessions: count.optional(),
+  tirionRequests: count.optional(), tirionMetadataRequests: count.optional() })
+  .refine(value => value.requestsByRole === undefined || value.totalLocalRequests ===
+    Object.values(value.requestsByRole).reduce((sum, requests) => sum + requests, 0));
 export const shiftSchema = identity.extend({ targetRepo: display, targetRevision: display, startedAtUtc: utc, endedAtUtc: utc, budget })
   .refine(shift => Date.parse(shift.startedAtUtc) <= Date.parse(shift.endedAtUtc))
   .refine(shift => shift.mode !== 'local' || (shift.budget.paidSpendUsdCents === 0 && shift.budget.verifiedFreeRequests === 0));
@@ -36,6 +40,8 @@ const review = z.strictObject({ missedBehavior: display.optional(), newTest: dis
 export const outcomeSchema = identity.extend({ caseId: id, outcome: z.enum([...CASE_STATES, 'CARRYOVER']), reason: display,
   eligible: z.boolean(), investigated: z.boolean(), issue: display.optional(), symbol: display.optional(),
   nextAction: display.optional(), mergeRevision: id.optional(), review: review.optional(), faults: z.array(fault).optional(),
+  tirionSessions: z.array(z.strictObject({ sessionKey: display, role: z.enum(['Net Builder', 'Fixer']),
+    reservedAtMs: count, requests: count, metadataRequests: count })).optional(),
   job: z.strictObject({ jobKey: id, attempts: count }).optional() })
   .refine(value => !['READY_FOR_REVIEW', 'MERGED_PENDING_MAIN', 'CONFIRMED_FIXED'].includes(value.outcome) ||
     (value.eligible && value.investigated));

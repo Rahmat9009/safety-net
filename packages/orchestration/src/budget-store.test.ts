@@ -197,7 +197,8 @@ describe('durable model and writer budgets', () => {
     expect(observedSettlement(reopened, 'uncertain')).toEqual(receipt);
     expect(observedSettlement(reopened, 'failed')).toEqual({ status: 'failed' });
     expect(observedSettlement(reopened, 'outstanding')).toBeNull();
-    expect(reopened.getSnapshot('shift')).toMatchObject({ byRole: { Scout: 3 }, omegaRequests: 3, tirionRequests: 1,
+    expect(reopened.getSnapshot('shift')).toMatchObject({ byRole: { Scout: 3 }, requestsByRole: { Scout: 3, Fixer: 1 },
+      failedRequests: 2, omegaRequests: 3, tirionRequests: 1,
       tirionSessions: 1, totalLocalRequests: 4, remaining: { byRole: { Scout: 1 }, tirionRequestsBySession: { writer: 7 } } });
     expect(reopened.reserveModelRequest(model('uncertain'))).toBe(false);
     expect(reopened.reserveModelRequest(model('last'))).toBe(true);

@@ -116,6 +116,7 @@ export async function writeShiftBundle({ outputDir, shift: rawShift, cases: rawC
     }
     for (const content of files.values()) assertPublic(content);
     const inventory = checksumsFor(files);
+    assertPublic(inventory);
     files.set(inventoryName, inventory);
     const addenda = prepareAddenda(directory, shift, cases, sha256(inventory), lateConfirmations);
     await publish(directory, files);

@@ -40,7 +40,10 @@ export function reportOverview(manifest: Manifest, summary: Summary, cases: read
       counts.eligible ? `${counts.eligible} eligible findings out of ${counts.total} recorded cases.` : 'no eligible cases',
       `${counts.uniqueJobs} recorded unique jobs · ${counts.attempts} recorded attempts`],
     budget: [`Observed local calls: ${measured(budget.totalLocalRequests)}`, `Verified free calls: ${measured(budget.verifiedFreeRequests)}`,
-      `Paid spend: ${paid(budget.paidSpendUsdCents)}`, `Failed calls: ${measured(budget.failedRequests)}`],
+      `Paid spend: ${paid(budget.paidSpendUsdCents)}`, `Failed calls: ${measured(budget.failedRequests)}`,
+      ...(budget.requestsByRole ? Object.entries(budget.requestsByRole).map(([role, requests]) => `${role} inference calls: ${requests}`) : []),
+      ...(budget.tirionSessions === undefined ? [] : [`Tirion sessions: ${budget.tirionSessions}`]),
+      ...(budget.tirionMetadataRequests === undefined ? [] : [`Tirion metadata calls: ${budget.tirionMetadataRequests}`])],
     regression: [`Recorded mutation evidence: ${faults.coveredSurvivors} unique covered survivors · ${faults.newlyCaught} newly caught · ` +
         `${faults.uncovered} uncovered · ${faults.ambiguous} ambiguous · ${faults.timeouts} timeouts · ` +
         `${faults.invalid} invalid · ${faults.inconclusive} inconclusive`, `${counts.alreadyProtected} already protected cases`],
