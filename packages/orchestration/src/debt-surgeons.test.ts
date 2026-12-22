@@ -126,14 +126,12 @@ it('B08/B10: local-fixture safe refactor reaches PR_PENDING with independent com
     expect(JSON.stringify([result, prompts])).not.toMatch(/LOCAL_FIXTURE_PRIVATE_SENTINEL|2198123/);
     expect((await runDebtSurgeons(options)).state).toBe('PR_PENDING');
     expect(prompts).toHaveLength(1);
-    const patchArgs = JSON.stringify({ operations: [{ kind: 'search_replace', path: '<file>',
-      search: '<exact existing lines inside the authorized function body or authorizedPrivateHelper>',
-      replace: '<refactored lines preserving exact behavior under contract>', expected_sha256: null }] });
-    expect(JSON.parse(prompts[0]!)).toEqual({
-      action: `You MUST edit the target source file before replying. Step 1: call read_slice on file. Step 2: call apply_patch with ${patchArgs}. ` +
-        'Change only the authorized function body (or authorizedPrivateHelper if listed); preserve locked tests and public API. ' +
-        'Step 3: only after apply_patch succeeds, reply "Done."',
+    const lines = options.files[file]!.trimEnd().split('\n');
+    expect(JSON.parse(prompts[0]!)).toMatchObject({
+      action: expect.stringMatching(/sourceContext.*targetSpan.*sourceSlice.*apply_patch.*authorized region.*locked tests/u),
       file, symbol: 'distanceLabel', contract: options.publicContract,
+      targetSpan: { startLine: 3, endLine: 3 }, sourceSlice: { start_line: 1, end_line: 12 },
+      sourceContext: lines.map((text, index) => ({ line: index + 1, text })),
     });
   } finally { await rm(folder, { recursive: true, force: true }); }
 }, 50_000);

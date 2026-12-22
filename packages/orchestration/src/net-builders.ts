@@ -10,6 +10,7 @@ import { artifactDigestSchema, validateHandoff, type Handoff } from './handoff.j
 import { NetBuildersStore, type ScopedPermission } from './net-builders-store.js';
 import { proverKey, type ProverArtifact } from './publication-evidence.js';
 import { digestText, rankInventory, type Candidate, type Finding, type TargetScope } from './scout.js';
+import { numberedLines, sourceLines } from './writer-context.js';
 
 export type FrozenFault = Omit<MandatoryFault, 'strengthenedRuns' | 'removal' | 'intendedAssertion'> & {
   publicTest?: { name: string; callStyle: 'spread' };
@@ -42,14 +43,24 @@ export interface NetBuildersOptions {
   freeze(candidate: Candidate): Promise<FrozenGap>;
   /** Undefined is an explicit hold before sealing or launching a writer. */
   challenge(candidate: Candidate, history: PublicHistory): Promise<ChallengePlan | undefined>;
-  worker: WorkerDriver;
+  worker(invocation: Parameters<WorkerDriver>[0], attempt: number): ReturnType<WorkerDriver>;
   /** Optional unified-controller intake of evidence produced inside this workflow. */
   coordination?: { key: string; recordArtifact(producer: AgentRole, kind: string, digest: string): void;
     handoff(proposed: NetBuildersHandoff): Handoff };
   verify(candidate: Candidate, gap: FrozenGap, test: string, added: readonly string[]): Promise<ProofRuns>;
 }
 
-export type NetBuildersHandoff = Pick<Handoff, 'receiver' | 'requestedAction' | 'artifactDigests'> & { state: CaseState; sender: AgentRole };
+export type NetBuildersHandoff = Pick<Handoff, 'receiver' | 'requestedAction' | 'artifactDigests'> & {
+  state: CaseState; sender: AgentRole; testAttempt?: 2;
+};
+
+const retryCodes = ['EMPTY_DIFF', 'TESTS_REJECTED', 'MALFORMED_WORKER_RESULT', 'DATE_FNS_PROOF_INPUT_MISMATCH'] as const;
+type RetryCode = typeof retryCodes[number];
+const rejection = (error: unknown): RetryCode | undefined => {
+  if (!(error instanceof Error)) return;
+  if (error.message === 'WORKER_TIMEOUT') return 'TESTS_REJECTED';
+  return retryCodes.find(code => code === error.message);
+};
 
 interface Checkpoint {
   state: CaseState;
@@ -127,22 +138,72 @@ export async function runNetBuilders(options: NetBuildersOptions) {
   ] as const;
   type Phase = typeof phases[number];
 
-  function handoff(record: Checkpoint, phase: Phase, index: number, artifacts: readonly unknown[]) {
+  function handoff(record: Checkpoint, phase: Phase, index: number, artifacts: readonly unknown[], testAttempt?: 2) {
     const references = artifacts.map(digest);
     if (options.coordination) {
       // Register evidence at the producer, independently of envelope intake. Scout was registered by the case controller.
       if (phase[0] !== 'scout') for (const reference of references) options.coordination.recordArtifact(phase[1], phase[3], reference);
       record.handoffs.push(options.coordination.handoff({ state: record.state, sender: phase[1], receiver: phase[2],
-        requestedAction: phase[3], artifactDigests: references }));
+        requestedAction: phase[3], artifactDigests: references, ...(testAttempt ? { testAttempt } : {}) }));
       return;
     }
     const context = { shiftId: options.shiftId, caseId: options.caseId, revision: options.revision,
-      jobKey: `${binding}:${phase[0]}`, state: record.state, now: now(), deadline: options.deadline,
+      jobKey: `${binding}:${phase[0]}${testAttempt ? ':2' : ''}`, state: record.state, now: now(), deadline: options.deadline,
       remainingBudget: phases.length - index, allowedArtifacts: new Set(references) };
     record.handoffs.push(validateHandoff({ schemaVersion: 1, shiftId: context.shiftId, caseId: context.caseId,
       revision: context.revision, jobKey: context.jobKey, sender: phase[1], receiver: phase[2], requestedAction: phase[3],
       deadline: context.deadline, remainingBudget: context.remainingBudget, artifactDigests: references,
       shortReason: phase[3] }, context));
+  }
+
+  const testPhase = phases[4];
+  const testReceipt = (attempt: number) => `${binding}:test-writer${attempt === 2 ? ':2' : ''}`;
+  const timeLeft = () => {
+    const ms = Math.min(workerTimeoutMs, options.deadline - now());
+    if (!validWorkerTimeout(ms)) throw new Error('DEADLINE_EXPIRED');
+    return ms;
+  };
+
+  async function writeTests(record: Checkpoint, attempt: 1 | 2, feedback?: RetryCode): Promise<RetryCode | undefined> {
+    const candidate = record.candidate!;
+    const { testPath } = candidate.scope;
+    const gap = record.gap!;
+    if (!record.planDigest || secure.readPlan(planKey)?.planDigest !== record.planDigest) throw new Error('PLAN_NOT_SEALED');
+    const testDir = testPath.split('/').slice(0, -1).join('/');
+    if (testDir !== candidate.filePath.split('/').slice(0, -1).join('/')) throw new Error('UNSUPPORTED_TEST_LOCATION');
+    const publicModule = `./${candidate.filePath.split('/').at(-1)!.replace(/\.tsx?$/, '.js')}`;
+    const lines = sourceLines(options.files[testPath]!);
+    const lineCount = lines.length;
+    const tailSlice = { start_line: Math.max(1, lineCount - 20), end_line: lineCount };
+    // Only pinned test bytes and explicitly public fields enter the prompt. Retry feedback is a fixed code.
+    const prompt = JSON.stringify({ action: 'Edit the target test file before replying. Use the numbered tailAnchor as a guide; ' +
+      'if you need to confirm the exact bytes, call read_slice on file with tailSlice. Use apply_patch search_replace on the exact ' +
+      'last lines (omit line numbers), preserving those lines and every existing byte. Append a new it(...) or describe(...) block ' +
+      'strictly after the entire original file, including its final }); when present. Do not use write_file, touch any other file, or call shell tools. ' +
+      'For each calibrated example, use the exact testId when specified and the exact calibrated args from input ' +
+      '(spread the JSON array as positional arguments if specified). Use expect(...).toBe(expected). Reply "Done." only after apply_patch succeeds.',
+      file: testPath, lineCount, tailSlice, tailAnchor: numberedLines(lines, Math.max(1, lineCount - 14), lineCount),
+      symbol: candidate.symbol, contract: candidate.scope.contractId, decision: candidate.scope.decisionId, sourceHash: candidate.sourceHash,
+      examples: gap.faults.flatMap(item => item.witness ? [{ input: item.witness.input, expected: item.witness.original,
+        ...(item.publicTest ? { test: { testId: item.publicTest.name, callStyle: item.publicTest.callStyle } } : {}) }] : [])
+        .concat(record.history?.publicExamples ?? []), ...(feedback ? { feedback: { code: feedback } } : {}) });
+    const key = testReceipt(attempt);
+    const edit = await secure.writeOnce(key, async () => {
+      try {
+        return await runScopedTestEdit({ files: options.files, testPath, publicModule, publicSymbol: candidate.symbol,
+          prompt, timeoutMs: timeLeft() }, invocation => options.worker({ ...invocation, timeoutMs: timeLeft() }, attempt));
+      } catch (error) {
+        const code = rejection(error);
+        if (!code) throw error;
+        return { rejection: code };
+      }
+    });
+    if ('rejection' in edit) return edit.rejection;
+    timeLeft();
+    handoff(record, testPhase, 4, [{ before: edit.before, after: edit.after, sessionId: edit.sessionId }], attempt === 2 ? 2 : undefined);
+    record.edit = edit;
+    record.testReceiptKey = key;
+    return undefined;
   }
 
   async function step(record: Checkpoint, phase: Phase, index: number) {
@@ -201,34 +262,23 @@ export async function runNetBuilders(options: NetBuildersOptions) {
       handoff(record, phase, index, [{ planDigest: plan.planDigest, historyDigest: plan.historyDigest }]);
       advance(record, 'TESTING');
     } else if (phase[0] === 'tests') {
-      const gap = record.gap!;
-      if (!record.planDigest || secure.readPlan(planKey)?.planDigest !== record.planDigest) throw new Error('PLAN_NOT_SEALED');
-      const testDir = candidate.scope.testPath.split('/').slice(0, -1).join('/');
-      if (testDir !== candidate.filePath.split('/').slice(0, -1).join('/')) throw new Error('UNSUPPORTED_TEST_LOCATION');
-      const publicModule = `./${candidate.filePath.split('/').at(-1)!.replace(/\.tsx?$/, '.js')}`;
-      // Explicit public-field projection: no inventory message, hidden plan, seeds, private hashes or logs.
-      const prompt = JSON.stringify({ action: 'You MUST edit the target test file before replying. ' +
-        'Step 1: call read_slice on file. Step 2: call apply_patch with ' +
-        '{"operations":[{"kind":"search_replace","path":"<file>","search":"<exact last lines of file>",' +
-        '"replace":"<exact last lines of file>\\n<new Vitest it(...) test asserting expect(symbol(input)).toBe(expected) for each entry in examples>",' +
-        '"expected_sha256":null}]}. Preserve every original byte verbatim. Do not use write_file, touch any other file, or call shell tools. ' +
-        'Step 3: only after apply_patch succeeds, reply "Done."' + (gap.faults.some(item => item.publicTest) ?
-          ' Where an example specifies a test name and spread call style, use that exact name and pass the JSON array items as separate arguments.' : ''),
-        file: candidate.scope.testPath, symbol: candidate.symbol, contract: candidate.scope.contractId, decision: candidate.scope.decisionId,
-        sourceHash: candidate.sourceHash, examples: gap.faults.flatMap(item => item.witness ? [{
-          input: item.witness.input, expected: item.witness.original, ...(item.publicTest ? { test: item.publicTest } : {}) }] : [])
-          .concat(record.history?.publicExamples ?? []) });
-      const testReceiptKey = `${binding}:test-writer`;
-      const edit = await secure.writeOnce(testReceiptKey, () => runScopedTestEdit({
-        files: options.files, testPath: candidate.scope.testPath, publicModule, publicSymbol: candidate.symbol, prompt,
-        timeoutMs: Math.min(workerTimeoutMs, options.deadline - now()) }, options.worker));
-      handoff(record, phase, index, [{ before: edit.before, after: edit.after, sessionId: edit.sessionId }]);
-      record.edit = edit;
-      record.testReceiptKey = testReceiptKey;
+      const first = await writeTests(record, 1);
+      const failed = first && await writeTests(record, 2, first);
+      if (failed) advance(record, 'HELD', failed);
     } else {
       const gap = record.gap!;
+      const verify = () => {
+        const { test, addedTests } = record.edit!;
+        return options.verify(candidate, structuredClone(gap), test, addedTests);
+      };
+      let observed: ProofRuns;
+      try { observed = await verify(); } catch (error) {
+        if (rejection(error) !== 'DATE_FNS_PROOF_INPUT_MISMATCH' || record.testReceiptKey !== testReceipt(1)) throw error;
+        const failed = await writeTests(record, 2, 'DATE_FNS_PROOF_INPUT_MISMATCH');
+        if (failed) { advance(record, 'HELD', failed); return; }
+        observed = await verify();
+      }
       const edit = record.edit!;
-      const observed = await options.verify(candidate, structuredClone(gap), edit.test, edit.addedTests);
       for (const run of [...observed.additive, observed.restored]) {
         validateCollectedTests(gap.baseline[0]!.collected, run.collected, edit.addedTests);
       }
@@ -289,8 +339,8 @@ export async function runNetBuilders(options: NetBuildersOptions) {
           try { await step(record, phase, index); }
           catch (error) {
             // Retain deterministic policy codes, not raw worker/provider errors or plan data.
-            const known = ['UNSAFE_PATH', 'UNSAFE_ENTRY', 'UNAUTHORIZED_DIFF', 'EMPTY_DIFF', 'WORKER_EXIT',
-              'MALFORMED_WORKER_RESULT', 'NO_ADDITIVE_TEST', 'UNSUPPORTED_ASSERTION', 'UNSUPPORTED_TEST',
+            const known = [...retryCodes, 'DEADLINE_EXPIRED', 'UNSAFE_PATH', 'UNSAFE_ENTRY', 'UNAUTHORIZED_DIFF', 'WORKER_EXIT',
+              'NO_ADDITIVE_TEST', 'UNSUPPORTED_ASSERTION', 'UNSUPPORTED_TEST',
               'EXISTING_TEST_CHANGED', 'PLAN_NOT_SEALED', 'WRITER_RECONCILIATION_REQUIRED', 'COLLECTION_CHANGED',
               'UNKNOWN_ARTIFACT', 'HANDOFF_ROUTE_DENIED', 'HANDOFF_CONTEXT_MISMATCH', 'HANDOFF_BUDGET_EXHAUSTED',
               'INVALID_WORKER_BUDGET', 'INVALID_TEST_SYNTAX', 'ASSERTION_REQUIRED', 'SOURCE_READ', 'MUTATION_AWARE', 'BUDGET_EXHAUSTED'];

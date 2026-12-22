@@ -539,6 +539,23 @@ it('replays a journaled commit intent after interruption and publishes only one 
   expect([f.state.pushes, f.state.creates, f.state.publications]).toEqual([1, 1, 1]);
 });
 
+it('charges and journals a distinct Net Builder session and proof handoff on retry', async () => {
+  const f = await fixture({ noPublication: true });
+  vi.mocked(f.options.netBuilders.verify).mockRejectedValueOnce(new Error('DATE_FNS_PROOF_INPUT_MISMATCH', { cause: secret }));
+  const result = await runCaseController(f.options);
+  reported(result, 'PR_PENDING');
+  expect(f.netBuilder).toHaveBeenCalledTimes(2);
+  expect(f.fixer).toHaveBeenCalledOnce();
+  expect(result.budgetSnapshot).toMatchObject({ tirionSessions: 3, tirionRequests: 3 });
+  expect(result.handoffs.filter(entry => entry.envelope.requestedAction === 'VERIFY_TESTS')
+    .map(entry => entry.envelope.jobKey.split(':').slice(1).join(':'))).toEqual(['VERIFY_TESTS', 'VERIFY_TESTS:2']);
+  const retryPrompt = f.netBuilder.mock.calls[1]![0].prompt;
+  expect(JSON.parse(retryPrompt).feedback).toEqual({ code: 'DATE_FNS_PROOF_INPUT_MISMATCH' });
+  expect(retryPrompt).not.toContain(secret);
+  reported(await resumeCaseController(f.options), 'PR_PENDING');
+  expect(f.netBuilder).toHaveBeenCalledTimes(2);
+});
+
 it.each([
   { caseBudgetMs: 2_000_000, testMs: 1_200_000, fixMs: 1_200_000 },
   { caseBudgetMs: 2_000_000, configured: 1_900_000, testMs: 1_900_000, fixMs: 1_800_000 },
