@@ -201,11 +201,12 @@ export async function runNetBuilders(options: NetBuildersOptions) {
       if (testDir !== candidate.filePath.split('/').slice(0, -1).join('/')) throw new Error('UNSUPPORTED_TEST_LOCATION');
       const publicModule = `./${candidate.filePath.split('/').at(-1)!.replace(/\.tsx?$/, '.js')}`;
       // Explicit public-field projection: no inventory message, hidden plan, seeds, private hashes or logs.
-      const prompt = JSON.stringify({ action: 'Append tests only; preserve original bytes. ' +
-        'First use read_slice to inspect the target test file. ' +
-        'Then use apply_patch with a single search_replace operation and expected_sha256: null. ' +
-        'Match only the exact tail of the file; replace it with the same bytes followed by the new test. ' +
-        'Do not use write_file, touch any other file, or call shell tools.',
+      const prompt = JSON.stringify({ action: 'You MUST edit the target test file before replying. ' +
+        'Step 1: call read_slice on file. Step 2: call apply_patch with ' +
+        '{"operations":[{"kind":"search_replace","path":"<file>","search":"<exact last lines of file>",' +
+        '"replace":"<exact last lines of file>\\n<new Vitest it(...) test asserting expect(symbol(input)).toBe(expected) for each entry in examples>"}],' +
+        '"expected_sha256":null}. Preserve every original byte verbatim. Do not use write_file, touch any other file, or call shell tools. ' +
+        'Step 3: only after apply_patch succeeds, reply "Done."',
         file: candidate.scope.testPath, symbol: candidate.symbol, contract: candidate.scope.contractId, decision: candidate.scope.decisionId,
         sourceHash: candidate.sourceHash, examples: gap.faults.flatMap(item => item.witness ? [{
           input: item.witness.input, expected: item.witness.original }] : []).concat(record.history?.publicExamples ?? []) });

@@ -132,7 +132,13 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
       if (!ctrl.consume(permit.permissionId, { ...options.current, currentTimeMs: now() })) {
         ctrl.revoke(permit.permissionId, now()); return null;
       }
-      const prompt = JSON.stringify({ action: 'Change only the authorized function body. Preserve the locked tests and public API.',
+      const prompt = JSON.stringify({ action: 'You MUST edit the target source file before replying. ' +
+        'Step 1: call read_slice on file. Step 2: call apply_patch with ' +
+        '{"operations":[{"kind":"search_replace","path":"<file>",' +
+        '"search":"<exact existing lines inside the authorized function body or authorizedPrivateHelper>",' +
+        '"replace":"<refactored lines preserving exact behavior under contract>"}],"expected_sha256":null}. ' +
+        'Change only the authorized function body (or authorizedPrivateHelper if listed); preserve locked tests and public API. ' +
+        'Step 3: only after apply_patch succeeds, reply "Done."',
         file: permit.approvedFile, symbol: permit.approvedSymbol, contract: options.publicContract,
         ...(permit.privateHelper ? { authorizedPrivateHelper: permit.privateHelper } : {}),
         ...(attempt === 2 ? { feedback: { category: 'BEHAVIOR_DIFFERENCE', contract: options.publicContract } } : {}) });
