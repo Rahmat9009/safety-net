@@ -46,9 +46,11 @@ function reportSender(progress: CaseProgress): AgentRole {
   return transitions.includes('HISTORY_REVIEW') ? 'Historian' : 'Scout';
 }
 
-function publicationSummary({ state, disposition, reason, pr, prUrl, retryAfterMs }: PublicationResult): NonNullable<CaseOutcomeReport['publication']> {
+function publicationSummary({ state, disposition, reason, pr, prUrl, retryAfterMs, reviewReceipt }:
+  PublicationResult): NonNullable<CaseOutcomeReport['publication']> {
   return { state, disposition, reason, ...(pr === undefined ? {} : { pr }), ...(prUrl === undefined ? {} : { prUrl }),
-    ...(retryAfterMs === undefined ? {} : { retryAfterMs }) };
+    ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+    ...(reviewReceipt?.mergeSha ? { mergeRevision: reviewReceipt.mergeSha } : {}) };
 }
 
 export function createCaseStages({ options, ledger, budget, activities, binding, generation, assertActive }: StageContext) {

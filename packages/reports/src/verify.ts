@@ -72,15 +72,16 @@ function verifyArtifacts(files: ReadonlyMap<string, string>) {
     if (version !== 1) throw new ShiftBundleError('INVALID_EVENT');
     return event;
   });
-  if (log !== eventsText(projectEvents(shift, cases, events))) throw new ShiftBundleError('INVALID_EVENT');
+  const publicEvents = projectEvents(shift, cases, events);
+  if (log !== eventsText(publicEvents)) throw new ShiftBundleError('INVALID_EVENT');
   // Exact reproduction from validated data rejects *any* foreign markup, not just known-bad tags or protocols.
   if (get('report.html') !== renderHtml(manifest, summary, cases)) throw new ShiftBundleError('UNSAFE_HTML');
   if (get('report.md') !== renderMarkdown(manifest, summary, cases)) throw new ShiftBundleError('INVALID_ARTIFACT');
-  return { manifest, summary, fileCount: files.size + 1 };
+  return { manifest, summary, cases, events: publicEvents, fileCount: files.size + 1 };
 }
 
-/** Verifies consistency and integrity, not the authenticity of a replaced inventory or the run itself. */
-export async function verifyShiftBundle(bundleDir: string) {
+/** Returns the verified bytes themselves; consumers must not reopen mutable paths after verification. */
+export async function readVerifiedShiftBundle(bundleDir: string) {
   return bundleIo(async () => {
     const directory = resolve(bundleDir);
     const paths = new Set(await listFiles(directory));
@@ -98,6 +99,12 @@ export async function verifyShiftBundle(bundleDir: string) {
       assertPublic(content);
       files.set(path, content);
     }
-    return verifyArtifacts(files);
+    return { ...verifyArtifacts(files), artifacts: [...inventory].map(([path, digest]) => ({ path, digest, content: files.get(path)! })) };
   });
+}
+
+/** Verifies consistency and integrity, not the authenticity of a replaced inventory or the run itself. */
+export async function verifyShiftBundle(bundleDir: string) {
+  const { manifest, summary, fileCount } = await readVerifiedShiftBundle(bundleDir);
+  return { manifest, summary, fileCount };
 }

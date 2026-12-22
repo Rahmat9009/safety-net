@@ -71,7 +71,7 @@ export interface CaseOutcomeReport {
   challengerReview?: OmegaChallengerVerdict;
   netBuilders?: { state: CaseState; transitions: CaseState[]; reason?: string; certificateDigest?: string };
   debtSurgeons?: RepairResult;
-  publication?: Pick<PublicationResult, 'state' | 'disposition' | 'reason' | 'retryAfterMs' | 'pr' | 'prUrl'>;
+  publication?: Pick<PublicationResult, 'state' | 'disposition' | 'reason' | 'retryAfterMs' | 'pr' | 'prUrl'> & { mergeRevision?: string };
 }
 
 const workflowId = 'safety-net-m55-case-controller';
