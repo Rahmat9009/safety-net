@@ -136,7 +136,7 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
         'Step 1: call read_slice on file. Step 2: call apply_patch with ' +
         '{"operations":[{"kind":"search_replace","path":"<file>",' +
         '"search":"<exact existing lines inside the authorized function body or authorizedPrivateHelper>",' +
-        '"replace":"<refactored lines preserving exact behavior under contract>"}],"expected_sha256":null}. ' +
+        '"replace":"<refactored lines preserving exact behavior under contract>","expected_sha256":null}]}. ' +
         'Change only the authorized function body (or authorizedPrivateHelper if listed); preserve locked tests and public API. ' +
         'Step 3: only after apply_patch succeeds, reply "Done."',
         file: permit.approvedFile, symbol: permit.approvedSymbol, contract: options.publicContract,

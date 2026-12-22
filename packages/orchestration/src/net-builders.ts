@@ -204,8 +204,8 @@ export async function runNetBuilders(options: NetBuildersOptions) {
       const prompt = JSON.stringify({ action: 'You MUST edit the target test file before replying. ' +
         'Step 1: call read_slice on file. Step 2: call apply_patch with ' +
         '{"operations":[{"kind":"search_replace","path":"<file>","search":"<exact last lines of file>",' +
-        '"replace":"<exact last lines of file>\\n<new Vitest it(...) test asserting expect(symbol(input)).toBe(expected) for each entry in examples>"}],' +
-        '"expected_sha256":null}. Preserve every original byte verbatim. Do not use write_file, touch any other file, or call shell tools. ' +
+        '"replace":"<exact last lines of file>\\n<new Vitest it(...) test asserting expect(symbol(input)).toBe(expected) for each entry in examples>",' +
+        '"expected_sha256":null}]}. Preserve every original byte verbatim. Do not use write_file, touch any other file, or call shell tools. ' +
         'Step 3: only after apply_patch succeeds, reply "Done."',
         file: candidate.scope.testPath, symbol: candidate.symbol, contract: candidate.scope.contractId, decision: candidate.scope.decisionId,
         sourceHash: candidate.sourceHash, examples: gap.faults.flatMap(item => item.witness ? [{

@@ -195,8 +195,8 @@ it('Net Builder requires a read then a tail-only patch and exposes only public f
       expect(prompt).not.toContain(secret);
     }
     const patchArgs = JSON.stringify({ operations: [{ kind: 'search_replace', path: '<file>', search: '<exact last lines of file>',
-      replace: '<exact last lines of file>\n<new Vitest it(...) test asserting expect(symbol(input)).toBe(expected) for each entry in examples>' }],
-      expected_sha256: null });
+      replace: '<exact last lines of file>\n<new Vitest it(...) test asserting expect(symbol(input)).toBe(expected) for each entry in examples>',
+      expected_sha256: null }] });
     expect(JSON.parse(prompt)).toEqual({
       action: `You MUST edit the target test file before replying. Step 1: call read_slice on file. Step 2: call apply_patch with ${patchArgs}. ` +
         'Preserve every original byte verbatim. Do not use write_file, touch any other file, or call shell tools. ' +

@@ -128,7 +128,7 @@ it('B08/B10: local-fixture safe refactor reaches PR_PENDING with independent com
     expect(prompts).toHaveLength(1);
     const patchArgs = JSON.stringify({ operations: [{ kind: 'search_replace', path: '<file>',
       search: '<exact existing lines inside the authorized function body or authorizedPrivateHelper>',
-      replace: '<refactored lines preserving exact behavior under contract>' }], expected_sha256: null });
+      replace: '<refactored lines preserving exact behavior under contract>', expected_sha256: null }] });
     expect(JSON.parse(prompts[0]!)).toEqual({
       action: `You MUST edit the target source file before replying. Step 1: call read_slice on file. Step 2: call apply_patch with ${patchArgs}. ` +
         'Change only the authorized function body (or authorizedPrivateHelper if listed); preserve locked tests and public API. ' +
