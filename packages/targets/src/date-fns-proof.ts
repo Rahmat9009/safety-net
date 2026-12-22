@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
 import { buildIsolatedStrykerConfig, parseStrykerReport, runStrykerWithHarness, type Fault } from '@safety-net/mutation';
-import { runCaseComputeExclusive, type FaultMapping } from '@safety-net/orchestration';
+import type { FaultMapping } from '@safety-net/orchestration';
 import { validateTestEdit } from '@safety-net/workers';
 import ts from 'typescript';
 import { readOutput, runVitest, type RunOptions, type TargetWorkspace } from './date-fns-runner.js';
@@ -41,12 +41,13 @@ export default { ...config, cacheDir: ${JSON.stringify(join(target.output, 'vite
   const config = buildIsolatedStrykerConfig({ harnessDir: options.harnessDir, targetDir: target.root, mutateFiles: [sourcePath],
     tempDir: join(target.output, 'stryker-sandboxes'), jsonReportPath, vitestConfigFile, ignoreStatic: false, concurrency: 1 });
   await writeFile(configPath, JSON.stringify(config), { flag: 'wx' });
-  const executed = await runCaseComputeExclusive(() => runStrykerWithHarness({ harnessDir: options.harnessDir, targetDir: target.root,
+  // The production controller already holds the compute lane across freeze and verify.
+  const executed = await runStrykerWithHarness({ harnessDir: options.harnessDir, targetDir: target.root,
     configPath }, async (file, args) => {
     const result = await target.execute(file, args, true);
     if (!result.passed) throw Object.assign(new Error('DATE_FNS_STRYKER_EXIT'), { stdout: result.stdout, stderr: result.stderr });
     return result;
-  }));
+  });
   if (!executed.success) throw new Error('DATE_FNS_STRYKER_FAILED', options.environment.isolation === 'local-fixture' ?
     { cause: `${executed.stdout}\n${executed.stderr}` } : undefined);
   return parseStrykerReport(JSON.parse(await readOutput(jsonReportPath)));

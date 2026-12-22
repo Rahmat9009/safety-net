@@ -6,5 +6,14 @@
   "maxCases": 1,
   "durationMinutes": 420,
   "host": "127.0.0.1",
-  "port": 4317
+  "port": 4317,
+  "dateFns": {
+    "repoDir": "../safety-net-date-fns",
+    "targetRevision": "0000000000000000000000000000000000000000",
+    "snapshot": ".safetynet/date-fns-inventory.json",
+    "calibration": ".safetynet/date-fns-calibration.json",
+    "issueKeys": [],
+    "harnessDir": "~/.cache/safety-net/stryker-vitest1",
+    "publication": { "enabled": false }
+  }
 }

@@ -61,8 +61,8 @@ async function responseError(response: Response, now: number): Promise<RemoteErr
 }
 
 export class JsonApi {
-  readonly #token: string;
-  constructor(private readonly origin: string, token: string,
+  readonly #token: string | (() => Promise<string>);
+  constructor(private readonly origin: string, token: string | (() => Promise<string>),
     private readonly transport: typeof fetch = fetch, private readonly now = Date.now,
     private readonly headers: Record<string, string> = {}) { this.#token = token; }
 
@@ -79,9 +79,10 @@ export class JsonApi {
     const url = new URL(path, this.origin);
     if (url.origin !== this.origin) throw new RemoteError('UNAPPROVED_TARGET');
     url.search = new URLSearchParams(query).toString();
+    const token = typeof this.#token === 'string' ? this.#token : await this.#token();
     const response = await this.transport(url, { method, redirect: 'manual',
       signal: AbortSignal.timeout(Math.max(1, Math.ceil(timeoutMs))),
-      headers: { Accept: 'application/json', ...this.headers, Authorization: `Bearer ${this.#token}`,
+      headers: { Accept: 'application/json', ...this.headers, Authorization: `Bearer ${token}`,
         ...(body ? { 'Content-Type': 'application/json' } : {}) },
       ...(body ? { body: JSON.stringify(body) } : {}) }).catch(() => { throw new RemoteError('TRANSIENT'); });
     if (!response.ok) {

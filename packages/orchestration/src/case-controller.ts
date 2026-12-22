@@ -22,7 +22,7 @@ type WriterOptions = { loopback: NonNullable<ControllerTirionOptions['loopback']
 type ScoutDecision = Omit<Extract<OmegaScoutResult, { status: 'SELECTED' }>, 'selected'> |
   Extract<OmegaScoutResult, { status: 'HOLD' }>;
 type ChallengeBuilder = (candidate: Parameters<NetBuildersOptions['challenge']>[0],
-  history: Parameters<NetBuildersOptions['challenge']>[1], selectedGenerators: readonly string[]) => Promise<ChallengePlan>;
+  history: Parameters<NetBuildersOptions['challenge']>[1], selectedGenerators: readonly string[], caseId: string) => Promise<ChallengePlan | undefined>;
 
 export type CaseCommitIntent = Omit<TwoStageCommitInput, 'repoDir'>;
 type CasePublication = { controller: PublicationControllerOptions } & (
@@ -45,6 +45,8 @@ export interface CaseControllerOptions {
   inventory: { issues: readonly Finding[]; scopeFor(finding: Finding): TargetScope | undefined };
   netBuilders: Pick<NetBuildersOptions, 'files' | 'pinnedSha' | 'history' | 'freeze' | 'verify' | 'workerTimeoutMs'> & {
     allowedGenerators: readonly string[];
+    /** Private digest for pinned generator inputs; not part of the model's evidence. */
+    challengeBinding?: string;
     challenge: ChallengeBuilder;
   };
   debtSurgeons: Omit<DebtSurgeonsOptions, 'dbPath' | 'permissionId' | 'files' | 'current' | 'deadline' | 'now' |
@@ -107,6 +109,7 @@ function bind(options: CaseControllerOptions) {
     publicContract, callStyle ?? null, entryPath ?? null, historyProbes, requiredHistory, publicProbes, mappedFaults,
     shrinkVersion, batchTimeoutMs, publication ? [publication.request, publication.controller.policy] : null,
     ...(publication?.buildCommits ? ['dynamic-commits/v1'] : []),
+    ...(netBuilders.challengeBinding === undefined ? [] : [['challenge-binding', netBuilders.challengeBinding]]),
     ...(netBuilders.workerTimeoutMs === undefined && debtSurgeons.workerTimeoutMs === undefined ? [] :
       [[netBuilders.workerTimeoutMs ?? null, debtSurgeons.workerTimeoutMs ?? null]])]);
   return { binding, threadId: `${workflowId}:${sealedDigest(caseId)}` };

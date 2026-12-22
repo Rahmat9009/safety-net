@@ -190,6 +190,7 @@ with socketserver.ThreadingTCPServer(('127.0.0.1', 11434), Relay) as server:
 
 export interface TirionLoopbackOptions extends StagingHooks {
   executable: string; model: string; ollamaTarget?: string; socketPath?: string; stateDir: string;
+  requireElf?: true;
   spawn?: (file: string, argv: readonly string[], options: SpawnOptions) => ReturnType<typeof spawn>;
 }
 
@@ -202,6 +203,17 @@ async function resolveExecutable(executable: string) {
     await access(resolved, constants.X_OK);
     return resolved;
   } catch { throw new Error('UNSAFE_LAUNCH'); }
+}
+
+export async function resolveTirionElf(executable: string): Promise<string> {
+  const resolved = await resolveExecutable(executable);
+  const fd = await open(resolved, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const magic = Buffer.alloc(4);
+    if (!(await fd.stat()).isFile() || (await fd.read(magic, 0, magic.length, 0)).bytesRead !== magic.length ||
+        !magic.equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]))) throw new Error('TIRION_ELF_REQUIRED');
+    return resolved;
+  } finally { await fd.close(); }
 }
 
 function redactStderr(raw: Buffer, truncated: boolean): string {
@@ -293,7 +305,9 @@ build = "loopback"
   await writeFile(instructions, `Edit only ${testPath} in /work. Available tools are ONLY read_slice and apply_patch; NEVER call shell or any other tool.\n` +
     `Read the file with read_slice first. Then call apply_patch with {"operations":[{"kind":"search_replace","path":"${testPath}",` +
     '"search":"<exact existing lines>","replace":"<replacement lines>","expected_sha256":null}]} and omit then_run. ' +
-    'Only stop after apply_patch succeeds with a non-empty edit.\n', { flag: 'wx', mode: 0o600 });
+    'Only stop after apply_patch succeeds with a non-empty edit.\n' +
+    'Calling any tool other than read_slice or apply_patch (for example, bash, shell, list_dir, or glob) is denied and fails this run.\n',
+  { flag: 'wx', mode: 0o600 });
   checkAbort(options.signal);
   const bridge = await startOllamaBridge({ socketPath, target, model: options.model, timeoutMs });
   try {
@@ -332,7 +346,7 @@ export function createTirionLoopbackDriver(options: TirionLoopbackOptions): Work
   validateOllamaModel(config.model);
   return async invocation => {
     checkAbort(config.signal);
-    const bin = await resolveExecutable(config.executable);
+    const bin = await (config.requireElf ? resolveTirionElf : resolveExecutable)(config.executable);
     await validateInvocation(invocation, config.stateDir);
     if (config.socketPath && under(resolve(config.socketPath), invocation.root)) throw new Error('UNSAFE_WORKER_STATE');
     const location = { path: join(invocation.root, invocation.testPath), journalDir: config.stateDir };

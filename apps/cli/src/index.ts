@@ -63,7 +63,9 @@ async function recordInput(settings: Settings, command: 'discover' | 'plan', val
 async function reconcile(settings: Settings, caseId: string, live: LivePorts | undefined) {
   const entry = await createBundleCatalog(settings.stateDir, undefined, 'live').byCase(caseId);
   const mergeRevision = entry.mergeRevision;
-  if (entry.outcome !== 'MERGED_PENDING_MAIN' || !mergeRevision) throw new CliError(5, 'MERGE_RECEIPT_REQUIRED');
+  const prUrl = entry.review?.prUrl;
+  const openReview = (entry.outcome === 'PR_PENDING' || entry.outcome === 'READY_FOR_REVIEW') && prUrl;
+  if (!openReview && (entry.outcome !== 'MERGED_PENDING_MAIN' || !mergeRevision)) throw new CliError(5, 'MERGE_RECEIPT_REQUIRED');
   if (!live?.publication) throw new CliError(3, 'AUTHORIZED_LIVE_ADAPTER_REQUIRED');
   const found = await findRun(settings.stateDir, entry.shiftId, 'live');
   if (!found?.row.bundle_json) throw new CliError(5, 'SHIFT_NOT_SEALED');
@@ -75,9 +77,12 @@ async function reconcile(settings: Settings, caseId: string, live: LivePorts | u
       const result = await controller.resume(caseId);
       if (result.state !== 'CONFIRMED_FIXED') return { state: result.state, reason: result.reason };
       const receipt = result.reviewReceipt;
-      if (!receipt || receipt.mergeSha !== mergeRevision || receipt.confirmedIssueStatus !== 'FIXED' || !receipt.mainAnalysisId || !receipt.approval) {
+      if (!receipt?.mergeSha || (mergeRevision && receipt.mergeSha !== mergeRevision) || (prUrl && receipt.prUrl !== prUrl) ||
+          receipt.confirmedIssueStatus !== 'FIXED' || !receipt.mainAnalysisId || !receipt.approval) {
         throw new CliError(5, 'MAIN_CONFIRMATION_EVIDENCE_REQUIRED');
       }
+      // An immutable bundle sealed at PR_PENDING cannot accept a merge-bound addendum.
+      if (!mergeRevision) return { state: result.state, mergeRevision: receipt.mergeSha, mainAnalysisId: receipt.mainAnalysisId };
       const confirmationId = `main-${digestText(JSON.stringify([entry.shiftId, caseId, entry.mergeRevision, receipt.mainAnalysisId]))}`;
       const now = Date.now();
       state.db.prepare('INSERT OR IGNORE INTO cli_confirmations VALUES (?, ?)').run(confirmationId, now);
@@ -108,17 +113,19 @@ async function commandResult(args: Arguments, settings: Settings, cwd: string, i
   switch (args.command) {
     case 'doctor': return diagnose(settings, cwd, io.live);
     case 'discover': {
-      const result = await inventory(settings, cwd);
+      const result = await inventory(settings, cwd, io.live);
       return { ...result, inventoryId: await recordInput(settings, 'discover', result) };
     }
     case 'plan': {
-      const result = await inventory(settings, cwd);
+      const result = await inventory(settings, cwd, io.live);
       const state = await openState(root, settings.mode);
       const budget = new ModelBudgetStore(state.queue.databasePath, {}, { readOnly: true });
       try {
         const plan = { schemaVersion: 1, target: result.target, revision: result.revision, mode: settings.mode,
           durationMinutes: settings.durationMinutes, maxCases: settings.maxCases, localRequestCeiling: budget.getSnapshot('plan-preview').remaining.totalLocalRequests,
-          mappedFindings: result.candidates.length, exclusions: result.exclusions, capacity: 'not measured', reserveWorkload: 'not qualified' };
+          mappedFindings: result.candidates.length,
+          ...(settings.mode === 'live' ? { plannedIssueKeys: result.candidates.slice(0, settings.maxCases).map(item => item.issueKey) } : {}),
+          exclusions: result.exclusions, capacity: 'not measured', reserveWorkload: 'not qualified' };
         return { ...plan, planId: await recordInput(settings, 'plan', plan) };
       } finally { budget.close(); state.close(); }
     }
@@ -138,6 +145,8 @@ async function commandResult(args: Arguments, settings: Settings, cwd: string, i
     case 'resume': {
       const found = await findRun(root, id, mode);
       if (!found) throw new CliError(4, 'UNKNOWN_SHIFT');
+      if (args.get('target') && found.row.target !== settings.target) throw new CliError(4, 'SHIFT_CONFIG_CONFLICT');
+      if (args.issues.length && found.row.target !== 'date-fns') return badUsage();
       return executeShift({ ...settings, mode: found.row.mode, target: found.row.target }, cwd, found.row.shift_id, io.live, found.row);
     }
     case 'report': {
@@ -160,7 +169,10 @@ async function commandResult(args: Arguments, settings: Settings, cwd: string, i
       if (args.get('scenario') !== 'pr-pending' || args.get('mode') && settings.mode !== 'drill') badUsage('INVALID_DRILL_SCENARIO');
       return runDrill(root, cwd, publicId(args.get('shift-id') ?? `drill-pr-pending-${new Date().toISOString().slice(0, 10)}`), io.signal);
     }
-    case 'reconcile': return reconcile(settings, publicId(args.get('case')), io.live);
+    case 'reconcile': {
+      if (args.get('target') && settings.target !== 'date-fns') return badUsage();
+      return reconcile({ ...settings, mode: 'live', target: 'date-fns' }, publicId(args.get('case')), io.live);
+    }
     case 'verify': {
       if (!id) return badUsage('RUN_ID_REQUIRED');
       const level = args.get('level') ?? 'local';

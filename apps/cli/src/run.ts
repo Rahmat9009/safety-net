@@ -104,8 +104,10 @@ export async function executeShift(settings: Settings, cwd: string, id: string, 
       const keyed = target.cases.slice(0, row?.max_cases ?? settings.maxCases).map(item => {
         if (!isPublicId(item.key) || item.options.deadline !== deadline) throw new CliError(5, 'INVALID_PLANNED_CASE');
         const caseId = `case-${digestText(JSON.stringify([id, settings.mode, item.key])).slice(0, 32)}`;
-        const inputDigest = caseControllerInputDigest({ ...item.options, caseId, shiftId: queueId, dbPath: state.queue.databasePath });
-        return { caseId, inputDigest, options: item.options };
+        const publication = item.publicationFor?.(caseId);
+        const options = publication ? { ...item.options, publication } : item.options;
+        const inputDigest = caseControllerInputDigest({ ...options, caseId, shiftId: queueId, dbPath: state.queue.databasePath });
+        return { caseId, inputDigest, options };
       });
       const planDigest = digestText(JSON.stringify(keyed.map(item => [item.caseId, item.inputDigest])));
       if (new Set(keyed.map(item => item.caseId)).size !== keyed.length) throw new CliError(5, 'DUPLICATE_PLANNED_CASE');
@@ -131,7 +133,7 @@ export async function executeShift(settings: Settings, cwd: string, id: string, 
       if (result.status === 'deferred') return { shiftId: id, mode: settings.mode, status: result.status, pending: result.carryover.length };
       const snapshot = { shift: { shiftId: id, mode: settings.mode, targetRepo: row.repo, targetRevision: row.revision,
         startedAtUtc: iso(started), endedAtUtc: iso(Date.now()), budget: { totalLocalRequests: result.budgetSnapshot.totalLocalRequests,
-          verifiedFreeRequests: settings.mode === 'live' ? null : 0, paidSpendUsdCents: settings.mode === 'live' ? null : 0 } },
+          verifiedFreeRequests: settings.mode === 'live' ? null : 0, paidSpendUsdCents: settings.mode === 'live' ? target.paidSpendUsdCents ?? null : 0 } },
       ...casesAndEvents(state, row, result) };
       saveSnapshot(state, row, snapshot);
       return { status: 'sealed', ...await publishSnapshot(settings, id, JSON.stringify(snapshot)) };
