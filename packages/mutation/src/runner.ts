@@ -1,6 +1,9 @@
 import path from 'node:path';
 import { execFile as nodeExecFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { lstat, readFile } from 'node:fs/promises';
+import { MutationBatchError, type MutationBatchIdentity, type MutationBatchStore } from './batch-store.js';
+import type { NormalizedMutationReport } from './report.js';
 
 const execFileAsync = promisify(nodeExecFile);
 
@@ -111,4 +114,33 @@ export async function runStrykerWithHarness(
       stderr,
     };
   }
+}
+
+export interface StrykerBatch extends MutationBatchIdentity {
+  /** Create a fresh private workspace/report location each attempt, never reusing partial output. */
+  prepare(attempt: number): Promise<RunStrykerOpts & { jsonReportPath: string; exec?: ExecFileFn }>;
+}
+
+export async function runStrykerBatches(store: MutationBatchStore, batches: readonly StrykerBatch[]): Promise<NormalizedMutationReport[]> {
+  const seen = new Set<string>();
+  for (const batch of batches) {
+    const key = JSON.stringify([batch.caseId, batch.batchId]);
+    if (seen.has(key)) throw new MutationBatchError('MUTATION_BATCH_CONFLICT');
+    seen.add(key);
+  }
+  const results: NormalizedMutationReport[] = [];
+  for (const { caseId, batchId, inputDigest, prepare } of batches) {
+    results.push(await store.run({ caseId, batchId, inputDigest }, async attempt => {
+      const { jsonReportPath, exec, ...options } = await prepare(attempt);
+      const existing = await lstat(jsonReportPath).catch((error: unknown) => {
+        if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+        return undefined;
+      });
+      if (existing || !(await runStrykerWithHarness(options, exec)).success) throw new MutationBatchError('MUTATION_BATCH_FAILED');
+      const stat = await lstat(jsonReportPath);
+      if (!stat.isFile() || stat.nlink !== 1) throw new MutationBatchError('MUTATION_BATCH_FAILED');
+      return JSON.parse(await readFile(jsonReportPath, 'utf8')) as unknown;
+    }));
+  }
+  return results;
 }

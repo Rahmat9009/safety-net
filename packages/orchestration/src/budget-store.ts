@@ -125,17 +125,19 @@ export class ModelBudgetStore {
   private readonly limits: Limits;
   private readonly policy: string;
 
-  constructor(path: string, options: ModelBudgetOptions = {}) {
+  constructor(path: string, options: ModelBudgetOptions = {}, access: { readOnly?: boolean } = {}) {
     this.limits = resolveLimits(options);
     this.policy = JSON.stringify(this.limits);
-    const fd = openSync(path, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+    const mode = access.readOnly ? constants.O_RDONLY : constants.O_CREAT | constants.O_RDWR;
+    const fd = openSync(path, mode | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
     try {
       const st = fstatSync(fd);
       if (!st.isFile() || st.nlink !== 1) throw new Error('UNSAFE_MODEL_BUDGET_STORE');
-      fchmodSync(fd, 0o600);
+      if (!access.readOnly) fchmodSync(fd, 0o600);
     } finally { closeSync(fd); }
-    this.db = new DatabaseSync(path);
+    this.db = new DatabaseSync(path, { readOnly: access.readOnly ?? false });
     try {
+      if (access.readOnly) { this.db.exec('PRAGMA busy_timeout=5000; PRAGMA query_only=ON;'); return; }
       this.db.exec(`PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;
         PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;`);
       this.transaction('IMMEDIATE', () => this.db.exec(schema));
