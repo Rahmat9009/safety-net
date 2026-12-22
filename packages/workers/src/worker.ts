@@ -11,6 +11,9 @@ export type WorkerDriver = (invocation: WorkerInvocation) => Promise<WorkerExit>
 const result = z.object({ schema_version: z.literal(1), exit_code: z.literal(0),
   outcome: z.object({ status: z.literal('completed') }), session_id: z.string().min(1).max(200) });
 const maxOutput = 256 * 1024;
+export const DEFAULT_WORKER_TIMEOUT_MS = 1_200_000;
+export const MAX_WORKER_TIMEOUT_MS = 2 ** 31 - 1; // Node's maximum timer delay.
+export const validWorkerTimeout = (ms: number) => Number.isSafeInteger(ms) && ms >= 1 && ms <= MAX_WORKER_TIMEOUT_MS;
 const nonBlank = z.string().refine(value => value.trim().length > 0);
 const productionResult = result.extend({
   sandbox_degraded: z.literal(false), approval_bypass: z.literal(false),
@@ -86,7 +89,7 @@ export interface TestEditRequest {
 
 export function runScopedTestEdit(request: TestEditRequest, driver: WorkerDriver) {
   const timeoutMs = request.timeoutMs ?? 900_000;
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 900_000 || request.prompt.length > 32_768) {
+  if (!validWorkerTimeout(timeoutMs) || request.prompt.length > 32_768) {
     throw new Error('INVALID_WORKER_BUDGET');
   }
   return withTestWorkspace(request.files, request.testPath, async workspace => {
@@ -98,7 +101,7 @@ export function runScopedTestEdit(request: TestEditRequest, driver: WorkerDriver
 }
 
 export async function executeScopedWorker(driver: WorkerDriver, invocation: WorkerInvocation) {
-  if (!Number.isSafeInteger(invocation.timeoutMs) || invocation.timeoutMs < 1 || invocation.timeoutMs > 900_000 ||
+  if (!validWorkerTimeout(invocation.timeoutMs) ||
       invocation.prompt.length > 32_768) throw new Error('INVALID_WORKER_BUDGET');
   const exit = await driver(invocation);
   if (exit.code !== 0) throw new Error('WORKER_EXIT');

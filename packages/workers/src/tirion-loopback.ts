@@ -6,7 +6,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { z } from 'zod';
 import { startOllamaBridge, validateOllamaModel, validateOllamaTarget } from './ollama-bridge.js';
-import { validateProductionWorkerResult, type WorkerDriver, type WorkerExit, type WorkerInvocation } from './worker.js';
+import { validateProductionWorkerResult, validWorkerTimeout, type WorkerDriver, type WorkerExit, type WorkerInvocation } from './worker.js';
 import { validateWorkspaceRoot } from './workspace.js';
 import { commitWriteback, isMissing, persistRecord, recoverWriteback, sha256, type WritebackHooks } from './writeback.js';
 
@@ -92,7 +92,7 @@ async function checkedSnapshot(root: string) {
 }
 
 async function validateInvocation({ root, testPath, timeoutMs, prompt }: WorkerInvocation, stateDir: string) {
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 900_000 || prompt.length > 32_768) {
+  if (!validWorkerTimeout(timeoutMs) || prompt.length > 32_768) {
     throw new Error('INVALID_WORKER_BUDGET');
   }
   if (!safeTreePath(testPath)) throw new Error('UNSAFE_PATH');
@@ -286,7 +286,7 @@ keep_alive = "30m"
 [model_profiles.loopback]
 provider_profile = "ollama"
 base_model = "${options.model}"
-stream_idle_timeout_ms = 600000
+stream_idle_timeout_ms = ${Math.max(600_000, timeoutMs)}
 [roles]
 build = "loopback"
 `, { flag: 'wx', mode: 0o600 });

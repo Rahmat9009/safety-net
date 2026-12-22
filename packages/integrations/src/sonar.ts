@@ -9,7 +9,9 @@ const paging = z.object({ pageIndex: positiveInt, pageSize: positiveInt.max(500)
 const issue = z.object({ key: opaqueId, project: projectKeySchema, rule: ruleSchema,
   component: z.string().min(1).max(1024), status: z.string().optional(), issueStatus: z.string().optional(),
   resolution: z.string().nullish(), line: positiveInt.optional(),
-  textRange: z.object({ startLine: positiveInt, endLine: positiveInt }).optional(),
+  message: z.string().optional(),
+  textRange: z.object({ startLine: positiveInt, endLine: positiveInt,
+    startOffset: z.int().nonnegative().optional(), endOffset: z.int().nonnegative().optional() }).optional(),
 }).refine(value => value.status !== undefined || value.issueStatus !== undefined);
 const task = z.object({ id: opaqueId, componentKey: projectKeySchema.optional(), analysisId: opaqueId.nullish(),
   status: z.enum(['PENDING', 'IN_PROGRESS', 'SUCCESS', 'FAILED', 'CANCELED']) });
