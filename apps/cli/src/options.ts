@@ -53,9 +53,9 @@ const port = z.int().min(0).max(65_535);
 export const issueKey = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/u);
 const issueKeys = z.array(issueKey).max(1000);
 const schema = z.strictObject({ schemaVersion: z.literal(1), mode: mode.optional(), target: target.optional(), stateDir: short.optional(),
-  maxCases: maxCases.optional(), durationMinutes: duration.optional(), host: host.optional(), port: port.optional(),
+  maxCases: maxCases.optional(), durationMinutes: duration.optional(), host: host.optional(), port: port.optional(), excludeIssueKeys: issueKeys.optional(),
   dateFns: z.strictObject({ repoDir: short, targetRevision: z.string().regex(/^[a-f0-9]{40}$/u), snapshot: short.optional(),
-    issueKeys: issueKeys.optional(), ollamaBaseUrl: short.optional(), tirionBin: short.optional(), harnessDir: short.optional(),
+    issueKeys: issueKeys.optional(), excludeIssueKeys: issueKeys.optional(), ollamaBaseUrl: short.optional(), tirionBin: short.optional(), harnessDir: short.optional(),
     calibration: short.optional(), publication: z.strictObject({ enabled: z.boolean(), workflowId: z.int().positive().optional() }).optional(),
   }).optional() });
 
@@ -91,6 +91,7 @@ export async function loadSettings(args: Arguments, cwd: string, env: NodeJS.Pro
   const path = (value: string) => resolve(cwd, value.startsWith('~/') ? resolve(homedir(), value.slice(2)) : value);
   const selectedIssues = [...new Set(args.issues.length ? setting(issueKeys, args.issues) : dateFns?.issueKeys)];
   return { mode: chosenMode, target: chosenTarget, issueKeys: selectedIssues,
+    excludeIssueKeys: [...new Set([...(file.excludeIssueKeys ?? []), ...(dateFns?.excludeIssueKeys ?? [])])],
     stateDir: resolve(cwd, setting(short, file.stateDir ?? env['SAFETY_NET_STATE_DIR'] ?? '.safetynet')),
     maxCases: setting(maxCases, numeric(args.get('max-cases')) ?? file.maxCases ?? 1),
     durationMinutes: setting(duration, hours === undefined ? numeric(args.get('duration-minutes')) ?? file.durationMinutes ?? 7 * 60 : hours * 60),

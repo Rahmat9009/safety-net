@@ -54,6 +54,17 @@ export class GatekeeperStore {
       WHERE case_id = ?`).get(caseId));
   }
 
+  priorIssuePublication(repo: string, issueKey: string, excludingCase: string) {
+    const records = this.db.prepare(`SELECT version, payload FROM m5_review WHERE case_id <> ?
+      AND json_extract(payload, '$.candidate.repo') = ? COLLATE NOCASE
+      AND json_extract(payload, '$.candidate.issueKey') = ?`).all(excludingCase, repo, issueKey)
+      .map(row => this.decode(row)!.value);
+    if (records.some(record => record.state === 'MERGED_PENDING_MAIN' || record.state === 'CONFIRMED_FIXED')) return 'ISSUE_ALREADY_MERGED';
+    if (records.some(record => record.pr !== undefined)) return 'ISSUE_ALREADY_PUBLISHED';
+    if (records.length) return 'ISSUE_PUBLICATION_RECONCILIATION_REQUIRED';
+    return undefined;
+  }
+
   private transaction<T>(action: () => T): T {
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -176,6 +187,10 @@ export class GatekeeperStore {
       const { caseId, headSha } = next.candidate;
       if (prior) this.assertCurrent(prior);
       else if (this.current(caseId)) throw new GatekeeperConflict();
+      // Serialize same-issue publications across shifts, including uncertain pushes or PR creates.
+      if (this.priorIssuePublication(next.candidate.repo, next.candidate.issueKey, caseId)) {
+        throw new GatekeeperConflict('ISSUE_PUBLICATION_CONFLICT');
+      }
       if (this.read(caseId, headSha)) throw new GatekeeperConflict();
       if (prior) this.revoke(prior, 'SUPERSEDED_HEAD', now);
       const value = reviewRecord.parse(next);
@@ -224,5 +239,5 @@ export class GatekeeperStore {
 }
 
 export class GatekeeperConflict extends Error {
-  constructor() { super('REVIEW_OR_EFFECT_CONFLICT'); }
+  constructor(reason: 'REVIEW_OR_EFFECT_CONFLICT' | 'ISSUE_PUBLICATION_CONFLICT' = 'REVIEW_OR_EFFECT_CONFLICT') { super(reason); }
 }

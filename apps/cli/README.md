@@ -33,6 +33,6 @@ npm run sn -- resume --mode live --target date-fns --issue AaKCM8NXoyo25p_6uYWJ 
 npm run sn -- reconcile --mode live --target date-fns --case <case-id>
 ```
 
-`--issue` is repeatable and overrides `dateFns.issueKeys`; omit both for the backlog. Resume with the same filter and pinned inputs. After a shift seals with a bound PR, repeat `reconcile` to check CI, SonarCloud, and eventually the exact merge on main. The sealed report is never rewritten.
+`--issue` is repeatable and overrides `dateFns.issueKeys`; omit both for the backlog. Set optional `excludeIssueKeys` in the config to omit findings even when explicitly selected. New shifts record configured exclusions and skip issues with published, merged, or unreconciled publication records in the same target repository and state directory. Resume with the same filter and pinned inputs. After a shift seals with a bound PR, repeat `reconcile` to check CI, SonarCloud, and eventually the exact merge on main. The sealed report is never rewritten.
 
 Exit codes: `0` success, `2` usage, `3` prerequisites or authority, `4` state conflict, `5` evidence or policy failure, `130` interruption.

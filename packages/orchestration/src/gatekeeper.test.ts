@@ -31,6 +31,14 @@ it('does not publish a digest-shaped candidate without trusted controller author
   expect([f.state.pushes, f.state.creates, f.state.publications]).toEqual([0, 0, 0]);
 });
 
+it('fences a different case for the same repository and issue before branch or PR creation', async () => {
+  const f = setup();
+  await f.publish();
+  await expect(f.gatekeeper.publish({ ...h1Candidate, caseId: 'another-shift-case' }, 'Local fixture', review))
+    .resolves.toMatchObject({ disposition: 'HOLD', reason: 'ISSUE_PUBLICATION_CONFLICT' });
+  expect([f.state.pushes, f.state.creates]).toEqual([1, 1]);
+});
+
 it('C07 backs off on rate limits and holds on denied permissions or required CI approval', async () => {
   const f = setup();
   await f.publish();

@@ -11,14 +11,21 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { runCli } from './index.js';
 import { findRun, openState, schemaVersion, statePath } from './state.js';
 
+let scratch: string;
 let root: string;
 const cwd = process.cwd();
-beforeEach(async () => { root = await mkdtemp(join(tmpdir(), 'safety-net-cli-')); });
-afterEach(async () => { await rm(root, { recursive: true, force: true }); });
+beforeEach(async () => {
+  scratch = await mkdtemp(join(tmpdir(), 'safety-net-cli-'));
+  root = join(scratch, 'state');
+  await mkdir(root);
+  await writeFile(join(scratch, 'defaults.json'), JSON.stringify({ schemaVersion: 1 }));
+});
+afterEach(async () => { await rm(scratch, { recursive: true, force: true }); });
 const exec = promisify(execFile);
 async function cli(...args: string[]) {
   let output = '';
-  const code = await runCli([...args, '--json'], { cwd, env: { SAFETY_NET_STATE_DIR: root }, write: text => { output += text; } });
+  const config = args.includes('--config') ? [] : ['--config', join(scratch, 'defaults.json')];
+  const code = await runCli([...args, ...config, '--json'], { cwd, env: { SAFETY_NET_STATE_DIR: root }, write: text => { output += text; } });
   return { code, data: JSON.parse(output) };
 }
 
