@@ -7,8 +7,9 @@ import { canonicalSerialize, sha256Hex } from '../../challenger/src/plan.js';
 import { DEFAULT_WORKER_TIMEOUT_MS, runScopedSourceEdit, validWorkerTimeout, type WorkerDriver } from '../../workers/src/index.js';
 import { NetBuildersStore, type ScopedPermission } from './net-builders-store.js';
 import { challengeProbes, historyProbesMatch, proverKey, repairKey, type AcceptedRepair, type ChallengeInputs, type ProverArtifact } from './publication-evidence.js';
-import { engineeringGate, mapCandidateFault, mappedFaultPassed, type EngineeringEvidence, type FaultMapping,
+import { engineeringGate, runMappedFaultCheck, type EngineeringEvidence, type FaultMapping,
   type FaultObservation } from './repair-gates.js';
+import { sourceSpanContext } from './writer-context.js';
 
 export type CandidateSnapshot = Readonly<{ source: string; digest: string; files: Readonly<Record<string, string>>;
   environment: string; acceptedAtMs: number; testTree: string }>;
@@ -137,13 +138,14 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
         ctrl.revoke(permit.permissionId, now()); return null;
       }
       const prompt = JSON.stringify({ action: 'You MUST edit the target source file before replying. ' +
-        'Step 1: call read_slice on file. Step 2: call apply_patch with ' +
+        'Inspect the numbered sourceContext around targetSpan; if needed, call read_slice on file with sourceSlice. Then call apply_patch with ' +
         '{"operations":[{"kind":"search_replace","path":"<file>",' +
-        '"search":"<exact existing lines inside the authorized function body or authorizedPrivateHelper>",' +
+        '"search":"<exact existing lines inside the authorized region>",' +
         '"replace":"<refactored lines preserving exact behavior under contract>","expected_sha256":null}]}. ' +
-        'Change only the authorized function body (or authorizedPrivateHelper if listed); preserve locked tests and public API. ' +
+        'Change only the authorized region (a function body or private initializer, plus authorizedPrivateHelper if listed); preserve locked tests and public API. ' +
         'Step 3: only after apply_patch succeeds, reply "Done."',
         file: permit.approvedFile, symbol: permit.approvedSymbol, contract: options.publicContract,
+        ...sourceSpanContext(options.files[permit.approvedFile]!, permit.approvedSpan),
         ...(permit.privateHelper ? { authorizedPrivateHelper: permit.privateHelper } : {}),
         ...(attempt === 2 ? { feedback: { category: 'BEHAVIOR_DIFFERENCE', contract: options.publicContract } } : {}) });
       const startedAtMs = now();
@@ -226,17 +228,18 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
       stop(record, 'MAPPED_FAULT_MISSING', permit.permissionId); return;
     }
     const mapped: AcceptedRepair['mapped'] = [];
+    const prover = privateStore.read<ProverArtifact>(proverKey(permit.caseId, permit.caseRevision, permit.certificateDigest), 'prover');
+    const decisionId = prover?.candidate.scope.decisionId;
     for (const id of permit.requiredFaultIds) {
       const matches = options.mappedFaults.filter(fault => fault.originalFaultId === id);
       const fault = matches.length === 1 ? matches[0] : undefined;
-      const mutated = fault && mapCandidateFault(snapshot.source, permit.approvedSymbol, permit.privateHelper, fault);
-      const observation = fault && mutated && tests.includes(fault.testId) ? await options.mapped(snapshot, mutated, fault) : undefined;
-      if (!fault || !mutated || !observation || !mappedFaultPassed(observation, fault,
-        { environment: permit.environmentDigest, testTree: permit.testTreeDigest, tests,
-          restored: snapshot.digest, mutated: sourceDigest(mutated) })) {
-        stop(record, 'MAPPED_FAULT_DENIED', permit.permissionId); return;
-      }
-      mapped.push({ fault, observation });
+      if (!fault) { stop(record, 'MAPPED_FAULT_DENIED', permit.permissionId); return; }
+      const check = await runMappedFaultCheck({ source: snapshot.source, symbol: permit.approvedSymbol, helper: permit.privateHelper,
+        scope: { original: options.files[permit.approvedFile]!, span: permit.approvedSpan, ...(decisionId === undefined ? {} : { decisionId }) },
+        fault, tests, environment: permit.environmentDigest, testTree: permit.testTreeDigest,
+        execute: (mutated, mapping) => options.mapped(snapshot, mutated, mapping) });
+      if ('reason' in check) { stop(record, check.reason, permit.permissionId); return; }
+      mapped.push({ fault, observation: check.observation });
       entry.mappedFaultsDetected++;
     }
     const verifiedAtMs = now();

@@ -23,7 +23,9 @@ export function observeFailure(observation: Awaited<ReturnType<typeof runVitest>
   // Only the lean string-valued contract is supported. Unexpected assertion types/messages are not evidence.
   const line = failure.failureMessages[0]!.split('\n', 1)[0];
   // Vitest 1 reports Error.message; Vitest 5 prefixes the error name and includes a stack.
-  const match = /^(?:AssertionError: )?expected '([^'\r\n]*)' to be '([^'\r\n]*)' \/\/ Object\.is equality$/u.exec(line ?? '');
+  const toBe = /^(?:AssertionError: )?expected '([^'\r\n]*)' to be '([^'\r\n]*)' \/\/ Object\.is equality$/u;
+  const toEqual = /^(?:AssertionError: )?expected '([^'\r\n]*)' to deeply equal '([^'\r\n]*)'$/u;
+  const match = toBe.exec(line ?? '') ?? toEqual.exec(line ?? '');
   if (!match || match[1] !== fault.actual || match[2] !== fault.expected) return undefined;
   return { testId: failure.id, assertionId: fault.assertionId, expected: match[2], actual: match[1] };
 }
@@ -95,13 +97,30 @@ export function exposedArguments(original: string, edited: string, symbol: strin
   const inputs: unknown[][] = [];
   function visit(node: ts.Node) {
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && names.has(node.expression.text)) {
-      inputs.push(node.arguments.map(literalValue));
+      const values = node.arguments.map(literalValue);
+      inputs.push(values);
+      const epochArgs = node.arguments.map((arg, index) => epochAlias(arg, values[index]));
+      // Keep both representations for Challenger exclusions; do not normalize date strings, nested values or clipped times.
+      if (epochArgs.some((arg, index) => !Object.is(arg, values[index]))) inputs.push(epochArgs);
     }
     ts.forEachChild(node, visit);
   }
   after.statements.slice(before.statements.length).forEach(visit);
   if (!inputs.length) throw new Error('DATE_FNS_PUBLIC_INPUTS_MISSING');
   return inputs;
+}
+
+function epochAlias(expr: ts.Expression, value: unknown): unknown {
+  if (ts.isParenthesizedExpression(expr)) return epochAlias(expr.expression, value);
+  if (value instanceof Date && ts.isNewExpression(expr) && expr.arguments?.length === 1) {
+    const numeric = (argument: ts.Expression): boolean => ts.isParenthesizedExpression(argument) ? numeric(argument.expression) :
+      ts.isNumericLiteral(argument) || (ts.isPrefixUnaryExpression(argument) && argument.operator === ts.SyntaxKind.MinusToken &&
+        ts.isNumericLiteral(argument.operand));
+    const argument = expr.arguments[0]!;
+    const epoch = numeric(argument) ? literalValue(argument) : undefined;
+    if (typeof epoch === 'number' && Number.isSafeInteger(epoch) && Object.is(epoch, value.getTime())) return epoch;
+  }
+  return value;
 }
 
 function literalValue(expr: ts.Expression): unknown {

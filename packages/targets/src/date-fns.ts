@@ -124,15 +124,17 @@ test('controller public witness', () => expect(subject(...${JSON.stringify(args)
     async verify(candidate, gap, tests, added) {
       assertCandidate(candidate);
       const exposedInputs = exposedArguments(oldTest, tests, candidate.symbol);
+      const exposed = new Set(exposedInputs.map(canonicalSerialize));
+      const calibrated = gap.faults.map(({ fault, witness }) => {
+        const control = controls.find(item => item.issueKey === candidate.issueKey && item.mapping.originalFaultId === fault.fingerprint);
+        if (!control || !witness || !added.includes(control.mapping.testId) || !hasNamedControlTest(oldTest, tests, control.mapping.testId) ||
+            !exposed.has(canonicalSerialize(control.args))) throw new Error('DATE_FNS_PROOF_INPUT_MISMATCH');
+        return { fault, witness, mapping: control.mapping };
+      });
       const additive = [(await scoped(source, tests)).run, (await scoped(source, tests)).run];
       const report = await stryker(tests);
       const faults = [];
-      for (const frozen of gap.faults) {
-        const { fault, witness } = frozen;
-        const control = controls.find(item => item.issueKey === candidate.issueKey && item.mapping.originalFaultId === fault.fingerprint);
-        if (!control || !witness || !added.includes(control.mapping.testId) || !hasNamedControlTest(oldTest, tests, control.mapping.testId) ||
-            !exposedInputs.some(input => canonicalSerialize(input) === canonicalSerialize(control.args))) throw new Error('DATE_FNS_PROOF_INPUT_MISMATCH');
-        const { mapping } = control;
+      for (const { fault, witness, mapping } of calibrated) {
         const after = report.faults.get(fault.fingerprint);
         if (after?.status !== 'Killed') throw new Error('DATE_FNS_MUTATION_NOT_KILLED');
         const mutated = applyReportedFault(source, fault);

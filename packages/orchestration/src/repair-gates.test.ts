@@ -1,5 +1,5 @@
-import { expect, it } from 'vitest';
-import { engineeringGate, mapCandidateFault, type EngineeringEvidence, type FaultMapping } from './repair-gates.js';
+import { expect, it, vi } from 'vitest';
+import { engineeringGate, mapCandidateFault, runMappedFaultCheck, type EngineeringEvidence, type FaultMapping } from './repair-gates.js';
 
 const context = { candidateDigest: 'B', environment: 'env', testTree: 'A', tests: ['one'], sourcePath: 'source.ts', afterMs: 10, now: 20 };
 const good = { candidateDigest: 'B', environment: 'env', startedAtMs: 11, passed: true };
@@ -80,6 +80,34 @@ export function parseISO(input: string) { return splitDateString(input); }`;
 it('M5.5: maps a regex literal in a private const referenced directly by the export', () => {
   expect(mapCandidateFault(format, 'format', undefined, regexFault(formatRegex, formatReplacement)))
     .toBe(format.replace(formatRegex, formatReplacement));
+});
+
+const quoted = "/P+p+|P+|p+|''|'(''|[^'])+('|$)|./g";
+const narrowed = quoted.replace(")+('|$)", ")('|$)");
+const quotedSource = format.replace(formatRegex, quoted);
+const quotedRepair = quotedSource.replace('P+p+|P+|p+', 'P+(?:p+)?|p+');
+const regexScope = { original: quotedSource, span: { start: quotedSource.indexOf(quoted), end: quotedSource.indexOf(quoted) + quoted.length },
+  decisionId: 'longFormattingTokensRegExp' };
+
+it('rebases the frozen quoted-token mutation onto the authorized repaired initializer only', () => {
+  expect(mapCandidateFault(quotedRepair, 'format', undefined, regexFault(quoted, narrowed), regexScope))
+    .toBe(quotedRepair.replace(")+('|$)", ")('|$)"));
+});
+
+it.each([
+  ['wrong decision', quotedRepair, 'missing'],
+  ['missing explicit decision', quotedRepair, undefined],
+  ['renamed initializer', quotedRepair.replaceAll('longFormattingTokensRegExp', 'other'), regexScope.decisionId],
+  ['nonliteral initializer', quotedRepair.replace(/= (.*);/, '= new RegExp(String($1));'), regexScope.decisionId],
+  ['unmappable clause', quotedRepair.replace("(''|[^'])+", '[A-Z]+'), regexScope.decisionId],
+])('fails closed for %s rather than falling back to another regex', async (_case, source, decisionId) => {
+  const fault = regexFault(quoted, narrowed);
+  const execute = vi.fn();
+  const result = await runMappedFaultCheck({ source, symbol: 'format', helper: undefined, fault, execute,
+    scope: { original: regexScope.original, span: regexScope.span, ...(decisionId === undefined ? {} : { decisionId }) },
+    environment: context.environment, testTree: context.testTree, tests: [fault.testId] });
+  expect(result).toEqual({ reason: 'MAPPED_FAULT_DENIED' });
+  expect(execute).not.toHaveBeenCalled();
 });
 
 it('maps an inlined regex in the export, but still rejects two reachable matches', () => {

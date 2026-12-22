@@ -177,6 +177,9 @@ it('Net Builder requires a read then a tail-only patch and exposes only public f
   const root = await mkdtemp(join(tmpdir(), 'local-fixture-net-builder-prompt-'));
   try {
     const { options } = await fixture(join(root, 'controller.db'));
+    const original = options.files[testPath]!;
+    const oldTests = `${original}${Array.from({ length: 40 }, (_, i) => `// tail filler ${i + 1}\n`).join('')}`;
+    const count = oldTests.trimEnd().split('\n').length;
     const message = 'UNTRUSTED_INVENTORY_SENTINEL';
     const privateInput = 'SEALED_INPUT_SENTINEL';
     const seed = 798121;
@@ -184,9 +187,18 @@ it('Net Builder requires a read then a tail-only patch and exposes only public f
       caseId: options.caseId, revision: options.revision, historyDigest: history.digest, generatorVersion: 'local-fixture/string',
       comparatorVersion: '1', seed, exhaustiveDomain: [privateInput],
     }));
-    const worker = vi.fn(options.worker);
-    const result = await runNetBuilders({ ...options, finding: { ...options.finding, message }, challenge, worker });
-    expect(result.state, result.reason).toBe('PROTECTED');
+    const worker = vi.fn<NetBuildersOptions['worker']>(async ({ root }) => {
+      expect(await readFile(join(root, testPath), 'utf8')).toBe(oldTests);
+      throw new Error('BUDGET_EXHAUSTED');
+    });
+    const result = await runNetBuilders({ ...options, files: { ...options.files, [testPath]: oldTests }, finding: { ...options.finding, message },
+      freeze: async candidate => {
+        const gap = await options.freeze(candidate);
+        const rebind = <T extends SuiteRun>(run: T): T => ({ ...run, testTree: digestText(oldTests) });
+        return { baseline: gap.baseline.map(rebind), faults: gap.faults.map(fault => ({ ...fault,
+          originalRuns: fault.originalRuns.map(rebind), witness: { ...witness, input: '[5]' }, publicTest: { name: edge, callStyle: 'spread' } })) };
+      }, challenge, worker });
+    expect(result).toMatchObject({ state: 'HELD', reason: 'BUDGET_EXHAUSTED' });
     expect(worker).toHaveBeenCalledTimes(1);
     const { prompt } = worker.mock.calls[0]![0];
     const plan = await challenge.mock.results[0]!.value;
@@ -194,16 +206,56 @@ it('Net Builder requires a read then a tail-only patch and exposes only public f
     for (const secret of [message, privateInput, String(seed), plan.planDigest, plan.selectionDigest, ...plan.privateHashes]) {
       expect(prompt).not.toContain(secret);
     }
-    const patchArgs = JSON.stringify({ operations: [{ kind: 'search_replace', path: '<file>', search: '<exact last lines of file>',
-      replace: '<exact last lines of file>\n<new Vitest it(...) test asserting expect(symbol(input)).toBe(expected) for each entry in examples>',
-      expected_sha256: null }] });
-    expect(JSON.parse(prompt)).toEqual({
-      action: `You MUST edit the target test file before replying. Step 1: call read_slice on file. Step 2: call apply_patch with ${patchArgs}. ` +
-        'Preserve every original byte verbatim. Do not use write_file, touch any other file, or call shell tools. ' +
-        'Step 3: only after apply_patch succeeds, reply "Done."',
-      file: testPath, examples: [{ input: '5', expected: 'long' }], contract: contractId, decision: decisionId,
-      symbol: 'distanceLabel', sourceHash: options.finding.sourceHash,
+    expect(JSON.parse(prompt)).toMatchObject({
+      file: testPath, lineCount: count, tailSlice: { start_line: count - 20, end_line: count },
+      tailAnchor: Array.from({ length: 15 }, (_, i) => ({ line: count - 14 + i, text: `// tail filler ${i + 26}` })),
+      action: expect.stringMatching(/apply_patch.*strictly after.*exact testId.*exact calibrated args.*\.toBe\(/u),
+      examples: [{ input: '[5]', expected: 'long', test: { testId: edge, callStyle: 'spread' } }],
+      contract: contractId, decision: decisionId, symbol: 'distanceLabel', sourceHash: options.finding.sourceHash,
     });
+  } finally { await rm(root, { recursive: true, force: true }); }
+}, 60_000);
+
+it.each([
+  ['EMPTY_DIFF', 'recover'], ['MALFORMED_WORKER_RESULT', 'recover'], ['TESTS_REJECTED', 'recover'],
+  ['DATE_FNS_PROOF_INPUT_MISMATCH', 'recover'], ['DATE_FNS_PROOF_INPUT_MISMATCH', 'reject'],
+  ['EMPTY_DIFF', 'deadline'], ['EMPTY_DIFF', 'budget'],
+])('bounds and journals a retry after %s (%s)', async (reason, outcome) => {
+  const root = await mkdtemp(join(tmpdir(), 'local-fixture-net-retry-'));
+  try {
+    const { options } = await fixture(join(root, 'controller.db'));
+    const privateInput = 'PRIVATE_RETRY_SENTINEL';
+    let clock = options.now!();
+    const worker = vi.fn<NetBuildersOptions['worker']>(async (invocation, attempt) => {
+      expect(await readFile(join(invocation.root, testPath), 'utf8')).toBe(options.files[testPath]);
+      if (attempt === 1) {
+        if (outcome === 'deadline') clock = options.deadline;
+        else clock += 12_000;
+        if (reason === 'EMPTY_DIFF') return success;
+        if (reason === 'MALFORMED_WORKER_RESULT') return { code: 0, stdout: privateInput };
+        if (reason === 'TESTS_REJECTED') throw new Error(reason, { cause: privateInput });
+      }
+      if (outcome === 'budget') throw new Error('BUDGET_EXHAUSTED');
+      return options.worker(invocation, attempt);
+    });
+    let proofCalls = 0;
+    const input = { ...options, worker, now: () => clock, verify: async (...args: Parameters<NetBuildersOptions['verify']>) => {
+      if (reason === 'DATE_FNS_PROOF_INPUT_MISMATCH' && (++proofCalls === 1 || outcome === 'reject')) throw new Error(reason, { cause: privateInput });
+      return options.verify(...args);
+    } };
+    const result = await runNetBuilders(input);
+    if (outcome === 'recover') expect(result.state, result.reason).toBe('PROTECTED');
+    else expect(result).toMatchObject({ state: 'HELD', reason: outcome === 'deadline' ? 'DEADLINE_EXPIRED' :
+      outcome === 'budget' ? 'BUDGET_EXHAUSTED' : reason });
+    expect((await runNetBuilders(input)).testReceiptKey).toBe(result.testReceiptKey);
+    expect(worker.mock.calls.map(([, attempt]) => attempt)).toEqual(outcome === 'deadline' ? [1] : [1, 2]);
+    const retry = worker.mock.calls[1]?.[0];
+    if (retry) {
+      expect(retry.timeoutMs).toBe(108_000);
+      expect(JSON.parse(retry.prompt).feedback).toEqual({ code: reason });
+      expect(retry.prompt).not.toContain(privateInput);
+    }
+    if (outcome !== 'recover') expect(result.permission).toBeUndefined();
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 60_000);
 

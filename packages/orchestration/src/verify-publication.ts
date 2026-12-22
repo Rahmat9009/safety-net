@@ -97,7 +97,9 @@ export async function verifyPublication(input: { caseId: string; revision: strin
     tests, sourcePath: p.approvedFile, afterMs: accepted.acceptedAtMs, now: accepted.verifiedAtMs }), 'ENGINEERING_UNVERIFIED');
   requireEvidence(same(accepted.mapped.map(({ fault }) => fault.originalFaultId), p.requiredFaultIds) &&
     accepted.mapped.every(({ fault, observation }) => {
-      const mutation = mapCandidateFault(candidate, p.approvedSymbol, p.privateHelper, fault);
+      const mutation = mapCandidateFault(candidate, p.approvedSymbol, p.privateHelper, fault, {
+        original: accepted.files[p.approvedFile]!, span: p.approvedSpan, decisionId: prover.candidate.scope.decisionId,
+      });
       return mutation && tests.includes(fault.testId) && mappedFaultPassed(observation, fault, { environment: p.environmentDigest,
         testTree: p.testTreeDigest, tests, restored: candidateDigest, mutated: sourceDigest(mutation) });
     }), 'MAPPED_FAULT_UNVERIFIED');

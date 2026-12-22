@@ -157,14 +157,14 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
     progress.selected = selected;
   }
 
-  function receiveNetEvidence({ state, sender, receiver, requestedAction, artifactDigests }: NetBuildersHandoff): Handoff {
+  function receiveNetEvidence({ state, sender, receiver, requestedAction, artifactDigests, testAttempt }: NetBuildersHandoff): Handoff {
     if (sender === 'Scout') {
       const envelope = receipts().find(receipt => receipt.envelope.jobKey === job('REVIEW_HISTORY'))?.envelope;
       if (!envelope || !artifactDigests.every(digest => envelope.artifactDigests.includes(digest))) throw new Error('UNKNOWN_ARTIFACT');
       return envelope;
     }
     // Intake validates references against the ledger; it never registers artifacts from the proposed handoff.
-    return handoff(state, sender, receiver, requestedAction, artifactDigests);
+    return handoff(state, sender, receiver, requestedAction, artifactDigests, testAttempt ? `${requestedAction}:2` : requestedAction);
   }
 
   async function buildNet(progress: CaseProgress) {
@@ -179,7 +179,7 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
       freeze: candidate => compute(() => freeze(candidate)), verify: (...args) => compute(() => verify(...args)),
       ...(workerTimeoutMs === undefined ? {} : { workerTimeoutMs }),
       finding: selected, scope: selected.scope, environment: environmentDigest(debtSurgeons.environment),
-      ...(target ? { publicationTarget: { repo: target.repo, project: target.project } } : {}), worker: writer('Net Builder', 1),
+      ...(target ? { publicationTarget: { repo: target.repo, project: target.project } } : {}), worker: (invocation, attempt) => writer('Net Builder', attempt)(invocation),
       coordination: { key: binding, recordArtifact: register, handoff: receiveNetEvidence },
       challenge: async (candidate, observedHistory) => {
         const plan = await decide<OmegaChallengerPlanResult>(planStep, () => runOmegaChallengerPlan({ ...model(planStep), allowedGenerators,
