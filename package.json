@@ -13,6 +13,10 @@
   ],
   "scripts": {
     "omega": "omega",
+    "sn": "tsx apps/cli/src/main.ts",
+    "build": "tsc -b tsconfig.build.json --clean && tsc -b tsconfig.build.json",
+    "test:recovery": "vitest run apps/cli apps/server packages/mutation/src/batch-recovery.test.ts packages/reports/src/reports.test.ts packages/orchestration/src/shift-queue.test.ts packages/orchestration/src/durable-tool-journal.test.ts packages/orchestration/src/gatekeeper-recovery.test.ts packages/challenger/src/challenge-recovery.test.ts",
+    "verify:local": "npm run typecheck && npm run lint && npm run build && TIRION_BIN=/nonexistent/tirion npm test",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run",
