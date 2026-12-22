@@ -10,7 +10,7 @@ import { BudgetExhaustedError, type ModelBudgetStore } from './budget-store.js';
 import { DurableToolJournal, type DurableStepRecord } from './durable-tool-journal.js';
 import { safeTirionPath, tirionTreeDigest } from './tirion-workspace-digest.js';
 
-export { createBudgetedOllamaProxy, type BudgetedOllamaProxyOptions, type OllamaProxyStats } from './budgeted-ollama-proxy.js';
+export { createBudgetedOllamaProxy, ollamaOrigin, type BudgetedOllamaProxyOptions, type OllamaProxyStats } from './budgeted-ollama-proxy.js';
 
 type WriterRole = 'Net Builder' | 'Fixer';
 type LoopbackOptions = Omit<TirionLoopbackOptions, 'stateDir'> & { ollamaUrl?: string; stateDir?: string };

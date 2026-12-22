@@ -186,7 +186,7 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
           symbol: candidate.symbol, rule: candidate.rule, publicContract: debtSurgeons.publicContract,
           historySummary: `${observedHistory.status}; ${observedHistory.publicExamples?.length ?? 0} supported public examples.` }), planHold);
         if (plan.status === 'HOLD') return undefined;
-        return challenge(candidate, observedHistory, [...plan.decision.selectedGenerators]);
+        return challenge(candidate, observedHistory, [...plan.decision.selectedGenerators], caseId);
       },
     });
     const decision = await activities.getRecord(job(planStep));

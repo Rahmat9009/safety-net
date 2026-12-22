@@ -23,7 +23,7 @@ const protection = z.object({ required_status_checks: z.object({ strict: z.boole
 });
 
 interface GitHubConfig {
-  repo: string; allowlist: readonly string[]; upstream: readonly string[]; token: string;
+  repo: string; allowlist: readonly string[]; upstream: readonly string[]; token: string | (() => Promise<string>);
   fetch?: typeof fetch; now?: () => number; push?: BranchPublisher;
 }
 
@@ -42,7 +42,7 @@ export class GitHubClient implements GitHubPort {
   private readonly api: JsonApi;
   private readonly path: string;
   private readonly transport: typeof fetch;
-  readonly #token: string;
+  readonly #token: string | (() => Promise<string>);
   private readonly push: BranchPublisher | undefined;
 
   constructor(config: GitHubConfig) {
@@ -184,9 +184,10 @@ export class GitHubClient implements GitHubPort {
     const candidate = artifacts[0];
     if (artifacts.length !== 1 || candidate?.name !== name) throw new RemoteError('INVALID_RESPONSE');
     if (candidate.expired || !candidate.digest) return undefined;
+    const token = typeof this.#token === 'string' ? this.#token : await this.#token();
     const signal = AbortSignal.timeout(30_000);
     const redirect = await this.transport(`${GITHUB}${this.path}/actions/artifacts/${candidate.id}/zip`, { redirect: 'manual', signal,
-      headers: { ...headers, Authorization: `Bearer ${this.#token}` } }).catch(() => { throw new RemoteError('TRANSIENT'); });
+      headers: { ...headers, Authorization: `Bearer ${token}` } }).catch(() => { throw new RemoteError('TRANSIENT'); });
     if (redirect.status !== 302) throw new RemoteError('INVALID_RESPONSE');
     const location = approvedArtifactLocation(redirect.headers.get('location'));
     const response = await this.transport(location, { redirect: 'manual', signal }).catch(() => { throw new RemoteError('TRANSIENT'); });
