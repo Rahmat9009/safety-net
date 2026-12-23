@@ -8,7 +8,7 @@ TypeScript strict mode, Node.js 22.18+, npm workspaces, Omega, SQLite, Vitest, S
 
 ## Architecture & Governance
 1. Tirion authors all project code changes. Omega owns orchestration, durable execution, handoffs and recovery.
-2. Eight agents: Scout, Historian, Net Builder, Prover, Fixer, Challenger, Gatekeeper and Reporter.
+2. Eight default agents: Scout, Historian, Net Builder, Prover, Fixer, Challenger, Gatekeeper and Reporter. Investigator is the opt-in ninth, on Night Desk: read-only, with deterministic fallback and no authority to edit, retry, override gates, publish or merge.
 3. For target repairs, prove a relevant surviving mutation is killed by the new test before permitting a source fix. Lock the proven tests.
 4. Require independent behavioral verification, CI and SonarQube quality gates on the correct revision before merge. Never weaken checks.
 5. Persist checkpoints, use idempotent operations, prevent duplicate PRs and preserve timestamped evidence.
@@ -18,3 +18,4 @@ TypeScript strict mode, Node.js 22.18+, npm workspaces, Omega, SQLite, Vitest, S
 9. Never fabricate test results, logs, benchmarks or successful integrations.
 10. Follow BUILD_SPEC.md when available. Inspect existing work before continuing and preserve unrelated changes.
 11. Keep AGENTS.md under 500 words (this limit does not apply to BUILD_SPEC.md). Do not invent commands, implemented features or dependencies that have not been verified.
+12. What Unlocked the Fix? replays the production permission predicate without issuing a permit. Recovery Timeline and the 19-stage Mutation Proof Lab project only public receipts through Phase 2 dashboard contracts. Do not infer successes or savings or imply the React UI or a live run is complete.

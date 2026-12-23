@@ -5,7 +5,7 @@ import { canonicalSerialize, environmentDigest, PrivateChallengeStore, sealedDig
 import { BudgetExhaustedError, type ModelBudgetStore } from './budget-store.js';
 import { runCaseComputeExclusive } from './case-compute-lane.js';
 import type { CaseCommitIntent, CaseControllerOptions, CaseOutcomeReport } from './case-controller.js';
-import { publicChallenge, publicFaultEvidence, publicHistory, publicReview } from './case-evidence.js';
+import { publicChallenge, publicFaultEvidence, publicHistory, publicPermissionEvidence, publicReview } from './case-evidence.js';
 import { runDebtSurgeons } from './debt-surgeons.js';
 import type { DurableToolJournal, HandoffLedgerStore } from './durable-tool-journal.js';
 import type { Handoff } from './handoff.js';
@@ -18,6 +18,7 @@ import { getRoleDigest, ROLE_INSTRUCTION_DIGESTS, ROLE_POLICY_VERSION } from './
 import { digestText, rankInventory, type Candidate } from './scout.js';
 import { createControllerTirionDriver } from './tirion-controller-adapter.js';
 import { verifyPermission } from './verify-publication.js';
+import { captureInvestigatorReport } from './investigator-report.js';
 
 type RoleResults = Pick<CaseOutcomeReport, 'scoutDecision' | 'challengerPlan' | 'challengerReview' | 'netBuilders' | 'debtSurgeons' | 'publication' | 'publicEvidence'>;
 export type CaseProgress = RoleResults & { state: CaseState; reason: string; selected?: Candidate;
@@ -167,6 +168,8 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
       if (!envelope || !artifactDigests.every(digest => envelope.artifactDigests.includes(digest))) throw new Error('UNKNOWN_ARTIFACT');
       return envelope;
     }
+    // Net Builders cannot route work to the Night Desk. Only Reporter authorizes an investigation.
+    if (receiver === 'Investigator') throw new Error('HANDOFF_ROUTE_DENIED');
     // Intake validates references against the ledger; it never registers artifacts from the proposed handoff.
     return handoff(state, sender, receiver, requestedAction, artifactDigests, testAttempt ? `${requestedAction}:2` : requestedAction);
   }
@@ -207,7 +210,8 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
         if (stored && sealedDigest(stored) === permission.publicationProverDigest) prover = stored;
       } finally { artifacts.close(); }
     }
-    progress.publicEvidence = { ...progress.publicEvidence, ...(net.history ? { history: publicHistory(net.history) } : {}),
+    progress.publicEvidence = { ...progress.publicEvidence, ...publicPermissionEvidence(net.permissionDecisionSnapshot),
+      ...(net.history ? { history: publicHistory(net.history) } : {}),
       ...(net.gap ? publicFaultEvidence(net.gap.faults, net.transitions.includes('GAP_CONFIRMED'), prover) : {}) };
     progress.netBuilders = { state: net.state, transitions: net.transitions, ...(net.reason ? { reason: net.reason } : {}),
       ...(net.permission ? { certificateDigest: net.permission.certificateDigest } : {}) };
@@ -363,15 +367,18 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
     setState(progress, published.state, published.reason);
   }
 
-  function reporter(progress: CaseProgress) {
+  async function reporter(progress: CaseProgress) {
     const { state, reason, scoutDecision, challengerPlan, challengerReview, netBuilders, debtSurgeons, publication } = progress;
     if (publication?.disposition !== 'BACKOFF') {
       const outcome = register('Reporter', 'case-outcome', sealedDigest([identity, generation, state, reason]));
       handoff(state, reportSender(progress), 'Reporter', 'RECORD_OUTCOME', [outcome], `report:${generation}`, true);
     }
+    const diagnosis = publication?.disposition !== 'BACKOFF' && options.investigator
+      ? await captureInvestigatorReport(ledger, { ...identity, ...progress }, options.investigator, now(), deadline)
+      : {};
     const report: CaseOutcomeReport = { schemaVersion: 1, ...identity, executionMode, finalState: state, reason,
       rolePolicyVersion: ROLE_POLICY_VERSION, roleDigests: ROLE_INSTRUCTION_DIGESTS, handoffs: receipts(), budgetSnapshot: snapshot(),
-      publicEvidence: { ...progress.publicEvidence, tirionSessions: budget.caseSessions(shiftId, caseId) },
+      publicEvidence: { ...progress.publicEvidence, ...diagnosis, tirionSessions: budget.caseSessions(shiftId, caseId) },
       ...(scoutDecision ? { scoutDecision } : {}), ...(challengerPlan ? { challengerPlan } : {}),
       ...(challengerReview ? { challengerReview } : {}), ...(netBuilders ? { netBuilders } : {}),
       ...(debtSurgeons ? { debtSurgeons } : {}), ...(publication ? { publication } : {}),

@@ -11,6 +11,7 @@ import type { PublicCaseReceipt } from './case-evidence.js';
 import type { DebtSurgeonsOptions, RepairResult } from './debt-surgeons.js';
 import { DurableToolJournal, HandoffLedgerStore, resolveWorkflowToolJournal, type RecordedHandoff } from './durable-tool-journal.js';
 import type { NetBuildersOptions } from './net-builders.js';
+import type { InvestigatorReportMode } from './investigator-report.js';
 import type { OmegaChallengerPlanResult, OmegaChallengerVerdict, OmegaScoutResult } from './omega-model-roles.js';
 import type { PublicationControllerOptions, PublicationRequest, PublicationResult } from './publication-controller.js';
 import { ROLE_POLICY_VERSION } from './role-instructions.js';
@@ -55,6 +56,8 @@ export interface CaseControllerOptions {
   /** Live writers use the supervised controller adapter and distinct ephemeral sessions. Drivers are fixture-only. */
   writers: { stateDir: string; netBuilder: WriterOptions; fixer: WriterOptions };
   publication?: CasePublication;
+  /** Optional read-only Night Desk capture. The repair workflow never dispatches an Investigator model. */
+  investigator?: InvestigatorReportMode;
 }
 
 export interface CaseOutcomeReport {
@@ -111,6 +114,7 @@ function bind(options: CaseControllerOptions) {
     publicContract, callStyle ?? null, entryPath ?? null, historyProbes, requiredHistory, publicProbes, mappedFaults,
     shrinkVersion, batchTimeoutMs, publication ? [publication.request, publication.controller.policy] : null,
     ...(publication?.buildCommits ? ['dynamic-commits/v1'] : []),
+    ...(options.investigator ? [['night-desk/v1', options.investigator]] : []),
     ...(netBuilders.challengeBinding === undefined ? [] : [['challenge-binding', netBuilders.challengeBinding]]),
     ...(netBuilders.workerTimeoutMs === undefined && debtSurgeons.workerTimeoutMs === undefined ? [] :
       [[netBuilders.workerTimeoutMs ?? null, debtSurgeons.workerTimeoutMs ?? null]])]);

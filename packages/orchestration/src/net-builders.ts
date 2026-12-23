@@ -8,6 +8,9 @@ import { classifyMutantForIssue, evaluateProof, type MandatoryFault, type Prover
 import { DEFAULT_WORKER_TIMEOUT_MS, runScopedTestEdit, validateCollectedTests, validWorkerTimeout, type WorkerDriver } from '../../workers/src/index.js';
 import { artifactDigestSchema, validateHandoff, type Handoff } from './handoff.js';
 import { NetBuildersStore, type ScopedPermission } from './net-builders-store.js';
+import { publicPermissionEvidence } from './case-evidence.js';
+import { capturePermissionDecision, evaluatePermissionIssuance, evaluatePermissionPrerequisites, permissionPolicyVersion as policyVersion,
+  type PermissionDecisionSnapshot } from './permission-counterfactual.js';
 import { proverKey, type ProverArtifact } from './publication-evidence.js';
 import { digestText, rankInventory, type Candidate, type Finding, type TargetScope } from './scout.js';
 import { numberedLines, sourceLines } from './writer-context.js';
@@ -73,11 +76,11 @@ interface Checkpoint {
   edit?: Awaited<ReturnType<typeof runScopedTestEdit>>;
   testReceiptKey?: string;
   permission?: ScopedPermission;
+  permissionDecisionSnapshot?: PermissionDecisionSnapshot;
   reason?: string;
 }
 
 const digest = (value: unknown) => digestText(canonicalSerialize(value));
-const policyVersion = 'm3-net-builders-v1';
 const terminal = new Set<CaseState>(['HELD', 'STALE', 'OUT_OF_SCOPE', 'ALREADY_PROTECTED', 'PROTECTED']);
 
 function advance(record: Checkpoint, state: CaseState, reason?: string) {
@@ -298,16 +301,37 @@ export async function runNetBuilders(options: NetBuildersOptions) {
         environment: options.environment, baseline: gap.baseline, additive: observed.additive, restored: observed.restored,
         addedTests: edit.addedTests, mandatoryFaults };
       const proof = evaluateProof(evidence);
-      if (!proof.sourceEligible) { advance(record, 'HELD', 'PROOF_DENIED'); return; }
+      const requiredFaultIds = mandatoryFaults.map(item => item.fault.fingerprint) as [string, ...string[]];
+      const permissionBinding = { caseId: options.caseId, caseRevision: options.revision, issueKey: candidate.issueKey,
+        targetRevision: candidate.baselineSha, symbol: candidate.symbol, sourcePath: candidate.filePath,
+        testPath: candidate.scope.testPath, lockedTestTreeDigest: edit.after, environmentDigest: options.environment, requiredFaultIds };
+      const receiptStatus = (valid: boolean) => valid ? 'VALID' as const : 'INVALID' as const;
+      const prerequisites = { 'mutation-proof': receiptStatus(proof.sourceEligible),
+        'test-lock': receiptStatus(record.testReceiptKey !== undefined && artifactDigestSchema.safeParse(edit.after).success),
+        'baseline-corroboration': receiptStatus(proof.baselinePassed) };
+      const prerequisiteDenial = evaluatePermissionPrerequisites(prerequisites);
+      if (prerequisiteDenial) {
+        Object.assign(record, publicPermissionEvidence(capturePermissionDecision(permissionBinding,
+          { ...prerequisites, 'required-verification': 'NOT_RUN' }, prerequisiteDenial, now())));
+        advance(record, 'HELD', prerequisiteDenial.reason);
+        return;
+      }
       const plan = secure.readPlan(planKey);
       if (!plan || plan.planDigest !== record.planDigest) throw new Error('PLAN_MISMATCH');
       const exposed = observed.exposedInputs.map(input => sha256Hex(canonicalSerialize(input)));
       const { plan: final, insufficientReserves } = promoteReserve(plan, exposed);
       if (insufficientReserves || final.privateHashes.some(hash => exposed.includes(hash))) throw new Error('CHALLENGE_RESERVE_EXHAUSTED');
       const savedSelection = secure.seal(`${binding}:final-selection`, final);
-      if (savedSelection?.selectionDigest !== final.selectionDigest) throw new Error('SELECTION_CONFLICT');
+      const decisionEvidence = { ...prerequisites,
+        'required-verification': receiptStatus(savedSelection?.selectionDigest === final.selectionDigest) };
+      const decision = evaluatePermissionIssuance(decisionEvidence);
       const issuedAtMs = now();
+      if (decision.verdict === 'DENIED') {
+        Object.assign(record, publicPermissionEvidence(capturePermissionDecision(permissionBinding, decisionEvidence, decision, issuedAtMs)));
+        throw new Error('SELECTION_CONFLICT');
+      }
       if (issuedAtMs >= options.deadline) throw new Error('DEADLINE_EXPIRED');
+      Object.assign(record, publicPermissionEvidence(capturePermissionDecision(permissionBinding, decisionEvidence, decision, issuedAtMs)));
       const artifacts = new PrivateChallengeStore(options.dbPath);
       const certificateDigest = digest(evidence);
       const artifact: ProverArtifact = { evidence, candidate, shiftId: options.shiftId, caseId: options.caseId,
@@ -323,7 +347,7 @@ export async function runNetBuilders(options: NetBuildersOptions) {
         lockedTestPath: candidate.scope.testPath, lockedTestIds: observed.restored.collected,
         priorTests: gap.baseline[0]!.collected.length, newTestKills: proof.newKills,
         testDiffDigest: digest([candidate.scope.testPath, edit.before, edit.after]), selectionRef: `${binding}:final-selection`,
-        requiredFaultIds: mandatoryFaults.map(item => item.fault.fingerprint) as [string, ...string[]],
+        requiredFaultIds,
         historyDigest: record.history!.digest, challengePlanDigest: plan.planDigest, finalInputSelectionDigest: final.selectionDigest,
         certificateDigest, publicationProverDigest: sealedDigest(artifact), environmentDigest: options.environment, policyVersion,
         attempt: 1, issuedAtMs, expiresAtMs: Math.min(issuedAtMs + 1_800_000, options.deadline), consumedAtMs: null, revokedAtMs: null });
@@ -377,5 +401,6 @@ function decodeOutput(output: unknown): Checkpoint {
   if (!output || typeof output !== 'object' || !('snapshot' in output) || typeof output.snapshot !== 'string') {
     throw new Error('NET_BUILDERS_OUTPUT_MISSING');
   }
-  return JSON.parse(output.snapshot) as Checkpoint;
+  const { permissionDecisionSnapshot, ...checkpoint } = JSON.parse(output.snapshot) as Checkpoint;
+  return { ...checkpoint, ...publicPermissionEvidence(permissionDecisionSnapshot) };
 }

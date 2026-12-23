@@ -8,8 +8,12 @@ export * from './role-instructions.js';
 export * from './budget-store.js';
 export * from './omega-agents.js';
 export * from './omega-model-roles.js';
+export * from './investigator.js';
+export { investigatorEvidenceFromCase, type InvestigatorReportMode } from './investigator-report.js';
 export * from './net-builders.js';
 export * from './net-builders-store.js';
+export { evaluateCounterfactualPermission, evaluatePermissionIssuance, type PermissionDecisionSnapshot, type ProofReceiptSummary,
+  type CounterfactualEvaluationRequest, type CounterfactualEvaluationResult } from './permission-counterfactual.js';
 export * from './repair-gates.js';
 export * from './debt-surgeons.js';
 export * from './gatekeeper.js';
