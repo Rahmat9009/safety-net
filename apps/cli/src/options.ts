@@ -10,7 +10,7 @@ export const commands = {
   doctor: ['target'], discover: ['target', 'issue'], plan: ['target', 'issue', 'hours', 'max-cases', 'duration-minutes'],
   run: ['target', 'issue', 'max-cases', 'duration-minutes', 'shift-id', 'fixture'], status: ['run'], resume: ['run', 'target', 'issue'],
   replay: ['case', 'verify'], drill: ['scenario', 'shift-id'], reconcile: ['case', 'target'], report: ['run'], serve: ['run', 'host', 'port'],
-  verify: ['run', 'level'],
+  verify: ['run', 'level'], investigate: ['run', 'case'],
 } as const;
 export type Command = keyof typeof commands;
 export type ExitCode = 0 | 2 | 3 | 4 | 5 | 130;
