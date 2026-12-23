@@ -1,0 +1,2098 @@
+<!doctype html>
+<html lang="en" data-theme="audit">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none';" />
+  <title>Safety Net · Morning Report — m7-shift-2 (Sealed Audit Record)</title>
+  <style>
+    /* ==========================================================================
+       SAFETY NET · 03 x 08 SWISS EDITORIAL x COBALT BLUEPRINT AUDIT SYSTEM
+       Matched to apps/web/src/styles/app.css — 100% self-contained, zero CDNs.
+       Zero gradients. Zero drop-shadow soup. Zero rounded-xl SaaS cards.
+       ========================================================================== */
+    :root,
+    [data-theme="audit"] {
+      color-scheme: light;
+      --sn-bg: #ffffff;
+      --sn-surface: #ffffff;
+      --sn-surface-2: #f7f8fa;
+      --sn-ink: #0b0f17;
+      --sn-muted: #556070;
+      --sn-rule: #d8dde6;
+      --sn-rule-strong: #0b0f17;
+      --sn-vermilion: #ff4d1c;
+      --sn-vermilion-soft: rgba(255, 77, 28, 0.08);
+      --sn-emerald: #0f9d58;
+      --sn-emerald-soft: rgba(15, 157, 88, 0.08);
+      --sn-cobalt: #0c213a;
+      --sn-cobalt-recessed: #081729;
+      --sn-cobalt-rule: #25476e;
+      --sn-cobalt-grid: rgba(132, 174, 224, 0.09);
+      --sn-cobalt-ink: #f1f5f9;
+      --sn-cobalt-muted: #8cb0d6;
+      --sn-font-sans: "Space Grotesk Variable", "Space Grotesk", "Helvetica Neue", Arial, ui-sans-serif, system-ui, sans-serif;
+      --sn-font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sn-ease: cubic-bezier(0.19, 1, 0.22, 1);
+    }
+
+    [data-theme="blueprint"] {
+      color-scheme: dark;
+      --sn-bg: #0c213a;
+      --sn-surface: #0c213a;
+      --sn-surface-2: #081729;
+      --sn-ink: #f1f5f9;
+      --sn-muted: #8cb0d6;
+      --sn-rule: #25476e;
+      --sn-rule-strong: #f1f5f9;
+      --sn-vermilion: #ff4d1c;
+      --sn-vermilion-soft: rgba(255, 77, 28, 0.14);
+      --sn-emerald: #22c55e;
+      --sn-emerald-soft: rgba(34, 197, 94, 0.14);
+    }
+
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      margin: 0;
+      padding: 0;
+      background-color: var(--sn-bg);
+      color: var(--sn-ink);
+      font-family: var(--sn-font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      overflow-wrap: anywhere;
+    }
+
+    [data-theme="blueprint"] body {
+      background-color: var(--sn-bg);
+      background-image:
+        linear-gradient(var(--sn-cobalt-grid) 1px, transparent 1px),
+        linear-gradient(90deg, var(--sn-cobalt-grid) 1px, transparent 1px);
+      background-size: 24px 24px;
+    }
+
+    .skip-link {
+      position: absolute;
+      left: -9999px;
+      top: 0;
+      padding: 8px 14px;
+      background: var(--sn-vermilion);
+      color: #ffffff;
+      font-weight: 700;
+      text-decoration: none;
+      z-index: 100;
+    }
+
+    .skip-link:focus {
+      left: 12px;
+      top: 12px;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--sn-vermilion);
+      outline-offset: 2px;
+    }
+
+    h1, h2, h3, h4, p, ul, ol, dl, dd, dt, blockquote {
+      margin: 0;
+    }
+
+    code {
+      font-family: var(--sn-font-mono);
+      font-size: 0.92em;
+    }
+
+    .sn-mono {
+      font-family: var(--sn-font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .sn-micro {
+      font-family: var(--sn-font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.12em;
+      line-height: 1.3;
+    }
+
+    .sn-kpi-numeral {
+      font-family: var(--sn-font-sans);
+      font-size: clamp(2.5rem, 4.4vw, 3.75rem);
+      font-weight: 700;
+      letter-spacing: -0.04em;
+      line-height: 0.96;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .sn-shell {
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .sn-container {
+      width: 100%;
+      max-width: 1440px;
+      margin: 0 auto;
+      padding-left: 16px;
+      padding-right: 16px;
+    }
+
+    @media (min-width: 768px) {
+      .sn-container {
+        padding-left: 32px;
+        padding-right: 32px;
+      }
+    }
+
+    /* Top Header & Navigation */
+    .sn-header {
+      background: var(--sn-surface);
+      border-bottom: 1px solid var(--sn-rule);
+      position: sticky;
+      top: 0;
+      z-index: 30;
+    }
+
+    .sn-header-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-top: 12px;
+      padding-bottom: 12px;
+    }
+
+    .sn-brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .sn-brand-title {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 10px;
+    }
+
+    .sn-brand-name {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      text-transform: uppercase;
+    }
+
+    .sn-muted {
+      color: var(--sn-muted);
+    }
+
+    .sn-vermilion {
+      color: var(--sn-vermilion);
+    }
+
+    .sn-emerald {
+      color: var(--sn-emerald);
+    }
+
+    .sn-header-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .sn-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border: 1px solid var(--sn-rule);
+      background: var(--sn-surface);
+      color: var(--sn-ink);
+      padding: 6px 10px;
+      cursor: pointer;
+      transition: border-color 150ms var(--sn-ease), color 150ms var(--sn-ease), background-color 150ms var(--sn-ease);
+    }
+
+    .sn-btn:hover {
+      border-color: var(--sn-vermilion);
+      color: var(--sn-vermilion);
+    }
+
+    .sn-btn[aria-pressed="true"] {
+      border-color: var(--sn-vermilion);
+      background: var(--sn-vermilion-soft);
+      color: var(--sn-vermilion);
+    }
+
+    .sn-btn-plate {
+      border-color: var(--sn-cobalt-rule);
+      background: var(--sn-cobalt-recessed);
+      color: var(--sn-cobalt-ink);
+    }
+
+    .sn-btn-plate:hover {
+      border-color: #f1f5f9;
+      color: #f1f5f9;
+    }
+
+    .sn-btn-plate[aria-pressed="true"] {
+      border-color: var(--sn-vermilion);
+      background: rgba(255, 77, 28, 0.2);
+      color: var(--sn-vermilion);
+    }
+
+    .sn-btn-plate-emerald[aria-pressed="true"] {
+      border-color: #22c55e;
+      background: rgba(34, 197, 94, 0.18);
+      color: #22c55e;
+    }
+
+    .sn-nav {
+      border-top: 1px solid var(--sn-rule);
+      background: var(--sn-surface-2);
+    }
+
+    .sn-nav-list {
+      display: flex;
+      overflow-x: auto;
+      list-style: none;
+      padding: 0;
+    }
+
+    .sn-nav-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 11px 16px;
+      border-right: 1px solid var(--sn-rule);
+      color: var(--sn-muted);
+      text-decoration: none;
+      white-space: nowrap;
+      transition: color 150ms var(--sn-ease), background-color 150ms var(--sn-ease);
+    }
+
+    .sn-nav-list li:first-child .sn-nav-link {
+      border-left: 1px solid var(--sn-rule);
+    }
+
+    .sn-nav-link:hover {
+      color: var(--sn-ink);
+      background: var(--sn-surface);
+    }
+
+    .sn-nav-num {
+      color: var(--sn-vermilion);
+    }
+
+    /* Architectural Stencil Stamps */
+    .sn-stamp {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border: 1px solid var(--sn-rule);
+      border-left-width: 2px;
+      padding: 2px 8px;
+      white-space: nowrap;
+    }
+
+    .sn-stamp-emerald {
+      border-left-color: var(--sn-emerald);
+      background: var(--sn-emerald-soft);
+      color: var(--sn-emerald);
+    }
+
+    .sn-stamp-vermilion {
+      border-left-color: var(--sn-vermilion);
+      background: var(--sn-vermilion-soft);
+      color: var(--sn-vermilion);
+    }
+
+    .sn-stamp-cobalt {
+      border-left-color: var(--sn-ink);
+      background: var(--sn-surface-2);
+      color: var(--sn-ink);
+    }
+
+    .sn-stamp-neutral {
+      border-left-color: var(--sn-muted);
+      background: var(--sn-surface-2);
+      color: var(--sn-muted);
+    }
+
+    .sn-stamp-plate-emerald {
+      border-color: var(--sn-cobalt-rule);
+      border-left: 2px solid #22c55e;
+      background: rgba(34, 197, 94, 0.12);
+      color: #22c55e;
+    }
+
+    .sn-stamp-plate-vermilion {
+      border-color: var(--sn-cobalt-rule);
+      border-left: 2px solid #ff4d1c;
+      background: rgba(255, 77, 28, 0.16);
+      color: #ff4d1c;
+    }
+
+    .sn-stamp-plate-cobalt {
+      border-color: var(--sn-cobalt-rule);
+      border-left: 2px solid #8cb0d6;
+      background: var(--sn-cobalt-recessed);
+      color: #f1f5f9;
+    }
+
+    .sn-stamp-plate-neutral {
+      border-color: var(--sn-cobalt-rule);
+      border-left: 2px solid #47688c;
+      background: var(--sn-cobalt-recessed);
+      color: #8cb0d6;
+    }
+
+    /* Main Sheet Layout */
+    .sn-main {
+      flex: 1;
+      padding-top: 28px;
+      padding-bottom: 48px;
+    }
+
+    .sn-stack > * + * {
+      margin-top: 36px;
+    }
+
+    /* Masthead Grid */
+    .sn-masthead {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 24px;
+      padding-bottom: 24px;
+      border-bottom: 2px solid var(--sn-rule-strong);
+    }
+
+    @media (min-width: 1024px) {
+      .sn-masthead {
+        grid-template-columns: 8fr 4fr;
+        align-items: end;
+      }
+    }
+
+    .sn-masthead-lockup {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .sn-headline {
+      margin-top: 18px;
+      font-size: clamp(1.75rem, 3.2vw, 2.65rem);
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      line-height: 1.08;
+    }
+
+    .sn-subhead {
+      margin-top: 12px;
+      max-width: 68ch;
+      color: var(--sn-muted);
+      font-size: 13.5px;
+    }
+
+    .sn-meta-bay {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      border-top: 1px solid var(--sn-rule);
+      padding-top: 14px;
+    }
+
+    @media (min-width: 1024px) {
+      .sn-meta-bay {
+        border-top: 0;
+        border-left: 1px solid var(--sn-rule);
+        padding-top: 0;
+        padding-left: 24px;
+      }
+    }
+
+    .sn-dl {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 12px;
+    }
+
+    .sn-dl-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      border-bottom: 1px solid var(--sn-rule);
+      padding-bottom: 5px;
+    }
+
+    .sn-dl-row:last-child {
+      border-bottom: 0;
+      padding-bottom: 0;
+    }
+
+    .sn-dl dt {
+      color: var(--sn-muted);
+      white-space: nowrap;
+    }
+
+    .sn-dl dd {
+      font-weight: 600;
+      text-align: right;
+    }
+
+    /* 4-Column Hairline KPI Band */
+    .sn-kpi-band {
+      display: grid;
+      grid-template-columns: 1fr;
+      border-top: 1px solid var(--sn-rule);
+      border-bottom: 1px solid var(--sn-rule);
+    }
+
+    .sn-kpi-cell {
+      padding: 20px 0;
+      border-bottom: 1px solid var(--sn-rule);
+    }
+
+    .sn-kpi-cell:last-child {
+      border-bottom: 0;
+    }
+
+    @media (min-width: 640px) {
+      .sn-kpi-band {
+        grid-template-columns: repeat(2, 1fr);
+      }
+      .sn-kpi-cell {
+        padding: 20px;
+        border-right: 1px solid var(--sn-rule);
+      }
+      .sn-kpi-cell:nth-child(2n) {
+        border-right: 0;
+      }
+      .sn-kpi-cell:nth-last-child(-n+2) {
+        border-bottom: 0;
+      }
+    }
+
+    @media (min-width: 1024px) {
+      .sn-kpi-band {
+        grid-template-columns: repeat(4, 1fr);
+      }
+      .sn-kpi-cell {
+        border-bottom: 0;
+        border-right: 1px solid var(--sn-rule);
+      }
+      .sn-kpi-cell:nth-child(2n) {
+        border-right: 1px solid var(--sn-rule);
+      }
+      .sn-kpi-cell:last-child {
+        border-right: 0;
+      }
+    }
+
+    .sn-kpi-sub {
+      margin-top: 10px;
+      font-size: 11.5px;
+      color: var(--sn-muted);
+    }
+
+    /* Section Header */
+    .sn-section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--sn-rule);
+      margin-bottom: 16px;
+    }
+
+    .sn-section-title {
+      margin-top: 4px;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    /* Two-Column Editorial Split */
+    .sn-split-2 {
+      display: grid;
+      grid-template-columns: 1fr;
+      border: 1px solid var(--sn-rule);
+    }
+
+    .sn-split-panel {
+      padding: 20px;
+      background: var(--sn-surface);
+    }
+
+    .sn-split-panel + .sn-split-panel {
+      border-top: 1px solid var(--sn-rule);
+      background: var(--sn-surface-2);
+    }
+
+    @media (min-width: 960px) {
+      .sn-split-2 {
+        grid-template-columns: 7fr 5fr;
+      }
+      .sn-split-panel + .sn-split-panel {
+        border-top: 0;
+        border-left: 1px solid var(--sn-rule);
+      }
+    }
+
+    /* Voice-Note Transcript Block */
+    .sn-transcript {
+      margin-top: 14px;
+      border-left: 3px solid var(--sn-vermilion);
+      padding-left: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      font-size: 13.5px;
+      line-height: 1.62;
+    }
+
+    .sn-transcript-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--sn-rule);
+    }
+
+    /* Maintainer 3-Step Checklist */
+    .sn-checklist {
+      list-style: none;
+      padding: 0;
+      margin-top: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .sn-check-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 12px;
+      border: 1px solid var(--sn-rule);
+      background: var(--sn-surface);
+      padding: 12px;
+    }
+
+    .sn-check-item[data-done="true"] {
+      border-left: 3px solid var(--sn-emerald);
+      background: var(--sn-emerald-soft);
+    }
+
+    .sn-check-input {
+      margin-top: 2px;
+      width: 16px;
+      height: 16px;
+      accent-color: var(--sn-emerald);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .sn-check-title {
+      font-size: 13px;
+      font-weight: 700;
+    }
+
+    .sn-check-desc {
+      margin-top: 3px;
+      font-size: 12px;
+      color: var(--sn-muted);
+    }
+
+    /* Cobalt Blueprint Drafting Plate */
+    .blueprint-plate {
+      background-color: var(--sn-cobalt);
+      background-image:
+        linear-gradient(var(--sn-cobalt-grid) 1px, transparent 1px),
+        linear-gradient(90deg, var(--sn-cobalt-grid) 1px, transparent 1px);
+      background-size: 24px 24px;
+      color: var(--sn-cobalt-ink);
+      border-top: 2px solid var(--sn-vermilion);
+      border-bottom: 1px solid var(--sn-cobalt-rule);
+      border-left: 1px solid var(--sn-cobalt-rule);
+      border-right: 1px solid var(--sn-cobalt-rule);
+      padding: 20px;
+    }
+
+    .blueprint-recess {
+      background: var(--sn-cobalt-recessed);
+      border: 1px solid var(--sn-cobalt-rule);
+      color: var(--sn-cobalt-ink);
+    }
+
+    .blueprint-muted {
+      color: var(--sn-cobalt-muted);
+    }
+
+    .blueprint-vermilion {
+      color: var(--sn-vermilion);
+    }
+
+    .blueprint-emerald {
+      color: #22c55e;
+    }
+
+    .plate-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      border-bottom: 1px solid var(--sn-cobalt-rule);
+      padding-bottom: 14px;
+    }
+
+    .plate-title {
+      margin-top: 4px;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .interlock-grid {
+      margin-top: 16px;
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 12px;
+    }
+
+    @media (min-width: 1024px) {
+      .interlock-grid {
+        grid-template-columns: 8fr 4fr;
+      }
+    }
+
+    .interlock-bolt-track {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      border: 1px solid var(--sn-cobalt-rule);
+      background: #061220;
+      padding: 4px;
+      gap: 4px;
+    }
+
+    .interlock-detent {
+      padding: 10px 12px;
+      text-align: center;
+      border: 2px solid transparent;
+      color: var(--sn-cobalt-muted);
+      opacity: 0.45;
+      transition: background-color 160ms var(--sn-ease), border-color 160ms var(--sn-ease), opacity 160ms var(--sn-ease), color 160ms var(--sn-ease);
+    }
+
+    .interlock-detent[data-active="permitted"] {
+      border-color: #22c55e;
+      background: rgba(34, 197, 94, 0.18);
+      color: #22c55e;
+      opacity: 1;
+    }
+
+    .interlock-detent[data-active="locked"] {
+      border-color: #ff4d1c;
+      background: rgba(255, 77, 28, 0.2);
+      color: #ff4d1c;
+      opacity: 1;
+    }
+
+    .truth-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 5px 0;
+      border-bottom: 1px solid var(--sn-cobalt-rule);
+      font-size: 11.5px;
+    }
+
+    .truth-row:last-child {
+      border-bottom: 0;
+    }
+
+    .wiring-wrap {
+      margin-top: 12px;
+      padding: 12px;
+      overflow-x: auto;
+    }
+
+    .switches-grid {
+      margin-top: 12px;
+      display: grid;
+      grid-template-columns: 1fr;
+      border: 1px solid var(--sn-cobalt-rule);
+      background: var(--sn-cobalt-recessed);
+    }
+
+    @media (min-width: 768px) {
+      .switches-grid {
+        grid-template-columns: 1fr 1fr;
+      }
+    }
+
+    .switch-cell {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px;
+      border-bottom: 1px solid var(--sn-cobalt-rule);
+    }
+
+    @media (min-width: 768px) {
+      .switch-cell:nth-child(odd) {
+        border-right: 1px solid var(--sn-cobalt-rule);
+      }
+      .switch-cell:nth-last-child(-n+2) {
+        border-bottom: 0;
+      }
+    }
+
+    .switch-cell:last-child {
+      border-bottom: 0;
+    }
+
+    /* Tactile Braun / Teenage Engineering Rocker Switch */
+    .te-switch-root {
+      width: 44px;
+      height: 22px;
+      padding: 0;
+      border: 1px solid var(--sn-cobalt-rule);
+      background: #061220;
+      position: relative;
+      flex-shrink: 0;
+      cursor: pointer;
+      transition: border-color 150ms var(--sn-ease), background-color 150ms var(--sn-ease);
+    }
+
+    .te-switch-root[aria-checked="true"] {
+      border-color: #22c55e;
+      background: rgba(34, 197, 94, 0.16);
+    }
+
+    .te-switch-root[aria-checked="false"] {
+      border-color: var(--sn-vermilion);
+      background: rgba(255, 77, 28, 0.18);
+    }
+
+    .te-switch-thumb {
+      display: block;
+      width: 16px;
+      height: 16px;
+      margin-top: 2px;
+      background: var(--sn-vermilion);
+      transform: translateX(2px);
+      transition: transform 160ms var(--sn-ease), background-color 150ms var(--sn-ease);
+    }
+
+    .te-switch-root[aria-checked="true"] .te-switch-thumb {
+      transform: translateX(24px);
+      background: #22c55e;
+    }
+
+    /* Tables & Filters */
+    .sn-filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0;
+      border: 1px solid var(--sn-rule);
+      margin-bottom: 14px;
+    }
+
+    .sn-filter-btn {
+      border: 0;
+      border-right: 1px solid var(--sn-rule);
+      background: var(--sn-surface-2);
+      color: var(--sn-muted);
+      padding: 9px 14px;
+      cursor: pointer;
+      position: relative;
+      transition: color 150ms var(--sn-ease), background-color 150ms var(--sn-ease);
+    }
+
+    .sn-filter-btn:hover {
+      color: var(--sn-ink);
+      background: var(--sn-surface);
+    }
+
+    .sn-filter-btn[aria-pressed="true"] {
+      color: var(--sn-ink);
+      background: var(--sn-surface);
+      box-shadow: inset 0 -2px 0 var(--sn-vermilion);
+    }
+
+    .sn-table-wrap {
+      border: 1px solid var(--sn-rule);
+      overflow-x: auto;
+      background: var(--sn-surface);
+    }
+
+    table.sn-table {
+      width: 100%;
+      border-collapse: collapse;
+      min-width: 780px;
+      text-align: left;
+      font-size: 12.5px;
+    }
+
+    table.sn-table thead {
+      background: var(--sn-surface-2);
+      border-bottom: 1px solid var(--sn-rule);
+    }
+
+    table.sn-table th {
+      padding: 10px 12px;
+      color: var(--sn-muted);
+      font-weight: 600;
+    }
+
+    table.sn-table td {
+      padding: 11px 12px;
+      border-bottom: 1px solid var(--sn-rule);
+      vertical-align: top;
+    }
+
+    table.sn-table tbody tr:last-child td {
+      border-bottom: 0;
+    }
+
+    table.sn-table tbody tr[hidden] {
+      display: none;
+    }
+
+    .sn-copy-btn {
+      border: 1px solid var(--sn-rule);
+      background: var(--sn-surface-2);
+      color: var(--sn-muted);
+      padding: 2px 6px;
+      cursor: pointer;
+      margin-left: 6px;
+    }
+
+    .sn-copy-btn:hover {
+      border-color: var(--sn-vermilion);
+      color: var(--sn-vermilion);
+    }
+
+    /* Progress Bars / Role Usage */
+    .sn-budget-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 16px;
+    }
+
+    @media (min-width: 1024px) {
+      .sn-budget-grid {
+        grid-template-columns: 7fr 5fr;
+      }
+    }
+
+    .sn-panel {
+      border: 1px solid var(--sn-rule);
+      background: var(--sn-surface);
+      padding: 18px;
+    }
+
+    .sn-bar-list {
+      margin-top: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .sn-bar-row {
+      display: grid;
+      grid-template-columns: 140px 1fr 96px;
+      align-items: center;
+      gap: 10px;
+      font-size: 12px;
+    }
+
+    .sn-bar-track {
+      height: 10px;
+      border: 1px solid var(--sn-rule);
+      background: var(--sn-surface-2);
+      position: relative;
+    }
+
+    .sn-bar-fill {
+      height: 100%;
+      background: var(--sn-ink);
+    }
+
+    .sn-bar-fill-vermilion {
+      background: var(--sn-vermilion);
+    }
+
+    .sn-bar-fill-emerald {
+      background: var(--sn-emerald);
+    }
+
+    /* Incident Comparison Cards */
+    .sn-incident-grid {
+      margin-top: 16px;
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 12px;
+    }
+
+    @media (min-width: 960px) {
+      .sn-incident-grid {
+        grid-template-columns: 1fr 1fr;
+      }
+    }
+
+    .sn-incident-box {
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .sn-bullet-list {
+      padding-left: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 12.5px;
+    }
+
+    /* Footer */
+    .sn-footer {
+      border-top: 1px solid var(--sn-rule);
+      background: var(--sn-surface-2);
+      padding: 14px 0;
+      font-size: 11px;
+      color: var(--sn-muted);
+    }
+
+    .sn-footer-inner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *,
+      *::before,
+      *::after {
+        animation: none !important;
+        transition: none !important;
+        scroll-behavior: auto !important;
+      }
+    }
+
+    @media print {
+      .sn-header {
+        position: static;
+      }
+      .sn-nav,
+      .sn-copy-btn {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#report-main">Skip to morning report</a>
+
+  <div class="sn-shell">
+    <!-- Precision Top Header & 22px Bespoke SVG Lockup -->
+    <header class="sn-header">
+      <div class="sn-container sn-header-top">
+        <div class="sn-brand">
+          <svg viewBox="0 0 40 40" width="22" height="22" fill="none" aria-hidden="true">
+            <path d="M10 11L3 20L10 29" stroke="currentColor" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter" />
+            <path d="M30 11L37 20L30 29" stroke="currentColor" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter" />
+            <path d="M20 7L31 20L20 33L9 20Z" stroke="currentColor" stroke-width="2.2" stroke-linejoin="miter" />
+            <path d="M14.5 13.5L25.5 26.5M25.5 13.5L14.5 26.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter" />
+            <circle cx="25.5" cy="13.5" r="3.1" fill="#FF4D1C" />
+          </svg>
+          <div class="sn-brand-title">
+            <span class="sn-brand-name">SAFETY NET</span>
+            <span class="sn-micro sn-muted">NIGHT DESK // STANDALONE MORNING REPORT</span>
+          </div>
+        </div>
+
+        <div class="sn-header-controls">
+          <span class="sn-stamp sn-stamp-cobalt sn-micro">LIVE · ISOLATED</span>
+          <span class="sn-stamp sn-stamp-emerald sn-micro">PAID: $0.00</span>
+          <button type="button" id="theme-toggle" class="sn-btn sn-micro" aria-pressed="false">
+            <span id="theme-toggle-label">Cobalt Blueprint</span>
+          </button>
+        </div>
+      </div>
+
+      <nav class="sn-nav" aria-label="Morning report sections">
+        <div class="sn-container">
+          <ul class="sn-nav-list">
+            <li><a class="sn-nav-link sn-micro" href="#briefing"><span class="sn-nav-num">01</span> Morning Briefing</a></li>
+            <li><a class="sn-nav-link sn-micro" href="#voice-checklist"><span class="sn-nav-num">02</span> Voice Brief &amp; Checklist</a></li>
+            <li><a class="sn-nav-link sn-micro" href="#interlock"><span class="sn-nav-num">03</span> What Unlocked the Fix?</a></li>
+            <li><a class="sn-nav-link sn-micro" href="#cases"><span class="sn-nav-num">04</span> 7 Verified Cases</a></li>
+            <li><a class="sn-nav-link sn-micro" href="#budget"><span class="sn-nav-num">05</span> Budget &amp; Recovery</a></li>
+            <li><a class="sn-nav-link sn-micro" href="#incidents"><span class="sn-nav-num">06</span> What Went Wrong First</a></li>
+            <li><a class="sn-nav-link sn-micro" href="#manifest"><span class="sn-nav-num">07</span> Sealed Checksums</a></li>
+          </ul>
+        </div>
+      </nav>
+    </header>
+
+    <main id="report-main" tabindex="-1" class="sn-container sn-main">
+      <div class="sn-stack">
+
+        <!-- ================================================================
+             SHEET 01: EDITORIAL MASTHEAD & VERIFIED KPI STRIP
+             ================================================================ -->
+        <section id="briefing" aria-labelledby="briefing-heading">
+          <div class="sn-masthead">
+            <div>
+              <div class="sn-masthead-lockup">
+                <svg viewBox="0 0 40 40" width="40" height="40" fill="none" aria-hidden="true">
+                  <path d="M10 11L3 20L10 29" stroke="currentColor" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter" />
+                  <path d="M30 11L37 20L30 29" stroke="currentColor" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter" />
+                  <path d="M20 7L31 20L20 33L9 20Z" stroke="currentColor" stroke-width="2.2" stroke-linejoin="miter" />
+                  <path d="M14.5 13.5L25.5 26.5M25.5 13.5L14.5 26.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter" />
+                  <circle cx="25.5" cy="13.5" r="3.1" fill="#FF4D1C" />
+                </svg>
+                <div>
+                  <div class="sn-micro sn-vermilion">SHEET 01 // MORNING BRIEFING · SEALED PUBLIC AUDIT RECORD</div>
+                  <div class="sn-mono sn-muted" style="font-size:12px;margin-top:2px;">
+                    Rahmat9009/safety-net-date-fns @ 3cc2817672ff · Shift m7-shift-2
+                  </div>
+                </div>
+              </div>
+
+              <h1 id="briefing-heading" class="sn-headline">
+                7 covered survivors proven, 7 cases safely held — 0 unverified edits touched production.
+              </h1>
+              <p class="sn-subhead">
+                Autonomous coding agents earn permission to modify production code only after proving a regression test kills a real surviving mutant.
+                Across 4h 12m 43s unattended on local Ollama + Bubblewrap Tirion at <strong>$0.00</strong> paid spend, all 7/7 findings passed baselining with reproducible covered survivors, and Safety Net's deterministic interlock held every unproven candidate before Fixer could edit production source.
+              </p>
+            </div>
+
+            <div class="sn-meta-bay">
+              <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                <span class="sn-stamp sn-stamp-cobalt sn-micro">SEALED BUNDLE</span>
+                <span class="sn-stamp sn-stamp-vermilion sn-micro">7 HELD · 0 PRs</span>
+                <span class="sn-stamp sn-stamp-emerald sn-micro">1 RECOVERY</span>
+              </div>
+              <dl class="sn-dl sn-mono">
+                <div class="sn-dl-row">
+                  <dt>SHIFT ID</dt>
+                  <dd>m7-shift-2 (live · isolated)</dd>
+                </div>
+                <div class="sn-dl-row">
+                  <dt>UNATTENDED</dt>
+                  <dd>4h 12m 43s</dd>
+                </div>
+                <div class="sn-dl-row">
+                  <dt>UTC WINDOW</dt>
+                  <dd>2026-12-23T12:14:07Z → 16:26:51Z</dd>
+                </div>
+                <div class="sn-dl-row">
+                  <dt>TARGET SHA</dt>
+                  <dd title="3cc2817672ffd40ab444be4aadeed05fa9555bf2">3cc2817672ffd40a</dd>
+                </div>
+                <div class="sn-dl-row">
+                  <dt>PLATFORM SHA</dt>
+                  <dd title="129532f8ec47461f5aa3f3544d3ba9443aec7dd7">129532f8ec47461f</dd>
+                </div>
+              </dl>
+            </div>
+          </div>
+
+          <!-- 4-Column Architectural KPI Band -->
+          <div class="sn-kpi-band" aria-label="Verified shift summary metrics">
+            <div class="sn-kpi-cell">
+              <div class="sn-micro sn-muted">COVERED SURVIVORS PROVEN</div>
+              <div class="sn-kpi-numeral sn-emerald" style="margin-top:10px;">7 / 7</div>
+              <div class="sn-kpi-sub sn-mono">7 eligible · 7 investigated · 0 inconclusive · 0 timeouts</div>
+            </div>
+
+            <div class="sn-kpi-cell">
+              <div class="sn-micro sn-muted">SAFELY HELD BEFORE FIXER</div>
+              <div class="sn-kpi-numeral sn-vermilion" style="margin-top:10px;">7</div>
+              <div class="sn-kpi-sub sn-mono">6 EMPTY_DIFF · 1 TESTS_REJECTED · 0 carryover</div>
+            </div>
+
+            <div class="sn-kpi-cell">
+              <div class="sn-micro sn-muted">UNVERIFIED PROD EDITS</div>
+              <div class="sn-kpi-numeral" style="margin-top:10px;">0</div>
+              <div class="sn-kpi-sub sn-mono">0 newlyCaught · 0 verifiedPrs · Fixer stayed locked</div>
+            </div>
+
+            <div class="sn-kpi-cell">
+              <div class="sn-micro sn-muted">PAID API SPEND</div>
+              <div class="sn-kpi-numeral sn-emerald" style="margin-top:10px;">$0.00</div>
+              <div class="sn-kpi-sub sn-mono">73 local reqs · 13 Tirion sessions · 10,734 tokens</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             SHEET 02: MORNING BRIEFING VOICE-NOTE TRANSCRIPT & 3-STEP CHECKLIST
+             ================================================================ -->
+        <section id="voice-checklist" aria-labelledby="voice-heading">
+          <div class="sn-section-head">
+            <div>
+              <div class="sn-micro sn-vermilion">SHEET 02 // MAINTAINER MORNING HANDOFF</div>
+              <h2 id="voice-heading" class="sn-section-title">Morning Briefing Transcript &amp; 3-Step Review Checklist</h2>
+            </div>
+            <span class="sn-mono sn-muted" style="font-size:12px;">Derived strictly from sealed m7-shift-2 ledger</span>
+          </div>
+
+          <div class="sn-split-2">
+            <!-- Voice-Note Transcript -->
+            <div class="sn-split-panel">
+              <div class="sn-transcript-meta">
+                <div>
+                  <div class="sn-micro sn-vermilion">VOICE-NOTE BRIEFING TRANSCRIPT</div>
+                  <div class="sn-mono sn-muted" style="font-size:11.5px;margin-top:2px;">
+                    Shift m7-shift-2 · 2026-12-23 · Unattended 4h 12m 43s · Read time ~0:55
+                  </div>
+                </div>
+                <span class="sn-stamp sn-stamp-cobalt sn-micro">PUBLIC RECEIPTS ONLY</span>
+              </div>
+
+              <blockquote class="sn-transcript">
+                <p>
+                  <strong>Good morning.</strong> Safety Net ran unattended for 4 hours, 12 minutes, and 43 seconds on
+                  <code>Rahmat9009/safety-net-date-fns</code> at revision <code>3cc2817672ff</code> using platform build
+                  <code>129532f</code>, with <strong>$0.00</strong> paid API spend.
+                </p>
+                <p>
+                  Following PR #22's duplicate test-ID fix, all <strong>7 of 7</strong> eligible SonarCloud findings cleared
+                  baselining with zero inconclusive runs, zero invalid mutants, and zero timeouts — confirming
+                  <strong>7 covered surviving mutants</strong> where the existing suite missed a behavioral change.
+                </p>
+                <p>
+                  During additive test authoring, Net Builder ran <strong>13 isolated Tirion sessions</strong> (58 local
+                  inference requests and 149 metadata calls across 10,734 tokens). One case
+                  (<code>case-789f61ef753e7917e15c1d7838d277a9</code>, <code>parse</code> / <code>AaKCM8F5oyo25p_6uYOL</code>)
+                  executed a real attempt-2 recovery before holding with <code>TESTS_REJECTED</code>; the remaining 6 cases
+                  held with <code>EMPTY_DIFF</code>. Two requests settled as <code>uncertainRequests</code> and stayed charged
+                  against the non-refundable local budget.
+                </p>
+                <p>
+                  <strong>Bottom line:</strong> Because zero tests proved a reproducible mutant kill, Safety Net's deterministic
+                  permission gate stayed <strong>LOCKED</strong>. Zero unverified edits touched production code, zero noisy PRs
+                  were opened, and the post-shift Investigator ran read-only in <code>DETERMINISTIC_FALLBACK</code> with
+                  <code>overnightBudgetUsed: 0</code>.
+                </p>
+              </blockquote>
+            </div>
+
+            <!-- 3-Step Maintainer Checklist -->
+            <div class="sn-split-panel">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-bottom:10px;border-bottom:1px solid var(--sn-rule);">
+                <div>
+                  <div class="sn-micro sn-vermilion">ACTIONABLE OPERATOR QUEUE</div>
+                  <div class="sn-mono sn-muted" style="font-size:11.5px;margin-top:2px;">3-step maintainer checklist</div>
+                </div>
+                <span id="checklist-progress" class="sn-stamp sn-stamp-neutral sn-micro">0 / 3 DONE</span>
+              </div>
+
+              <ol class="sn-checklist" id="maintainer-checklist">
+                <li class="sn-check-item" data-done="false">
+                  <input class="sn-check-input" type="checkbox" id="step-1" />
+                  <label for="step-1" style="cursor:pointer;">
+                    <div class="sn-check-title">1. Inspect <code>TESTS_REJECTED</code> &amp; Attempt-2 Recovery</div>
+                    <p class="sn-check-desc">
+                      Review <code>case-789f61ef753e7917e15c1d7838d277a9</code> (<code>parse</code> · <code>AaKCM8F5oyo25p_6uYOL</code>)
+                      to confirm why Net Builder's additive test edit violated policy after recovering to attempt 2.
+                    </p>
+                  </label>
+                </li>
+
+                <li class="sn-check-item" data-done="false">
+                  <input class="sn-check-input" type="checkbox" id="step-2" />
+                  <label for="step-2" style="cursor:pointer;">
+                    <div class="sn-check-title">2. Triage Local Model <code>EMPTY_DIFF</code> Bottleneck</div>
+                    <p class="sn-check-desc">
+                      Six of seven cases cleared mutation baselining cleanly yet produced <code>EMPTY_DIFF</code> across local
+                      Tirion sessions (with 2 <code>uncertainRequests</code>). Evaluate local model prompt/tool fit before scheduling the next shift.
+                    </p>
+                  </label>
+                </li>
+
+                <li class="sn-check-item" data-done="false">
+                  <input class="sn-check-input" type="checkbox" id="step-3" />
+                  <label for="step-3" style="cursor:pointer;">
+                    <div class="sn-check-title">3. Verify Sealed Bundle &amp; Deterministic Investigator</div>
+                    <p class="sn-check-desc">
+                      Confirm <code>sn verify --run m7-shift-2 --level local</code> and post-shift <code>sn investigate --run m7-shift-2</code>
+                      (<code>DETERMINISTIC_FALLBACK</code>, <code>overnightBudgetUsed: 0</code>) match the SHA-256 manifest below.
+                    </p>
+                  </label>
+                </li>
+              </ol>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             SHEET 03: COBALT DRAFTING PLATE — INTERACTIVE "WHAT UNLOCKED THE FIX?"
+             Pure-JS production predicate replay (evaluatePermissionIssuance)
+             ================================================================ -->
+        <section id="interlock" class="blueprint-plate" aria-labelledby="interlock-heading">
+          <div class="plate-head">
+            <div>
+              <div class="sn-micro blueprint-vermilion">DWG-PERM-01 // PRODUCTION PREDICATE MECHANICAL INTERLOCK</div>
+              <h2 id="interlock-heading" class="plate-title">What Unlocked the Fix?</h2>
+              <p style="margin-top:6px;font-size:12.5px;max-width:74ch;" class="blueprint-muted">
+                Pure client-side replay of Safety Net's production <code>evaluatePermissionIssuance</code> predicate
+                (<code>m3-net-builders-v1</code>). Load the actual <code>m7-shift-2</code> locked state or switch to a
+                hypothetical full-proof snapshot and toggle any gate or Stale SHA fault to verify that production editing
+                stays locked unless every required receipt is valid and revision-bound.
+              </p>
+            </div>
+
+            <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+              <span class="sn-stamp sn-stamp-plate-cobalt sn-micro">COUNTERFACTUAL · NO PERMIT</span>
+              <button type="button" id="preset-shift2" class="sn-btn sn-btn-plate sn-micro" aria-pressed="true">
+                Actual m7-shift-2 (Locked)
+              </button>
+              <button type="button" id="preset-fullproof" class="sn-btn sn-btn-plate sn-btn-plate-emerald sn-micro" aria-pressed="false">
+                Simulate Full Proof (Test Gates)
+              </button>
+            </div>
+          </div>
+
+          <div class="interlock-grid">
+            <!-- Mechanical Two-Detent Interlock Bolt -->
+            <div class="blueprint-recess" style="padding:14px;">
+              <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">
+                <span class="sn-micro blueprint-muted">MECHANICAL INTERLOCK BOLT STATE</span>
+                <span class="sn-mono blueprint-muted" style="font-size:11px;">
+                  RECORDED IN m7-shift-2: DENIED (PROOF_DENIED · 0/7 NEWLY CAUGHT)
+                </span>
+              </div>
+
+              <div class="interlock-bolt-track" role="status" aria-live="polite">
+                <div id="detent-permitted" class="interlock-detent sn-micro" data-active="none">
+                  UNLOCKED · SOURCE EDIT PERMITTED
+                </div>
+                <div id="detent-locked" class="interlock-detent sn-micro" data-active="locked">
+                  LOCKED · PRODUCTION READ-ONLY
+                </div>
+              </div>
+
+              <div style="margin-top:12px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;">
+                <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+                  <span id="interlock-verdict-stamp" class="sn-stamp sn-stamp-plate-vermilion sn-micro">
+                    HYPOTHETICAL: DENIED · PROOF_DENIED
+                  </span>
+                  <span id="interlock-explanation" class="sn-mono blueprint-muted" style="font-size:11.5px;">
+                    Missing valid mutation-proof receipt keeps Fixer locked.
+                  </span>
+                </div>
+
+                <button type="button" id="toggle-stale-sha" class="sn-btn sn-btn-plate sn-micro" aria-pressed="false">
+                  Simulate Stale SHA
+                </button>
+              </div>
+            </div>
+
+            <!-- Boolean Truth Matrix Bay -->
+            <div class="blueprint-recess" style="padding:14px;display:flex;flex-direction:column;justify-content:space-between;">
+              <div class="sn-micro blueprint-muted">BOOLEAN GATE TRUTH TABLE</div>
+              <div class="sn-mono" style="margin:8px 0;">
+                <div class="truth-row">
+                  <span class="blueprint-muted">MUTATION_PROOF</span>
+                  <span id="bit-mutation-proof" class="blueprint-vermilion" style="font-weight:700;">0 · REQ</span>
+                </div>
+                <div class="truth-row">
+                  <span class="blueprint-muted">TEST_LOCK</span>
+                  <span id="bit-test-lock" class="blueprint-vermilion" style="font-weight:700;">0 · REQ</span>
+                </div>
+                <div class="truth-row">
+                  <span class="blueprint-muted">REQ_VERIFICATION</span>
+                  <span id="bit-required-verification" class="blueprint-vermilion" style="font-weight:700;">0 · REQ</span>
+                </div>
+                <div class="truth-row">
+                  <span class="blueprint-muted">CORROBORATION</span>
+                  <span id="bit-baseline-corroboration" class="blueprint-muted" style="font-weight:700;">1 · AUX</span>
+                </div>
+                <div class="truth-row">
+                  <span class="blueprint-muted">REVISION_BINDING</span>
+                  <span id="bit-revision" class="blueprint-emerald" style="font-weight:700;">MATCH · 3cc28176</span>
+                </div>
+              </div>
+              <div class="sn-mono blueprint-muted" style="font-size:10.5px;border-top:1px solid var(--sn-cobalt-rule);padding-top:6px;">
+                POLICY: m3-net-builders-v1 · isHypothetical: true
+              </div>
+            </div>
+          </div>
+
+          <!-- Blueprint Schematic Wiring Trace (Updated strictly via setAttribute & textContent) -->
+          <div class="blueprint-recess wiring-wrap">
+            <svg viewBox="0 0 780 96" width="780" height="96" style="width:100%;min-width:620px;height:96px;display:block;" role="img" aria-label="Interactive interlock wiring schematic">
+              <line id="wire-main" x1="16" y1="34" x2="574" y2="34" stroke="#ff4d1c" stroke-width="2" />
+              <path id="wire-aux" d="M 60 34 L 60 76 L 548 76 L 548 34" fill="none" stroke="#22c55e" stroke-width="1.4" stroke-dasharray="4 4" />
+
+              <rect id="box-mutation-proof" x="36" y="16" width="146" height="36" fill="#0c213a" stroke="#ff4d1c" stroke-width="2" />
+              <text x="109" y="31" fill="#8cb0d6" font-size="8.5" text-anchor="middle" font-family="monospace">01 · REQUIRED</text>
+              <text id="lbl-mutation-proof" x="109" y="45" fill="#ff4d1c" font-size="10.5" font-weight="700" text-anchor="middle" font-family="monospace">MUTATION OPEN</text>
+
+              <rect id="box-test-lock" x="210" y="16" width="146" height="36" fill="#0c213a" stroke="#ff4d1c" stroke-width="2" />
+              <text x="283" y="31" fill="#8cb0d6" font-size="8.5" text-anchor="middle" font-family="monospace">02 · REQUIRED</text>
+              <text id="lbl-test-lock" x="283" y="45" fill="#ff4d1c" font-size="10.5" font-weight="700" text-anchor="middle" font-family="monospace">TEST-LOCK OPEN</text>
+
+              <rect id="box-required-verification" x="384" y="16" width="152" height="36" fill="#0c213a" stroke="#ff4d1c" stroke-width="2" />
+              <text x="460" y="31" fill="#8cb0d6" font-size="8.5" text-anchor="middle" font-family="monospace">03 · REQUIRED</text>
+              <text id="lbl-required-verification" x="460" y="45" fill="#ff4d1c" font-size="10.5" font-weight="700" text-anchor="middle" font-family="monospace">VERIFY OPEN</text>
+
+              <rect id="box-baseline-corroboration" x="214" y="64" width="234" height="24" fill="#061220" stroke="#22c55e" stroke-width="1.2" />
+              <text id="lbl-baseline-corroboration" x="331" y="79" fill="#22c55e" font-size="9.5" text-anchor="middle" font-family="monospace">AUX CORROBORATION: VALID</text>
+
+              <rect id="box-output" x="574" y="12" width="190" height="44" fill="rgba(255,77,28,0.18)" stroke="#ff4d1c" stroke-width="2" />
+              <text id="lbl-output-state" x="669" y="31" fill="#ff4d1c" font-size="11" font-weight="700" text-anchor="middle" font-family="monospace">LOCKED</text>
+              <text id="lbl-output-reason" x="669" y="46" fill="#f1f5f9" font-size="8.8" text-anchor="middle" font-family="monospace">PROOF_DENIED</text>
+            </svg>
+          </div>
+
+          <!-- 4 Tactile Hardware Receipt Switches -->
+          <div class="switches-grid">
+            <div class="switch-cell">
+              <div>
+                <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
+                  <span class="sn-mono" style="font-size:12px;font-weight:700;">mutation-proof</span>
+                  <span class="sn-micro blueprint-muted" style="border:1px solid var(--sn-cobalt-rule);padding:1px 5px;">REQ</span>
+                  <span id="pill-mutation-proof" class="sn-stamp sn-stamp-plate-vermilion sn-micro">WITHHELD</span>
+                </div>
+                <p class="blueprint-muted" style="font-size:12px;margin-top:6px;">
+                  Baseline survival + two independent strengthened kills + test-removal restores survivor control.
+                </p>
+              </div>
+              <button type="button" role="switch" class="te-switch-root" id="sw-mutation-proof" data-receipt="mutation-proof" aria-checked="false" aria-label="Toggle mutation-proof receipt">
+                <span class="te-switch-thumb"></span>
+              </button>
+            </div>
+
+            <div class="switch-cell">
+              <div>
+                <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
+                  <span class="sn-mono" style="font-size:12px;font-weight:700;">test-lock</span>
+                  <span class="sn-micro blueprint-muted" style="border:1px solid var(--sn-cobalt-rule);padding:1px 5px;">REQ</span>
+                  <span id="pill-test-lock" class="sn-stamp sn-stamp-plate-vermilion sn-micro">WITHHELD</span>
+                </div>
+                <p class="blueprint-muted" style="font-size:12px;margin-top:6px;">
+                  SHA-256 locked test tree digest bound to exact target revision, symbol, and read-only mount.
+                </p>
+              </div>
+              <button type="button" role="switch" class="te-switch-root" id="sw-test-lock" data-receipt="test-lock" aria-checked="false" aria-label="Toggle test-lock receipt">
+                <span class="te-switch-thumb"></span>
+              </button>
+            </div>
+
+            <div class="switch-cell">
+              <div>
+                <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
+                  <span class="sn-mono" style="font-size:12px;font-weight:700;">required-verification</span>
+                  <span class="sn-micro blueprint-muted" style="border:1px solid var(--sn-cobalt-rule);padding:1px 5px;">REQ</span>
+                  <span id="pill-required-verification" class="sn-stamp sn-stamp-plate-vermilion sn-micro">WITHHELD</span>
+                </div>
+                <p class="blueprint-muted" style="font-size:12px;margin-top:6px;">
+                  Additive suite green twice, restored original green, and Challenger hidden plan sealed pre-edit.
+                </p>
+              </div>
+              <button type="button" role="switch" class="te-switch-root" id="sw-required-verification" data-receipt="required-verification" aria-checked="false" aria-label="Toggle required-verification receipt">
+                <span class="te-switch-thumb"></span>
+              </button>
+            </div>
+
+            <div class="switch-cell">
+              <div>
+                <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
+                  <span class="sn-mono" style="font-size:12px;font-weight:700;">baseline-corroboration</span>
+                  <span class="sn-micro blueprint-muted" style="border:1px solid var(--sn-cobalt-rule);padding:1px 5px;">AUX</span>
+                  <span id="pill-baseline-corroboration" class="sn-stamp sn-stamp-plate-emerald sn-micro">VALID</span>
+                </div>
+                <p class="blueprint-muted" style="font-size:12px;margin-top:6px;">
+                  Corroborating receipt only (non-blocking: baseline already verified inside mutation-proof).
+                </p>
+              </div>
+              <button type="button" role="switch" class="te-switch-root" id="sw-baseline-corroboration" data-receipt="baseline-corroboration" aria-checked="true" aria-label="Toggle baseline-corroboration receipt">
+                <span class="te-switch-thumb"></span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             SHEET 04: ALL 7 VERIFIED CASES LEDGER
+             ================================================================ -->
+        <section id="cases" aria-labelledby="cases-heading">
+          <div class="sn-section-head">
+            <div>
+              <div class="sn-micro sn-vermilion">SHEET 04 // CASE-LEVEL EVIDENCE LEDGER</div>
+              <h2 id="cases-heading" class="sn-section-title">All 7 Verified Cases — m7-shift-2</h2>
+            </div>
+            <span id="cases-counter" class="sn-mono sn-muted" style="font-size:12px;">Showing 7 / 7 cases</span>
+          </div>
+
+          <div class="sn-filter-bar" role="group" aria-label="Filter cases by disposition">
+            <button type="button" class="sn-filter-btn sn-micro" data-filter="all" aria-pressed="true">All (7)</button>
+            <button type="button" class="sn-filter-btn sn-micro" data-filter="EMPTY_DIFF" aria-pressed="false">EMPTY_DIFF (6)</button>
+            <button type="button" class="sn-filter-btn sn-micro" data-filter="TESTS_REJECTED" aria-pressed="false">TESTS_REJECTED (1)</button>
+            <button type="button" class="sn-filter-btn sn-micro" data-filter="recovered" aria-pressed="false">Attempt-2 Recovery (1)</button>
+          </div>
+
+          <div class="sn-table-wrap">
+            <table class="sn-table">
+              <thead>
+                <tr class="sn-micro">
+                  <th>#</th>
+                  <th>Case ID</th>
+                  <th>Symbol</th>
+                  <th>Sonar Issue Key</th>
+                  <th>Outcome</th>
+                  <th>Hold Reason</th>
+                  <th>Attempts</th>
+                  <th>Covered Survivor</th>
+                  <th>outcome.json SHA-256</th>
+                </tr>
+              </thead>
+              <tbody id="cases-tbody">
+                <tr data-reason="TESTS_REJECTED" data-recovered="true">
+                  <td class="sn-mono sn-muted">01</td>
+                  <td class="sn-mono">
+                    <span>case-789f61ef753e7917e15c1d7838d277a9</span>
+                    <button type="button" class="sn-copy-btn sn-micro" data-copy="case-789f61ef753e7917e15c1d7838d277a9">Copy</button>
+                  </td>
+                  <td class="sn-mono">parse</td>
+                  <td class="sn-mono">AaKCM8F5oyo25p_6uYOL</td>
+                  <td><span class="sn-stamp sn-stamp-vermilion sn-micro">HELD</span></td>
+                  <td class="sn-mono sn-vermilion" style="font-weight:700;">TESTS_REJECTED</td>
+                  <td class="sn-mono">
+                    <strong>2</strong>
+                    <span class="sn-stamp sn-stamp-emerald sn-micro" style="margin-left:4px;">RECOVERED</span>
+                  </td>
+                  <td><span class="sn-stamp sn-stamp-emerald sn-micro">PROVEN</span></td>
+                  <td class="sn-mono sn-muted" title="82fcbb98111f271562351ecdbfd60b292973b125850a567d226f1aa1d9efcdd9">82fcbb98111f</td>
+                </tr>
+
+                <tr data-reason="EMPTY_DIFF" data-recovered="false">
+                  <td class="sn-mono sn-muted">02</td>
+                  <td class="sn-mono">
+                    <span>case-5430b5451f2af390ffd62c58cca26d54</span>
+                    <button type="button" class="sn-copy-btn sn-micro" data-copy="case-5430b5451f2af390ffd62c58cca26d54">Copy</button>
+                  </td>
+                  <td class="sn-mono">format</td>
+                  <td class="sn-mono">AaKCM8NXoyo25p_6uYWJ</td>
+                  <td><span class="sn-stamp sn-stamp-vermilion sn-micro">HELD</span></td>
+                  <td class="sn-mono">EMPTY_DIFF</td>
+                  <td class="sn-mono">1</td>
+                  <td><span class="sn-stamp sn-stamp-emerald sn-micro">PROVEN</span></td>
+                  <td class="sn-mono sn-muted" title="c56633d8868e8edaf2583b0bb8e1e13e632db59bad828b582c4262b45ca2d674">c56633d8868e</td>
+                </tr>
+
+                <tr data-reason="EMPTY_DIFF" data-recovered="false">
+                  <td class="sn-mono sn-muted">03</td>
+                  <td class="sn-mono">
+                    <span>case-4787d44f9a80cb6ad7ea1f9cb7b9f73d</span>
+                    <button type="button" class="sn-copy-btn sn-micro" data-copy="case-4787d44f9a80cb6ad7ea1f9cb7b9f73d">Copy</button>
+                  </td>
+                  <td class="sn-mono sn-muted">—</td>
+                  <td class="sn-mono">AaKCM8F5oyo25p_6uYOO</td>
+                  <td><span class="sn-stamp sn-stamp-vermilion sn-micro">HELD</span></td>
+                  <td class="sn-mono">EMPTY_DIFF</td>
+                  <td class="sn-mono">1</td>
+                  <td><span class="sn-stamp sn-stamp-emerald sn-micro">PROVEN</span></td>
+                  <td class="sn-mono sn-muted" title="e69c0c71ee40e1770f6567ca8e86079344d1041044dbcea020c858b6226771f5">e69c0c71ee40</td>
+                </tr>
+
+                <tr data-reason="EMPTY_DIFF" data-recovered="false">
+                  <td class="sn-mono sn-muted">04</td>
+                  <td class="sn-mono">
+                    <span>case-757e922ebe105d5b93b9b9677915ec1a</span>
+                    <button type="button" class="sn-copy-btn sn-micro" data-copy="case-757e922ebe105d5b93b9b9677915ec1a">Copy</button>
+                  </td>
+                  <td class="sn-mono">parse</td>
+                  <td class="sn-mono">AaKCM8F5oyo25p_6uYOM</td>
+                  <td><span class="sn-stamp sn-stamp-vermilion sn-micro">HELD</span></td>
+                  <td class="sn-mono">EMPTY_DIFF</td>
+                  <td class="sn-mono">1</td>
+                  <td><span class="sn-stamp sn-stamp-emerald sn-micro">PROVEN</span></td>
+                  <td class="sn-mono sn-muted" title="d1df7d6127becc7ea7901d0a4213f8ef219eb6af754f6aa20886aca68e9fae6b">d1df7d6127be</td>
+                </tr>
+
+                <tr data-reason="EMPTY_DIFF" data-recovered="false">
+                  <td class="sn-mono sn-muted">05</td>
+                  <td class="sn-mono">
+                    <span>case-c66243e9064a00ec99b6ff756477bbea</span>
+                    <button type="button" class="sn-copy-btn sn-micro" data-copy="case-c66243e9064a00ec99b6ff756477bbea">Copy</button>
+                  </td>
+                  <td class="sn-mono">parse</td>
+                  <td class="sn-mono">AaKCM8F8oyo25p_6uYOQ</td>
+                  <td><span class="sn-stamp sn-stamp-vermilion sn-micro">HELD</span></td>
+                  <td class="sn-mono">EMPTY_DIFF</td>
+                  <td class="sn-mono">1</td>
+                  <td><span class="sn-stamp sn-stamp-emerald sn-micro">PROVEN</span></td>
+                  <td class="sn-mono sn-muted" title="8a848e29da05eebadf61d3035285779361d4e68dc346a4a161a7625abb16d99b">8a848e29da05</td>
+                </tr>
+
+                <tr data-reason="EMPTY_DIFF" data-recovered="false">
+                  <td class="sn-mono sn-muted">06</td>
+                  <td class="sn-mono">
+                    <span>case-ed4f5210a2d2d8eadd3e62093c01dce6</span>
+                    <button type="button" class="sn-copy-btn sn-micro" data-copy="case-ed4f5210a2d2d8eadd3e62093c01dce6">Copy</button>
+                  </td>
+                  <td class="sn-mono sn-muted">—</td>
+                  <td class="sn-mono">AaKCM8F5oyo25p_6uYON</td>
+                  <td><span class="sn-stamp sn-stamp-vermilion sn-micro">HELD</span></td>
+                  <td class="sn-mono">EMPTY_DIFF</td>
+                  <td class="sn-mono">1</td>
+                  <td><span class="sn-stamp sn-stamp-emerald sn-micro">PROVEN</span></td>
+                  <td class="sn-mono sn-muted" title="ee2211b03639fc74bf00af4eb7c3fd45d221b120c925e12db21efc6933c25e49">ee2211b03639</td>
+                </tr>
+
+                <tr data-reason="EMPTY_DIFF" data-recovered="false">
+                  <td class="sn-mono sn-muted">07</td>
+                  <td class="sn-mono">
+                    <span>case-f6ee81132c3abb06ce667365dadaca44</span>
+                    <button type="button" class="sn-copy-btn sn-micro" data-copy="case-f6ee81132c3abb06ce667365dadaca44">Copy</button>
+                  </td>
+                  <td class="sn-mono sn-muted">—</td>
+                  <td class="sn-mono">AaKCM8F5oyo25p_6uYOP</td>
+                  <td><span class="sn-stamp sn-stamp-vermilion sn-micro">HELD</span></td>
+                  <td class="sn-mono">EMPTY_DIFF</td>
+                  <td class="sn-mono">1</td>
+                  <td><span class="sn-stamp sn-stamp-emerald sn-micro">PROVEN</span></td>
+                  <td class="sn-mono sn-muted" title="9e74969b3fc976262c46c1fae95cc7a6d947997b883fa97811e774beec49784e">9e74969b3fc9</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="sn-mono sn-muted" style="font-size:11px;margin-top:8px;">
+            Note: Issue keys are cryptographically bound to each case ID via SHA-256(["m7-shift-2","live",issueKey]). Symbol cells marked "—" are omitted here rather than guessed because only explicitly verified symbol labels are shown.
+          </p>
+        </section>
+
+        <!-- ================================================================
+             SHEET 05: BUDGET, 8+1 AGENT USAGE & RECOVERY TELEMETRY
+             ================================================================ -->
+        <section id="budget" aria-labelledby="budget-heading">
+          <div class="sn-section-head">
+            <div>
+              <div class="sn-micro sn-vermilion">SHEET 05 // MODEL BUDGET &amp; DURABLE RECOVERY TELEMETRY</div>
+              <h2 id="budget-heading" class="sn-section-title">8+1 Agent Request Ledger, Token Accounting &amp; Attempt-2 Recovery</h2>
+            </div>
+            <span class="sn-stamp sn-stamp-emerald sn-micro">$0.00 PAID · FREE-ONLY LOCAL OLLAMA</span>
+          </div>
+
+          <div class="sn-budget-grid">
+            <!-- Role Breakdown -->
+            <div class="sn-panel">
+              <div class="sn-micro sn-muted">MEASURED LOCAL INFERENCE REQUESTS BY ROLE (73 TOTAL)</div>
+              <div class="sn-bar-list sn-mono">
+                <div class="sn-bar-row">
+                  <span>Net Builder (Tirion)</span>
+                  <div class="sn-bar-track"><div class="sn-bar-fill sn-bar-fill-vermilion" style="width:79.45%;"></div></div>
+                  <span style="text-align:right;font-weight:700;">58 reqs</span>
+                </div>
+                <div class="sn-bar-row">
+                  <span>Challenger (Omega)</span>
+                  <div class="sn-bar-track"><div class="sn-bar-fill" style="width:10.96%;"></div></div>
+                  <span style="text-align:right;font-weight:700;">8 reqs</span>
+                </div>
+                <div class="sn-bar-row">
+                  <span>Scout (Omega)</span>
+                  <div class="sn-bar-track"><div class="sn-bar-fill" style="width:9.59%;"></div></div>
+                  <span style="text-align:right;font-weight:700;">7 reqs</span>
+                </div>
+                <div class="sn-bar-row">
+                  <span class="sn-muted">Historian</span>
+                  <div class="sn-bar-track"><div class="sn-bar-fill" style="width:0%;"></div></div>
+                  <span class="sn-muted" style="text-align:right;">0 (det.)</span>
+                </div>
+                <div class="sn-bar-row">
+                  <span class="sn-muted">Prover</span>
+                  <div class="sn-bar-track"><div class="sn-bar-fill" style="width:0%;"></div></div>
+                  <span class="sn-muted" style="text-align:right;">0 (det.)</span>
+                </div>
+                <div class="sn-bar-row">
+                  <span class="sn-muted">Fixer (Locked)</span>
+                  <div class="sn-bar-track"><div class="sn-bar-fill" style="width:0%;"></div></div>
+                  <span class="sn-muted" style="text-align:right;">0 (locked)</span>
+                </div>
+                <div class="sn-bar-row">
+                  <span class="sn-muted">Gatekeeper</span>
+                  <div class="sn-bar-track"><div class="sn-bar-fill" style="width:0%;"></div></div>
+                  <span class="sn-muted" style="text-align:right;">0 (cap 0)</span>
+                </div>
+                <div class="sn-bar-row">
+                  <span class="sn-muted">Reporter</span>
+                  <div class="sn-bar-track"><div class="sn-bar-fill" style="width:0%;"></div></div>
+                  <span class="sn-muted" style="text-align:right;">0 (det.)</span>
+                </div>
+                <div class="sn-bar-row">
+                  <span class="sn-emerald">Investigator (9th)</span>
+                  <div class="sn-bar-track"><div class="sn-bar-fill sn-bar-fill-emerald" style="width:0%;"></div></div>
+                  <span class="sn-emerald" style="text-align:right;">0 (post)</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Budget & Recovery Summary -->
+            <div class="sn-panel">
+              <div class="sn-micro sn-muted">EXACT BUDGET, TOKENS &amp; RECOVERY RECEIPTS</div>
+              <dl class="sn-dl sn-mono" style="margin-top:14px;">
+                <div class="sn-dl-row">
+                  <dt>PAID SPEND (CENTS)</dt>
+                  <dd class="sn-emerald">$0.00 (0 cents)</dd>
+                </div>
+                <div class="sn-dl-row">
+                  <dt>TIRION SESSIONS</dt>
+                  <dd>13 sessions · 58 inference · 149 metadata</dd>
+                </div>
+                <div class="sn-dl-row">
+                  <dt>TOKENS MEASURED</dt>
+                  <dd>10,734 (in: 9,693 · out: 1,041)</dd>
+                </div>
+                <div class="sn-dl-row">
+                  <dt>REQUEST HEALTH</dt>
+                  <dd>0 failed · 0 failedMeta · <span class="sn-vermilion">2 uncertain</span></dd>
+                </div>
+                <div class="sn-dl-row">
+                  <dt>UNIQUE JOBS / ATTEMPTS</dt>
+                  <dd>7 unique jobs / 8 attempts</dd>
+                </div>
+                <div class="sn-dl-row">
+                  <dt>RECOVERY EVENT</dt>
+                  <dd>1 attempt-2 (case-789f61ef753e…)</dd>
+                </div>
+                <div class="sn-dl-row">
+                  <dt>SAVED WALL TIME</dt>
+                  <dd class="sn-muted">null (never inferred from clock gaps)</dd>
+                </div>
+                <div class="sn-dl-row">
+                  <dt>POST-SHIFT INVESTIGATOR</dt>
+                  <dd>DETERMINISTIC_FALLBACK · budget 0</dd>
+                </div>
+              </dl>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             SHEET 06: COBALT PLATE — HONEST INCIDENT LOG ("WHAT WENT WRONG FIRST")
+             ================================================================ -->
+        <section id="incidents" class="blueprint-plate" aria-labelledby="incidents-heading">
+          <div class="plate-head">
+            <div>
+              <div class="sn-micro blueprint-vermilion">DWG-INC-02 // HONEST ENGINEERING INCIDENT LOG</div>
+              <h2 id="incidents-heading" class="plate-title">What Went Wrong First — m7-shift-1 → PR #22 → m7-shift-2</h2>
+            </div>
+            <span class="sn-stamp sn-stamp-plate-cobalt sn-micro">ZERO CONCEALED DEFECTS</span>
+          </div>
+
+          <div class="sn-incident-grid">
+            <div class="blueprint-recess sn-incident-box">
+              <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
+                <span class="sn-micro blueprint-vermilion">TRIAL 01 // m7-shift-1 (DIAGNOSTIC)</span>
+                <span class="sn-stamp sn-stamp-plate-vermilion sn-micro">14:11–14:55 +03:00 · 0 PRs</span>
+              </div>
+              <p style="font-size:12.5px;" class="blueprint-muted">
+                Platform revision <code>896f26a</code> · Sealed cleanly with 0 PRs after exposing an upstream test-collection defect.
+              </p>
+              <ul class="sn-bullet-list">
+                <li>
+                  Surfaced upstream <code>src/parse/test.ts</code> duplicate <code>fullName</code> defect:
+                  <strong>539 collected tests vs. 535 unique IDs</strong>, causing <strong>5 <code>NO_VERIFIED_GAP</code> / inconclusive holds</strong>
+                  plus <strong>1 Scout <code>INVALID_AGENT_OUTPUT</code></strong> (only 1 of 7 reached covered survivor).
+                </li>
+                <li>
+                  <strong>Fix in PR #22 (<code>129532f</code>):</strong> Added deterministic <code>[#n]</code> occurrence qualification
+                  for duplicate upstream test IDs <em>without</em> weakening uniqueness gates, forbade spread syntax in Net Builder,
+                  and added Fixer Sonar context &amp; sanitized <code>validationReasons</code>.
+                </li>
+              </ul>
+            </div>
+
+            <div class="blueprint-recess sn-incident-box">
+              <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
+                <span class="sn-micro blueprint-emerald">TRIAL 02 // m7-shift-2 (POST-PR #22)</span>
+                <span class="sn-stamp sn-stamp-plate-emerald sn-micro">4h 12m 43s · 7/7 SURVIVORS</span>
+              </div>
+              <p style="font-size:12.5px;" class="blueprint-muted">
+                Platform revision <code>129532f</code> · Sealed cleanly with 0 unverified production edits.
+              </p>
+              <ul class="sn-bullet-list">
+                <li>
+                  <strong>Baselining fixed:</strong> All <strong>7 / 7</strong> cases cleared <code>BASELINING</code> with
+                  <strong>0 inconclusive</strong>, <strong>0 invalid</strong>, <strong>0 timeouts</strong>, and
+                  <strong>7 / 7 covered survivors</strong> proven.
+                </li>
+                <li>
+                  <strong>Safe fail-closed holds:</strong> Local Tirion test authoring yielded <strong>6 <code>EMPTY_DIFF</code></strong>
+                  holds and <strong>1 <code>TESTS_REJECTED</code></strong> hold (after 1 real attempt-2 recovery). Because no test killed
+                  its mutant, Fixer stayed locked and <strong>0 unverified edits</strong> touched production code.
+                </li>
+                <li>
+                  <strong>Transparent uncertainties:</strong> Ledger records <strong>2 <code>uncertainRequests</code></strong> (retained
+                  against budget). Post-shift Investigator (<code>sn investigate</code>) ran strictly in <code>DETERMINISTIC_FALLBACK</code>
+                  with <code>overnightBudgetUsed: 0</code>, reporting <code>UNKNOWN</code> where public <code>outcome.json</code> omits private trace.
+                </li>
+              </ul>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             SHEET 07: SEALED EVIDENCE ARTIFACT MANIFEST
+             ================================================================ -->
+        <section id="manifest" aria-labelledby="manifest-heading">
+          <div class="sn-section-head">
+            <div>
+              <div class="sn-micro sn-vermilion">SHEET 07 // CRYPTOGRAPHIC BUNDLE LINEAGE</div>
+              <h2 id="manifest-heading" class="sn-section-title">Sealed Shift Artifact Digests (m7-shift-2)</h2>
+            </div>
+            <span class="sn-mono sn-muted" style="font-size:12px;">26 sealed public files · SHA-256 verified</span>
+          </div>
+
+          <div class="sn-table-wrap">
+            <table class="sn-table" style="min-width:600px;">
+              <thead>
+                <tr class="sn-micro">
+                  <th>Sealed Bundle Path</th>
+                  <th>SHA-256 Digest</th>
+                </tr>
+              </thead>
+              <tbody class="sn-mono">
+                <tr>
+                  <td>manifest.json</td>
+                  <td>a67bdb1f47231a84c180cf18499f6e8a29921ea6677c83349f223ea7c8aa05b2</td>
+                </tr>
+                <tr>
+                  <td>summary.json</td>
+                  <td>b939800fea87f7d6e7c0bb25426fa418bb99d1cb371f169f349d3cdd680b7fc9</td>
+                </tr>
+                <tr>
+                  <td>events.jsonl</td>
+                  <td>17d0fefd201780f4e83311fd67b70177cf2aa6e00b19cb0d8a0e7d67b9e37180</td>
+                </tr>
+                <tr>
+                  <td>report.md</td>
+                  <td>8f2dff00df8eb41d35fe8c1a6ac9d5fdcdf8028f97345bda8c3128b1ff917622</td>
+                </tr>
+                <tr>
+                  <td>report.html</td>
+                  <td>1151357dc9dfe2f7c7609a680f3f9c2adb1cfb24f693292484525572c430776e</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+      </div>
+    </main>
+
+    <footer class="sn-footer">
+      <div class="sn-container sn-footer-inner sn-mono">
+        <span>SAFETY NET // COVER FIRST, THEN FIX · SHIFT m7-shift-2 PUBLIC MORNING REPORT</span>
+        <span>100% SELF-CONTAINED · ZERO EXTERNAL CDNS · PUBLIC RECEIPTS ONLY · NO LIVE PERMITS ISSUED</span>
+      </div>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      /* --------------------------------------------------------------------
+         1. Audit Light / Cobalt Blueprint Theme Toggle
+         -------------------------------------------------------------------- */
+      var root = document.documentElement;
+      var themeBtn = document.getElementById('theme-toggle');
+      var themeLbl = document.getElementById('theme-toggle-label');
+
+      function applyTheme(theme) {
+        var next = theme === 'blueprint' ? 'blueprint' : 'audit';
+        root.setAttribute('data-theme', next);
+        themeBtn.setAttribute('aria-pressed', String(next === 'blueprint'));
+        themeLbl.textContent = next === 'blueprint' ? 'Audit Light' : 'Cobalt Blueprint';
+        try {
+          window.sessionStorage.setItem('sn-report-theme', next);
+        } catch (_err) {
+          /* Ignore storage errors in sandboxed/offline contexts. */
+        }
+      }
+
+      try {
+        var saved = window.sessionStorage.getItem('sn-report-theme');
+        if (saved === 'blueprint' || saved === 'audit') applyTheme(saved);
+      } catch (_err) {
+        /* Keep default audit light theme. */
+      }
+
+      themeBtn.addEventListener('click', function () {
+        var current = root.getAttribute('data-theme');
+        applyTheme(current === 'blueprint' ? 'audit' : 'blueprint');
+      });
+
+      /* --------------------------------------------------------------------
+         2. 3-Step Maintainer Checklist Progress
+         -------------------------------------------------------------------- */
+      var checklist = document.getElementById('maintainer-checklist');
+      var progressStamp = document.getElementById('checklist-progress');
+
+      function syncChecklist() {
+        var items = checklist.querySelectorAll('.sn-check-item');
+        var done = 0;
+        for (var i = 0; i < items.length; i++) {
+          var box = items[i].querySelector('input[type="checkbox"]');
+          var checked = Boolean(box && box.checked);
+          items[i].setAttribute('data-done', String(checked));
+          if (checked) done++;
+        }
+        progressStamp.textContent = String(done) + ' / ' + String(items.length) + ' DONE';
+        progressStamp.className = 'sn-stamp sn-micro ' + (done === items.length ? 'sn-stamp-emerald' : 'sn-stamp-neutral');
+      }
+
+      checklist.addEventListener('change', syncChecklist);
+
+      /* --------------------------------------------------------------------
+         3. Interactive "What Unlocked the Fix?" 4-Gate + Stale-SHA Interlock
+            Mirrors packages/orchestration/src/permission-counterfactual.ts:
+              - evaluatePermissionIssuance(evidence)
+              - REVISION_MISMATCH check before issuance predicate
+         -------------------------------------------------------------------- */
+      var gateState = {
+        'mutation-proof': false,
+        'test-lock': false,
+        'required-verification': false,
+        'baseline-corroboration': true,
+        staleSha: false
+      };
+
+      function evaluateInterlock(state) {
+        if (state.staleSha) {
+          return {
+            verdict: 'DENIED',
+            reason: 'REVISION_MISMATCH',
+            detail: 'Target SHA diverged from decision-time snapshot; stale permits are automatically denied.'
+          };
+        }
+        if (!state['mutation-proof']) {
+          return {
+            verdict: 'DENIED',
+            reason: 'PROOF_DENIED',
+            detail: 'Missing valid mutation-proof receipt (baseline survival + 2 independent kills + removal control).'
+          };
+        }
+        if (!state['test-lock']) {
+          return {
+            verdict: 'DENIED',
+            reason: 'TEST_LOCK_MISSING_OR_INVALID',
+            detail: 'Missing SHA-256 locked test tree digest; Fixer cannot edit while tests are unlocked.'
+          };
+        }
+        if (!state['required-verification']) {
+          return {
+            verdict: 'DENIED',
+            reason: 'REQUIRED_VERIFICATION_MISSING_OR_INVALID',
+            detail: 'Missing additive-suite double pass, restored original pass, or pre-edit Challenger seal.'
+          };
+        }
+        return {
+          verdict: 'APPROVED',
+          reason: 'PERMISSION_GRANTED',
+          detail: state['baseline-corroboration']
+            ? 'All 3 required receipts valid and revision-bound (hypothetical replay; no live permit issued).'
+            : 'All 3 required receipts valid; baseline-corroboration is auxiliary and non-blocking.'
+        };
+      }
+
+      var receiptIds = ['mutation-proof', 'test-lock', 'required-verification', 'baseline-corroboration'];
+      var shortNames = {
+        'mutation-proof': 'MUTATION',
+        'test-lock': 'TEST-LOCK',
+        'required-verification': 'VERIFY'
+      };
+
+      var presetShift2Btn = document.getElementById('preset-shift2');
+      var presetFullBtn = document.getElementById('preset-fullproof');
+      var staleBtn = document.getElementById('toggle-stale-sha');
+      var detentPermitted = document.getElementById('detent-permitted');
+      var detentLocked = document.getElementById('detent-locked');
+      var verdictStamp = document.getElementById('interlock-verdict-stamp');
+      var explanationEl = document.getElementById('interlock-explanation');
+      var bitRevision = document.getElementById('bit-revision');
+
+      var wireMain = document.getElementById('wire-main');
+      var wireAux = document.getElementById('wire-aux');
+      var boxOutput = document.getElementById('box-output');
+      var lblOutputState = document.getElementById('lbl-output-state');
+      var lblOutputReason = document.getElementById('lbl-output-reason');
+
+      function renderInterlock() {
+        var result = evaluateInterlock(gateState);
+        var approved = result.verdict === 'APPROVED';
+        var mainColor = approved ? '#22c55e' : '#ff4d1c';
+
+        detentPermitted.setAttribute('data-active', approved ? 'permitted' : 'none');
+        detentLocked.setAttribute('data-active', approved ? 'none' : 'locked');
+
+        verdictStamp.textContent = 'HYPOTHETICAL: ' + result.verdict + ' · ' + result.reason;
+        verdictStamp.className = 'sn-stamp sn-micro ' + (approved ? 'sn-stamp-plate-emerald' : 'sn-stamp-plate-vermilion');
+        explanationEl.textContent = result.detail;
+
+        staleBtn.setAttribute('aria-pressed', String(gateState.staleSha));
+        staleBtn.textContent = gateState.staleSha ? 'Clear Stale SHA' : 'Simulate Stale SHA';
+
+        bitRevision.textContent = gateState.staleSha ? 'STALE · 00000000' : 'MATCH · 3cc28176';
+        bitRevision.className = gateState.staleSha ? 'blueprint-vermilion' : 'blueprint-emerald';
+
+        wireMain.setAttribute('stroke', mainColor);
+        boxOutput.setAttribute('stroke', mainColor);
+        boxOutput.setAttribute('fill', approved ? 'rgba(34,197,94,0.16)' : 'rgba(255,77,28,0.18)');
+        lblOutputState.setAttribute('fill', mainColor);
+        lblOutputState.textContent = approved ? 'PERMITTED' : 'LOCKED';
+        lblOutputReason.textContent = result.reason;
+
+        for (var i = 0; i < receiptIds.length; i++) {
+          var id = receiptIds[i];
+          var on = Boolean(gateState[id]);
+          var isAux = id === 'baseline-corroboration';
+          var color = on ? '#22c55e' : (isAux ? '#8cb0d6' : '#ff4d1c');
+
+          var sw = document.getElementById('sw-' + id);
+          sw.setAttribute('aria-checked', String(on));
+
+          var pill = document.getElementById('pill-' + id);
+          pill.textContent = on ? 'VALID' : 'WITHHELD';
+          pill.className = 'sn-stamp sn-micro ' + (on ? 'sn-stamp-plate-emerald' : (isAux ? 'sn-stamp-plate-neutral' : 'sn-stamp-plate-vermilion'));
+
+          var bit = document.getElementById('bit-' + id);
+          bit.textContent = (on ? '1' : '0') + ' · ' + (isAux ? 'AUX' : 'REQ');
+          bit.className = isAux ? 'blueprint-muted' : (on ? 'blueprint-emerald' : 'blueprint-vermilion');
+
+          var box = document.getElementById('box-' + id);
+          var lbl = document.getElementById('lbl-' + id);
+          box.setAttribute('stroke', color);
+          lbl.setAttribute('fill', color);
+
+          if (isAux) {
+            wireAux.setAttribute('stroke', color);
+            lbl.textContent = on ? 'AUX CORROBORATION: VALID' : 'AUX CORROBORATION: BYPASSED (NON-BLOCKING)';
+          } else {
+            lbl.textContent = shortNames[id] + ' ' + (on ? 'CLOSED' : 'OPEN');
+          }
+        }
+
+        var isShift2 = !gateState['mutation-proof'] && !gateState['test-lock'] && !gateState['required-verification'] && gateState['baseline-corroboration'] && !gateState.staleSha;
+        var isFullProof = gateState['mutation-proof'] && gateState['test-lock'] && gateState['required-verification'] && gateState['baseline-corroboration'] && !gateState.staleSha;
+        presetShift2Btn.setAttribute('aria-pressed', String(isShift2));
+        presetFullBtn.setAttribute('aria-pressed', String(isFullProof));
+      }
+
+      for (var r = 0; r < receiptIds.length; r++) {
+        (function (id) {
+          var sw = document.getElementById('sw-' + id);
+          sw.addEventListener('click', function () {
+            gateState[id] = !gateState[id];
+            renderInterlock();
+          });
+        })(receiptIds[r]);
+      }
+
+      staleBtn.addEventListener('click', function () {
+        gateState.staleSha = !gateState.staleSha;
+        renderInterlock();
+      });
+
+      presetShift2Btn.addEventListener('click', function () {
+        gateState['mutation-proof'] = false;
+        gateState['test-lock'] = false;
+        gateState['required-verification'] = false;
+        gateState['baseline-corroboration'] = true;
+        gateState.staleSha = false;
+        renderInterlock();
+      });
+
+      presetFullBtn.addEventListener('click', function () {
+        gateState['mutation-proof'] = true;
+        gateState['test-lock'] = true;
+        gateState['required-verification'] = true;
+        gateState['baseline-corroboration'] = true;
+        gateState.staleSha = false;
+        renderInterlock();
+      });
+
+      renderInterlock();
+
+      /* --------------------------------------------------------------------
+         4. Case Ledger Filter & Copy Case ID
+         -------------------------------------------------------------------- */
+      var filterBtns = document.querySelectorAll('.sn-filter-btn');
+      var caseRows = document.querySelectorAll('#cases-tbody tr');
+      var casesCounter = document.getElementById('cases-counter');
+
+      function applyFilter(filter) {
+        var shown = 0;
+        for (var i = 0; i < caseRows.length; i++) {
+          var row = caseRows[i];
+          var reason = row.getAttribute('data-reason');
+          var recovered = row.getAttribute('data-recovered') === 'true';
+          var match = filter === 'all' || (filter === 'recovered' ? recovered : reason === filter);
+          row.hidden = !match;
+          if (match) shown++;
+        }
+        casesCounter.textContent = 'Showing ' + String(shown) + ' / ' + String(caseRows.length) + ' cases';
+        for (var b = 0; b < filterBtns.length; b++) {
+          filterBtns[b].setAttribute('aria-pressed', String(filterBtns[b].getAttribute('data-filter') === filter));
+        }
+      }
+
+      for (var f = 0; f < filterBtns.length; f++) {
+        (function (btn) {
+          btn.addEventListener('click', function () {
+            applyFilter(btn.getAttribute('data-filter') || 'all');
+          });
+        })(filterBtns[f]);
+      }
+
+      var copyBtns = document.querySelectorAll('.sn-copy-btn');
+      for (var c = 0; c < copyBtns.length; c++) {
+        (function (btn) {
+          btn.addEventListener('click', function () {
+            var value = btn.getAttribute('data-copy') || '';
+            if (!value || !navigator.clipboard || !navigator.clipboard.writeText) return;
+            navigator.clipboard.writeText(value).then(function () {
+              btn.textContent = 'Copied';
+              window.setTimeout(function () {
+                btn.textContent = 'Copy';
+              }, 1400);
+            }).catch(function () {
+              /* Ignore clipboard denial on non-HTTPS origins. */
+            });
+          });
+        })(copyBtns[c]);
+      }
+    })();
+  </script>
+</body>
+</html>
