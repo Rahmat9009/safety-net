@@ -128,14 +128,99 @@ it('B08/B10: local-fixture safe refactor reaches PR_PENDING with independent com
     expect(prompts).toHaveLength(1);
     const lines = options.files[file]!.trimEnd().split('\n');
     expect(JSON.parse(prompts[0]!)).toMatchObject({
-      action: expect.stringMatching(/sourceContext.*targetSpan.*Step 1: call read_slice.*sourceSlice.*Step 2: call apply_patch.*authorized region.*locked tests/u),
-      file, symbol: 'distanceLabel', contract: options.publicContract,
-      targetSpan: { startLine: 3, endLine: 3 }, sourceSlice: { start_line: 1, end_line: 12 },
-      sourceContext: lines.map((text, index) => ({ line: index + 1, text })),
+      action: expect.stringMatching(/Create ONLY replaceFile.*create_file.*targetLines.*locked tests/u),
+      file, replaceFile: 'safety-net-replace.ts', symbol: 'distanceLabel', contract: options.publicContract,
+      targetSpan: { startLine: 3, endLine: 3 }, targetLines: lines[2],
+      sourceContext: lines.slice(0, 6).map((text, index) => ({ line: index + 1, text })),
     });
-    expect(JSON.parse(prompts[0]!).action).not.toContain('if needed, call read_slice');
+    expect(JSON.parse(prompts[0]!).action).toContain('Do not use read_slice');
   } finally { await rm(folder, { recursive: true, force: true }); }
 }, 50_000);
+
+it('passes replacePath/replaceSpan, records Fixer onWriterFailure, and persists non-NULL rejection receipts', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'local-fixture-debt-fixer-diag-'));
+  try {
+    const dbPath = join(folder, 'm4.db');
+    const { options } = await fixture(dbPath, 'distanceLabel');
+    const seenInvocations: Array<{ replacePath?: string; replaceSpan?: { startLine: number; endLine: number } }> = [];
+    const failures: Array<{ attempt: number; code: string; workspaceBytesChanged?: boolean }> = [];
+    const result = await runDebtSurgeons({
+      ...options,
+      onWriterFailure: ({ attempt, code, workspaceBytesChanged }) => {
+        failures.push({ attempt, code, ...(workspaceBytesChanged === undefined ? {} : { workspaceBytesChanged }) });
+      },
+      worker: async invocation => {
+        seenInvocations.push({
+          ...(invocation.replacePath ? { replacePath: invocation.replacePath } : {}),
+          ...(invocation.replaceSpan ? { replaceSpan: invocation.replaceSpan } : {}),
+        });
+        throw new Error('WORKER_TIMEOUT');
+      },
+    });
+    expect(result).toMatchObject({ state: 'HELD', reason: 'SOURCE_EDIT_REJECTED' });
+    expect(seenInvocations).toEqual([{ replacePath: 'safety-net-replace.ts', replaceSpan: { startLine: 3, endLine: 3 } }]);
+    expect(failures).toEqual([{ attempt: 1, code: 'WORKER_TIMEOUT' }]);
+    const store = new NetBuildersStore(dbPath);
+    try {
+      const rows = store['db'].prepare('SELECT id, payload FROM m3_writer_receipts').all() as Array<{ id: string; payload: string | null }>;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.payload).not.toBeNull();
+      expect(JSON.parse(rows[0]!.payload!)).toEqual({ rejection: 'WORKER_TIMEOUT' });
+    } finally { store.close(); }
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
+
+it('retries Fixer once on EMPTY_DIFF with sanitized feedback and S8786/S5850 guidance, then reaches PR_PENDING', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'local-fixture-debt-retry-empty-'));
+  try {
+    const dbPath = join(folder, 'm4.db');
+    const { options, good } = await fixture(dbPath, 'distanceLabel');
+    const seenPrompts: string[] = [];
+    const result = await runDebtSurgeons({
+      ...options,
+      findingRule: 'typescript:S8786',
+      findingMessage: 'Simplify this regular expression to reduce its runtime.',
+      worker: async ({ root, prompt }, attempt) => {
+        seenPrompts.push(prompt);
+        if (attempt === 1) throw new Error('EMPTY_DIFF');
+        await writeFile(join(root, file), good);
+        return ok;
+      },
+    });
+    expect(result).toMatchObject({ state: 'PR_PENDING', retries: 1 });
+    expect(seenPrompts).toHaveLength(2);
+    const first = JSON.parse(seenPrompts[0]!) as { action: string; feedback?: unknown };
+    const second = JSON.parse(seenPrompts[1]!) as { action: string; feedback?: { category: string; message?: string } };
+    expect(first.action).toContain('do NOT copy targetLines unchanged');
+    expect(first.action).toContain('For typescript:S8786');
+    expect(first.feedback).toBeUndefined();
+    expect(second.feedback).toMatchObject({ category: 'EMPTY_DIFF', message: expect.stringContaining('EMPTY_DIFF') });
+  } finally { await rm(folder, { recursive: true, force: true }); }
+}, 50_000);
+
+it.each(['ANALYZER_SUPPRESSION', 'UNSUPPORTED_SOURCE_ESCAPE', 'UNAUTHORIZED_DIFF', 'WORKER_TIMEOUT'] as const)(
+  'keeps %s strictly fail-closed on Fixer attempt 1 without retry',
+  async code => {
+    const folder = await mkdtemp(join(tmpdir(), 'local-fixture-debt-fail-closed-'));
+    try {
+      const dbPath = join(folder, 'm4.db');
+      const { options } = await fixture(dbPath, 'distanceLabel');
+      const attempts: number[] = [];
+      const result = await runDebtSurgeons({
+        ...options,
+        findingRule: 'typescript:S5850',
+        worker: async ({ prompt }, attempt) => {
+          attempts.push(attempt);
+          expect(JSON.parse(prompt).action).toContain('For typescript:S5850');
+          throw new Error(code);
+        },
+      });
+      expect(result).toMatchObject({ state: 'HELD', reason: 'SOURCE_EDIT_REJECTED', retries: 0 });
+      expect(attempts).toEqual([1]);
+      expectRevoked(options);
+    } finally { await rm(folder, { recursive: true, force: true }); }
+  },
+);
 
 it('includes the Sonar rule ID and sanitized finding message in the Fixer prompt', async () => {
   const folder = await mkdtemp(join(tmpdir(), 'local-fixture-debt-finding-prompt-'));

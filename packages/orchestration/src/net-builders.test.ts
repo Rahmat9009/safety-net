@@ -10,7 +10,7 @@ import { fixture as gatekeeperFixture, newState, policy } from '../../../tests/f
 import { buildChallengePlan, environmentDigest, PrivateChallengeStore } from '../../challenger/src/index.js';
 import { parseStrykerReport, type MutatedRun, type SuiteRun } from '../../mutation/src/index.js';
 import { validateTestEdit } from '../../workers/src/index.js';
-import { digestText, GatekeeperStore, NetBuildersStore, PublicationController, runDebtSurgeons, runNetBuilders,
+import { buildDeferredPublicationTree, digestText, GatekeeperStore, NetBuildersStore, PublicationController, runDebtSurgeons, runNetBuilders,
   type NetBuildersOptions, type PublicationRequest } from './index.js';
 import { proverKey, repairKey, type AcceptedRepair } from './publication-evidence.js';
 
@@ -606,6 +606,39 @@ describe('M3/M4 to M5 publication (local fixture)', () => {
     await expect(f.open().resume(request.caseId)).resolves.toMatchObject({ state: 'PR_PENDING', reason: 'PERMISSION_UNVERIFIED' });
     expect([f.state.pushes, f.state.creates, f.state.publications, f.state.supersessions]).toEqual([1, 1, 1, 1]);
     expect(f.state.verifications[0]?.conclusion).toBe('failure');
+  });
+
+  it('publishes an offline-sealed PR_PENDING repair post-cutoff via buildDeferredPublicationTree and start(allowPostCutoffReconciliation)', async () => {
+    const f = await platform('offline-deferred');
+    const artifacts = new PrivateChallengeStore(f.path);
+    const key = repairKey(request.caseId, request.revision);
+    const accepted = artifacts.read<AcceptedRepair>(key, 'accepted')!;
+    const deadline = accepted.deadline;
+    artifacts.close();
+    // Simulate offline PR_PENDING where engineering.gitTree holds testedTree only (no commits built yet).
+    const offlineAccepted: AcceptedRepair = {
+      ...accepted,
+      engineering: { ...accepted.engineering, gitTree: { base: accepted.engineering.gitTree!.base, testedTree: accepted.engineering.gitTree!.testedTree } },
+    };
+    const offlineStore = new PrivateChallengeStore(f.path);
+    try { offlineStore.save(key, 'accepted', offlineAccepted, true); } finally { offlineStore.close(); }
+
+    const tree = buildDeferredPublicationTree({ dbPath: f.path, directory, caseId: request.caseId, revision: request.revision });
+    expect(tree).toBeDefined();
+    expect(tree!.testedTree).toBe(request.tree.testedTree);
+    f.state.scan.headSha = tree!.head;
+    f.state.sonars[0]!.head_sha = tree!.head;
+
+    // Move clock past the original shift deadline to prove post-cutoff online reconciliation works without weakening pre-deadline checks.
+    let now = deadline + 120 * 60_000;
+    const clock = { now: () => now, random: () => 0.5, sleep: async (ms: number) => { now += ms; } };
+    await expect(f.open(clock).start({ caseId: request.caseId, revision: request.revision, tree: tree!, treeBinding: 'deferred-commits' }))
+      .resolves.toMatchObject({ reason: 'PUBLICATION_DEADLINE_EXPIRED' });
+    await expect(f.open(clock).start(
+      { caseId: request.caseId, revision: request.revision, tree: tree!, treeBinding: 'deferred-commits' },
+      { allowPostCutoffReconciliation: true },
+    )).resolves.toMatchObject({ state: 'READY_FOR_REVIEW', pr: 1 });
+    expect([f.state.pushes, f.state.creates, f.state.publications]).toEqual([1, 1, 1]);
   });
 
   it.each([false, true])('reconciles durable publication after cutoff without accepting a moved base (%s)', async moved => {

@@ -428,3 +428,42 @@ it.each([[503, 4], [401, 1]] as const)('bounds retries for Sonar HTTP %s to %s c
   expect(fetch).toHaveBeenCalledTimes(calls);
   expect(sleep.mock.calls.flat()).toEqual(status === 503 ? [250, 500, 1000] : []);
 });
+
+it('makes zero external network calls in doctor, plan, and prepare when publication.enabled is false even with SONAR_TOKEN set', async () => {
+  options['publication'] = { enabled: false };
+  options['calibration'] = 'calibration.json';
+  await writeFile(join(root, 'calibration.json'), JSON.stringify({ schemaVersion: 1, revision, cases: [{ issueKey: formatIssue,
+    sourceHash: digestText(source), contractId: 'format demo', decisionId: 'boundary', publicContract: 'Long at five.', baselineMs: 10,
+    faultControls: [{ args: [5], mapping: { originalFaultId: 'c'.repeat(64), testId: 'boundary', assertionId: 'label',
+      operator: '<', replacement: '<=', threshold: 5, expected: 'long', actual: 'short' } }],
+    challengeAxes: [Array.from({ length: 128 }, (_, i) => i)] }] }));
+  env['SONAR_TOKEN'] = 'fixture_sonar_offline';
+  await configure();
+  const seenUrls: string[] = [];
+  const fetch = vi.fn<typeof globalThis.fetch>(async input => {
+    const url = new URL(String(input));
+    seenUrls.push(url.href);
+    if (url.hostname !== '127.0.0.1' && url.hostname !== '::1') {
+      throw new Error(`EXTERNAL_NETWORK_FORBIDDEN: ${url.origin}`);
+    }
+    if (url.pathname === '/api/tags') return Response.json({ models: [{ name: model }] });
+    if (url.pathname === '/api/chat') return Response.json({ done: true, done_reason: 'unload' });
+    throw new Error(`UNEXPECTED_LOOPBACK_PATH: ${url.pathname}`);
+  });
+  const live = createDateFnsLivePorts({ env, fetch, bwrap: toolsReady });
+  const docSettings = await settings('doctor');
+  await expect(live.doctor(docSettings)).resolves.toMatchObject({ ready: true });
+  const planOut = vi.fn<(text: string) => void>();
+  await expect(runCli(['plan', '--config', configPath, '--issue', formatIssue, '--json'], { cwd: root, env, live, write: planOut }))
+    .resolves.toBe(0);
+  expect(JSON.parse(planOut.mock.calls[0]![0])).toMatchObject({ plannedIssueKeys: [formatIssue] });
+  const prepared = await live.prepare({
+    settings: await settings('run', '--issue', formatIssue),
+    dbPath: join(root, 'state.sqlite'),
+    deadline: Date.now() + 30_000,
+  });
+  expect(prepared.cases).toHaveLength(1);
+  expect(prepared.cases[0]!.publicationFor).toBeUndefined();
+  expect(prepared.cases[0]!.options.publicationTarget).toEqual({ repo: DATE_FNS_REPO, project: DATE_FNS_PROJECT });
+  expect(seenUrls.every(href => new URL(href).hostname === '127.0.0.1')).toBe(true);
+});

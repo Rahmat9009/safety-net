@@ -82,7 +82,23 @@ describe('model-backed Scout via Omega', () => {
       for (const value of [candidate.message, candidate.baselineSha, candidate.sourceHash, candidate.scope.testPath, artifact]) expect(text).not.toContain(value);
       expect(text).toContain('one short sentence, strictly under 160 characters');
       expect(text).toContain('verbatim from allowedArtifacts');
+      expect(text).toContain('Copy selectedIssueKey verbatim from candidates[].issueKey');
       expect(text).toContain('"observedAtMs":42');
+      expect(request.responseFormat).toEqual({
+        type: 'json_schema',
+        name: 'scout',
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['selectedIssueKey', 'decisionLinkReason', 'riskAssessment', 'artifactRefs'],
+          properties: {
+            selectedIssueKey: { type: 'string', enum: [candidate.issueKey] },
+            decisionLinkReason: { type: 'string', minLength: 1, maxLength: 240 },
+            riskAssessment: { type: 'string', enum: ['low', 'medium', 'high'] },
+            artifactRefs: { type: 'array', minItems: 1, maxItems: 16, items: { type: 'string', enum: [token(scoutScope)] } },
+          },
+        },
+      });
       return reply(scoutReply);
     });
     await expect(runOmegaScout({ ...input, candidates: [candidate], modelId: 'registry-alias', now: () => 42 })).resolves.toEqual({
@@ -139,6 +155,7 @@ describe('model-backed Scout via Omega', () => {
     await expect(runOmegaScout({ ...input, candidates: [candidate] })).resolves.toMatchObject({ status: 'SELECTED', attempts: 2 });
     const correction = prompt(generate.mock.calls[1]![0]);
     expect(correction).toContain('selectedIssueKey: not_in_candidates');
+    expect(correction).toContain(`Valid selectedIssueKey values: ${candidate.issueKey}`);
     expect(correction).not.toContain(unapprovedKey);
   });
 
@@ -291,7 +308,23 @@ describe('isolated model-backed Challenger via Omega', () => {
     expect(correction).toContain(violation);
     expect(correction).not.toContain('UNTRUSTED_GENERATOR_ID');
     expect(correction).toContain('"allowedGenerators":["boundary","neighbor"]');
+    expect(correction).toContain('Valid selectedGenerators values: boundary, neighbor');
     expect(correction).toContain(`Valid artifact aliases: ${planReply.artifactRefs[0]}`);
+    expect(generate.mock.calls[0]![0].responseFormat).toEqual({
+      type: 'json_schema',
+      name: 'challenger_plan',
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['selectedGenerators', 'focusAreas', 'shortReason', 'artifactRefs'],
+        properties: {
+          selectedGenerators: { type: 'array', minItems: 1, maxItems: 2, items: { type: 'string', enum: ['boundary', 'neighbor'] } },
+          focusAreas: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string', minLength: 1, maxLength: 240 } },
+          shortReason: { type: 'string', minLength: 1, maxLength: 240 },
+          artifactRefs: { type: 'array', minItems: 1, maxItems: 16, items: { type: 'string', enum: [planReply.artifactRefs[0]] } },
+        },
+      },
+    });
     for (const withheld of [artifact, unobserved, 'A99-9ABC']) expect(correction).not.toContain(withheld);
     expect(kinds(budgetStore)).toEqual(['omega', 'schema_retry']);
     expect(budgetStore.getSnapshot('shift')).toMatchObject({ byRole: { Challenger: 2, Scout: 0 } });

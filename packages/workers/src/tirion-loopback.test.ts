@@ -739,6 +739,63 @@ describe('loopback driver with Node child processes', () => {
     }, { lockedPath: testPath });
   });
 
+  it('splices single-tool scoped replacePath over replaceSpan with num_ctx=8192 and preserves surrounding bytes', async () => {
+    await withTemp(async dir => {
+      const executable = await fakeTirion(dir);
+      const stateDir = join(dir, 'state');
+      const socketPath = join(dir, 'ollama.sock');
+      const replacePath = 'safety-net-replace.ts';
+      const lockedFiles = { ...files, [testPath]: edited };
+      const acceptedTreeDigest = await withTestWorkspace(lockedFiles, testPath, async workspace => workspace.acceptedDigest);
+      const testDiffDigest = sha256(edited);
+      const start = source.indexOf('n <= 5');
+      const scope = { symbol: 'threshold', span: { start, end: start + 'n <= 5'.length } };
+      const sourceLines = source.trimEnd().split('\n');
+      const fixedLines = fixed.trimEnd().split('\n');
+      const targetLineNumber = sourceLines.findIndex(line => line.includes('n <= 5')) + 1;
+      const replacementLine = fixedLines[targetLineNumber - 1]!;
+      const prompt = 'Replace targetLines only.';
+      let seenSettings = '';
+      let seenInstructions = '';
+      let seenArgv: readonly string[] = [];
+      const makeDriver = (script: string) => {
+        const spawn = vi.fn<NonNullable<TirionLoopbackOptions['spawn']>>((_file, argv, opts) => {
+          const staging = dirname(String(opts.cwd));
+          seenSettings = readFileSync(join(staging, 'settings.toml'), 'utf8');
+          seenInstructions = readFileSync(join(staging, 'instructions'), 'utf8');
+          seenArgv = argv;
+          return spawnChild(process.execPath, ['--input-type=commonjs', '-e', script], opts);
+        });
+        return createTirionLoopbackDriver({ executable, model, stateDir, socketPath, spawn });
+      };
+      const result = await runScopedSourceEdit({
+        files: lockedFiles, sourcePath, testPath, replacePath, replaceSpan: { startLine: targetLineNumber, endLine: targetLineNumber },
+        acceptedTreeDigest, testDiffDigest, scope, timeoutMs: testRequest.timeoutMs, prompt,
+      }, checkWriteback(checkUnchanged(makeDriver(nodeEdit(replacePath, `${replacementLine}\n`, prompt)), { [testPath]: edited }), fixed));
+      expect(result.source).toBe(fixed);
+      expect(seenSettings).toContain('num_ctx = 8192');
+      expect(seenSettings).toContain('keep_alive = "5m"');
+      expect(seenInstructions).toContain(`Create ONLY ${replacePath}`);
+      expect(seenInstructions).toContain('NEVER call read_slice');
+      expect(seenArgv.filter((arg, index) => seenArgv[index - 1] === '--allow-tool')).toEqual(['apply_patch']);
+      expect(seenArgv.some((arg, index) => arg === '--ro-bind' && seenArgv[index + 2] === `/work/${sourcePath}`)).toBe(true);
+
+      // Unchanged replacement line fails closed as EMPTY_DIFF.
+      await expect(runScopedSourceEdit({
+        files: lockedFiles, sourcePath, testPath, replacePath, replaceSpan: { startLine: targetLineNumber, endLine: targetLineNumber },
+        acceptedTreeDigest, testDiffDigest, scope, timeoutMs: testRequest.timeoutMs, prompt,
+      }, checkUnchanged(makeDriver(nodeEdit(replacePath, `${sourceLines[targetLineNumber - 1]!}\n`, prompt)), lockedFiles)))
+        .rejects.toThrow('EMPTY_DIFF');
+
+      // Stray file alongside replacePath fails closed as UNAUTHORIZED_DIFF.
+      await expect(runScopedSourceEdit({
+        files: lockedFiles, sourcePath, testPath, replacePath, replaceSpan: { startLine: targetLineNumber, endLine: targetLineNumber },
+        acceptedTreeDigest, testDiffDigest, scope, timeoutMs: testRequest.timeoutMs, prompt,
+      }, checkUnchanged(makeDriver(nodeEdit(replacePath, `${replacementLine}\n`, prompt, "writeFileSync('stray.ts', 'nope');")), lockedFiles)))
+        .rejects.toThrow('UNAUTHORIZED_DIFF');
+    });
+  });
+
   it.each([
     ['a stray staging file', "writeFileSync('stray.ts', 'stray file');"],
     ['a stray staging symlink', `symlinkSync(${JSON.stringify(testPath)}, 'stray.ts');`],
