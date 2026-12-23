@@ -1,5 +1,6 @@
 import { AgentRoleSchema, CASE_STATES } from '@safety-net/domain';
 import { z } from 'zod';
+import { permissionDecisionSnapshotSchema } from '../../domain/src/permission-decision-evidence.js';
 import { redactPublicText, redactPublicValue, scanForLeaks, type PublicValue } from './redact.js';
 
 export type BundleErrorCode = 'INVALID_INPUT' | 'INVALID_EVENT' | 'SHIFT_MISMATCH' | 'INVALID_FOLLOWUP' |
@@ -44,6 +45,7 @@ export const outcomeSchema = identity.extend({ caseId: id, outcome: z.enum([...C
   proofSummary: z.strictObject({ baselineRuns: count, additiveRuns: count, strengthenedRuns: count,
     removalRestoredSurvivor: z.boolean() }).optional(),
   nextAction: display.optional(), mergeRevision: id.optional(), review: review.optional(), faults: z.array(fault).optional(),
+  permissionDecisionSnapshot: permissionDecisionSnapshotSchema.optional(),
   tirionSessions: z.array(z.strictObject({ sessionKey: display, role: z.enum(['Net Builder', 'Fixer']),
     reservedAtMs: count, requests: count, metadataRequests: count })).optional(),
   job: z.strictObject({ jobKey: id, attempts: count }).optional() })

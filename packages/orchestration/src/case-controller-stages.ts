@@ -5,7 +5,7 @@ import { canonicalSerialize, environmentDigest, PrivateChallengeStore, sealedDig
 import { BudgetExhaustedError, type ModelBudgetStore } from './budget-store.js';
 import { runCaseComputeExclusive } from './case-compute-lane.js';
 import type { CaseCommitIntent, CaseControllerOptions, CaseOutcomeReport } from './case-controller.js';
-import { publicChallenge, publicFaultEvidence, publicHistory, publicReview } from './case-evidence.js';
+import { publicChallenge, publicFaultEvidence, publicHistory, publicPermissionEvidence, publicReview } from './case-evidence.js';
 import { runDebtSurgeons } from './debt-surgeons.js';
 import type { DurableToolJournal, HandoffLedgerStore } from './durable-tool-journal.js';
 import type { Handoff } from './handoff.js';
@@ -207,7 +207,8 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
         if (stored && sealedDigest(stored) === permission.publicationProverDigest) prover = stored;
       } finally { artifacts.close(); }
     }
-    progress.publicEvidence = { ...progress.publicEvidence, ...(net.history ? { history: publicHistory(net.history) } : {}),
+    progress.publicEvidence = { ...progress.publicEvidence, ...publicPermissionEvidence(net.permissionDecisionSnapshot),
+      ...(net.history ? { history: publicHistory(net.history) } : {}),
       ...(net.gap ? publicFaultEvidence(net.gap.faults, net.transitions.includes('GAP_CONFIRMED'), prover) : {}) };
     progress.netBuilders = { state: net.state, transitions: net.transitions, ...(net.reason ? { reason: net.reason } : {}),
       ...(net.permission ? { certificateDigest: net.permission.certificateDigest } : {}) };

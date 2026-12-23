@@ -10,6 +10,8 @@ export * from './omega-agents.js';
 export * from './omega-model-roles.js';
 export * from './net-builders.js';
 export * from './net-builders-store.js';
+export { evaluateCounterfactualPermission, evaluatePermissionIssuance, type PermissionDecisionSnapshot, type ProofReceiptSummary,
+  type CounterfactualEvaluationRequest, type CounterfactualEvaluationResult } from './permission-counterfactual.js';
 export * from './repair-gates.js';
 export * from './debt-surgeons.js';
 export * from './gatekeeper.js';
