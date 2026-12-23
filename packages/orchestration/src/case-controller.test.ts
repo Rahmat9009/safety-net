@@ -10,14 +10,14 @@ import * as integrations from '@safety-net/integrations';
 import { buildPatchedGitTree, buildTwoStageCommits, RemoteError, type PublicationTree } from '@safety-net/integrations';
 import { searchHistory } from '../../history/src/index.js';
 import ts from 'typescript';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fixture as remoteFixture, issue, newState, ownerMerge, policy } from '../../../tests/fixtures/gatekeeper-platform.js';
 import * as challenger from '../../challenger/src/index.js';
 import { buildChallengePlan, environmentDigest, PrivateChallengeStore } from '../../challenger/src/index.js';
 import { parseStrykerReport, type MutatedRun } from '../../mutation/src/index.js';
 import { digestText, DurableToolJournal, GatekeeperStore, HandoffLedgerStore, ModelBudgetStore, NetBuildersStore, PublicationController,
   caseControllerInputDigest, createShiftCheckpoint, resumeCaseController, ROLE_POLICY_VERSION, runCaseComputeExclusive,
-  runCaseController, runProductionShift, ShiftQueueStore, type CaseControllerOptions, type CaseOutcomeReport } from './index.js';
+  runCaseController, runProductionShift, ShiftQueueStore, WorkerDiagnosticsStore, type CaseControllerOptions, type CaseOutcomeReport } from './index.js';
 import { getRoleDigest } from './role-instructions.js';
 import { proverKey, type ProverArtifact } from './publication-evidence.js';
 
@@ -622,7 +622,7 @@ it('charges and journals a distinct Net Builder session and proof handoff on ret
   expect(result.handoffs.filter(entry => entry.envelope.requestedAction === 'VERIFY_TESTS')
     .map(entry => entry.envelope.jobKey.split(':').slice(1).join(':'))).toEqual(['VERIFY_TESTS', 'VERIFY_TESTS:2']);
   const retryPrompt = f.netBuilder.mock.calls[1]![0].prompt;
-  expect(JSON.parse(retryPrompt).feedback).toEqual({ code: 'DATE_FNS_PROOF_INPUT_MISMATCH' });
+  expect(JSON.parse(retryPrompt).feedback).toMatchObject({ code: 'DATE_FNS_PROOF_INPUT_MISMATCH', message: expect.any(String) });
   expect(retryPrompt).not.toContain(secret);
   reported(await resumeCaseController(f.options), 'PR_PENDING');
   expect(f.netBuilder).toHaveBeenCalledTimes(2);
@@ -894,4 +894,226 @@ it('completes the full downstream pipeline with occurrence-qualified duplicate t
       expect(permit?.lockedTestIds).toEqual([...qualifiedPriorIds, edge]);
     } finally { db.close(); }
   } finally { permits.close(); }
+});
+
+describe('P0-2: lease-loss fencing and incomplete writer receipt recovery', () => {
+  const emptySuccess = (sessionId: string) => ({
+    code: 0,
+    stdout: JSON.stringify({
+      schema_version: 1, exit_code: 0, session_id: sessionId, outcome: { status: 'completed' },
+      sandbox_degraded: false, approval_bypass: false, tools: { denials: 0 },
+      permissions: { mode: 'fail-on-ask' }, provider: 'mock-loopback', effective_model: 'test',
+    }),
+  });
+
+  function expireAfterAttempt1Receipt(clock: { ms: number }) {
+    const origWriteOnce = NetBuildersStore.prototype.writeOnce;
+    let expired = false;
+    return vi.spyOn(NetBuildersStore.prototype, 'writeOnce').mockImplementation(async function (this: NetBuildersStore, id, execute, hooks) {
+      const result = await origWriteOnce.call(this, id, execute, hooks);
+      if (!expired && id.endsWith(':test-writer')) {
+        expired = true;
+        // Attempt 1 committed {"rejection":"EMPTY_DIFF"}; now simulate 130s host pause before Attempt 2!
+        clock.ms += 130_000;
+      }
+      return result;
+    });
+  }
+
+  it('preserves STALE_LEASE_TOKEN on lease expiry between Net Builder attempts, prevents NULL receipt/HELD commit, and completes Attempt 2 on recovery', async () => {
+    const s = shiftFixture();
+    const f = await s.add('lease-between-attempts', 1);
+    const edit = f.netBuilder.getMockImplementation()!;
+    let attempts = 0;
+    f.netBuilder.mockImplementation(async invocation => {
+      attempts++;
+      if (attempts === 1) return emptySuccess('nb-attempt-1');
+      return edit(invocation);
+    });
+    const spy = expireAfterAttempt1Receipt(s.clock);
+    const firstRun = await s.run(s.now() + 600_000);
+    spy.mockRestore();
+    expect(firstRun.status).toBe('lease_lost');
+    expect(firstRun.held).toEqual([]);
+    expect(attempts).toBe(1);
+    // Attempt 1 receipt is committed; neither an orphan NULL receipt for attempt 2 nor a stale HELD inner workflow exists.
+    s.raw(db => {
+      const nulls = db.prepare('SELECT id FROM m3_writer_receipts WHERE payload IS NULL').all();
+      expect(nulls).toEqual([]);
+      const m3Runs = db.prepare("SELECT status, payload_json FROM omega_workflow_runs WHERE workflow_id = 'safety-net-m3-net-builders'").all();
+      expect(m3Runs.some(r => r['status'] === 'succeeded' && String(r['payload_json']).includes('TESTS_REJECTED'))).toBe(false);
+    });
+
+    // Recovery on attempt 2 must reuse Attempt 1's EMPTY_DIFF receipt and Scout/Challenger work, and execute Attempt 2!
+    const replacement = s.connect();
+    const secondRun = await s.run(s.now() + 600_000, replacement);
+    expect(secondRun.status).toBe('drained');
+    expect(secondRun.completed).toMatchObject([{ jobKey: 'lease-between-attempts', attempt: 2 }]);
+    expect(attempts).toBe(2);
+    expect(f.generate).toHaveBeenCalledTimes(3); // Scout + Challenger plan + Challenger review (no duplicates)
+    expect(f.fixer).toHaveBeenCalledOnce();
+    expect([f.state.pushes, f.state.creates, f.state.publications]).toEqual([1, 1, 1]);
+    // Durable budget accounting across recovery: 2 Net Builder sessions + 1 Fixer session = 3 Tirion sessions.
+    expect(secondRun.budgetSnapshot.tirionSessions).toBe(3);
+  });
+
+  it('prevents a stale worker whose lease expired DURING Attempt 1 from committing authoritative receipts or HELD workflow', async () => {
+    const s = shiftFixture();
+    const f = await s.add('lease-during-attempt-1', 1);
+    let attempts = 0;
+    f.netBuilder.mockImplementation(async () => {
+      attempts++;
+      s.clock.ms += 130_000; // Lease expires while Attempt 1 is running!
+      return emptySuccess('nb-attempt-1');
+    });
+    const firstRun = await s.run(s.now() + 600_000);
+    expect(firstRun.status).toBe('lease_lost');
+    expect(firstRun.held).toEqual([]);
+    expect(attempts).toBe(1);
+    // Stale worker did NOT commit Attempt 1 receipt or HELD inner workflow; recovery sees durable session and fails closed.
+    s.raw(db => {
+      const rows = db.prepare('SELECT id, payload FROM m3_writer_receipts').all() as Array<{ id: string; payload: string | null }>;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.payload).toBeNull();
+      const m3Runs = db.prepare("SELECT status FROM omega_workflow_runs WHERE workflow_id = 'safety-net-m3-net-builders'").all();
+      expect(m3Runs.some(r => r['status'] === 'succeeded')).toBe(false);
+    });
+    const resumed = await s.run(s.now() + 600_000, s.connect());
+    expect(resumed.status).toBe('drained');
+    expect(resumed.held).toMatchObject([{ jobKey: 'lease-during-attempt-1', reason: 'WRITER_RECONCILIATION_REQUIRED' }]);
+    expect(attempts).toBe(1); // Never duplicated Attempt 1!
+  });
+
+  it('reconciles a pre-existing incomplete NULL writer receipt safely when zero durable dispatch evidence exists', async () => {
+    const s = shiftFixture();
+    const f = await s.add('reconcile-null-safe', 1);
+    const edit = f.netBuilder.getMockImplementation()!;
+    let attempts = 0;
+    f.netBuilder.mockImplementation(async invocation => {
+      attempts++;
+      if (attempts === 1) return emptySuccess('nb-attempt-1');
+      return edit(invocation);
+    });
+    const spy = expireAfterAttempt1Receipt(s.clock);
+    await expect(s.run(s.now() + 600_000)).resolves.toMatchObject({ status: 'lease_lost' });
+    spy.mockRestore();
+    // Simulate a legacy/crashed NULL receipt row for attempt 2 with NO budget session / NO journal intent / NO attempt file.
+    s.raw(db => {
+      const firstRow = db.prepare('SELECT id FROM m3_writer_receipts').get() as { id: string } | undefined;
+      expect(firstRow?.id).toBeDefined();
+      db.prepare('INSERT INTO m3_writer_receipts (id, payload) VALUES (?, NULL)').run(`${firstRow!.id}:2`);
+    });
+    const replacement = s.connect();
+    const resumed = await s.run(s.now() + 600_000, replacement);
+    expect(resumed.status).toBe('drained');
+    expect(resumed.completed).toMatchObject([{ jobKey: 'reconcile-null-safe', attempt: 2 }]);
+    expect(attempts).toBe(2);
+    expect(f.fixer).toHaveBeenCalledOnce();
+  });
+
+  it('fails closed with WRITER_RECONCILIATION_REQUIRED on a NULL writer receipt when durable session evidence exists', async () => {
+    const s = shiftFixture();
+    const f = await s.add('reconcile-null-busy', 1);
+    let attempts = 0;
+    f.netBuilder.mockImplementation(async () => {
+      attempts++;
+      return emptySuccess('nb-attempt-1');
+    });
+    const spy = expireAfterAttempt1Receipt(s.clock);
+    await expect(s.run(s.now() + 600_000)).resolves.toMatchObject({ status: 'lease_lost' });
+    spy.mockRestore();
+    // Seed both a NULL receipt for attempt 2 AND a durable budget session for attempt 2 (proving dispatch started!).
+    s.raw(db => {
+      const firstRow = db.prepare('SELECT id FROM m3_writer_receipts').get() as { id: string };
+      const session1 = db.prepare('SELECT session_key, shift_id, case_id, role, reserved_at_ms FROM m55_budget_sessions LIMIT 1').get() as {
+        session_key: string; shift_id: string; case_id: string; role: string; reserved_at_ms: number;
+      };
+      db.prepare('INSERT INTO m3_writer_receipts (id, payload) VALUES (?, NULL)').run(`${firstRow.id}:2`);
+      db.prepare('INSERT INTO m55_budget_sessions VALUES (?, ?, ?, ?, ?)').run(
+        session1.session_key.replace(/:1$/, ':2'), session1.shift_id, session1.case_id, session1.role, session1.reserved_at_ms + 1,
+      );
+    });
+    const replacement = s.connect();
+    const resumed = await s.run(s.now() + 600_000, replacement);
+    expect(resumed.status).toBe('drained');
+    expect(resumed.held).toMatchObject([{ jobKey: 'reconcile-null-busy', reason: 'WRITER_RECONCILIATION_REQUIRED' }]);
+    expect(attempts).toBe(1); // Never re-dispatched attempt 2!
+  });
+
+  it('preserves STALE_LEASE_TOKEN inside debt_surgeons before Fixer claims attempt 1, avoids revoking permit or committing HELD, and resumes cleanly from PROTECTED', async () => {
+    const s = shiftFixture();
+    const f = await s.add('fixer-lease-loss', 1);
+    const origWriteOnce = NetBuildersStore.prototype.writeOnce;
+    let expiredBeforeFixer = false;
+    const spy = vi.spyOn(NetBuildersStore.prototype, 'writeOnce').mockImplementation(async function (this: NetBuildersStore, id, execute, hooks) {
+      if (!expiredBeforeFixer && id.includes(':source:')) {
+        expiredBeforeFixer = true;
+        s.clock.ms += 130_000; // Lease expires right inside debt_surgeons before Fixer claims!
+      }
+      return origWriteOnce.call(this, id, execute, hooks);
+    });
+    const first = await s.run(s.now() + 600_000);
+    spy.mockRestore();
+    expect(first.status).toBe('lease_lost');
+    expect(first.held).toEqual([]);
+    expect(f.fixer).not.toHaveBeenCalled();
+    // Stale Fixer entry must NOT have inserted a NULL source receipt, revoked the permit, or committed HELD in m4.
+    s.raw(db => {
+      expect(db.prepare('SELECT COUNT(*) AS count FROM m4_revocations').get()).toEqual({ count: 0 });
+      expect(db.prepare('SELECT id FROM m3_writer_receipts WHERE payload IS NULL').all()).toEqual([]);
+      const m4Runs = db.prepare("SELECT status FROM omega_workflow_runs WHERE workflow_id = 'safety-net-m4-debt-surgeons'").all();
+      expect(m4Runs.some(r => r['status'] === 'succeeded')).toBe(false);
+    });
+    const resumed = await s.run(s.now() + 600_000, s.connect());
+    expect(resumed.status).toBe('drained');
+    expect(resumed.completed).toMatchObject([{ jobKey: 'fixer-lease-loss', attempt: 2 }]);
+    expect(f.netBuilder).toHaveBeenCalledOnce(); // Reused completed Net Builder!
+    expect(f.fixer).toHaveBeenCalledOnce();
+    expect([f.state.pushes, f.state.creates, f.state.publications]).toEqual([1, 1, 1]);
+  });
+
+  it('P1-1: persists private redacted diagnostics for EMPTY_DIFF and INVALID_AGENT_OUTPUT without leaking into public report', async () => {
+    const s = shiftFixture();
+    const f = await s.add('diag-empty-diff', 1);
+    const edit = f.netBuilder.getMockImplementation()!;
+    let calls = 0;
+    f.netBuilder.mockImplementation(async invocation => {
+      calls++;
+      if (calls === 1) return emptySuccess('nb-diag-1');
+      return edit(invocation);
+    });
+    const summary = await s.run(s.now() + 600_000);
+    expect(summary.completed).toMatchObject([{ jobKey: 'diag-empty-diff' }]);
+    const report = JSON.parse(s.store.readVerifiedCheckpoint('diag-empty-diff')!.checkpointJson) as CaseOutcomeReport;
+    expect(JSON.stringify(report)).not.toContain('m7_worker_diagnostics');
+    expect(JSON.stringify(report)).not.toContain(secret);
+    const diagStore = new WorkerDiagnosticsStore(s.store.databasePath, { readOnly: true });
+    try {
+      const records = diagStore.listForCase(s.shiftId, 'local-fixture/diag-empty-diff');
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({
+        phase: 'net_builder',
+        attempt: 1,
+        code: 'EMPTY_DIFF',
+        workspaceBytesChanged: false,
+        leaseOwnership: 'active',
+        rejectionCodes: ['EMPTY_DIFF'],
+      });
+      expect(JSON.stringify(records)).not.toContain(secret);
+    } finally { diagStore.close(); }
+
+    await s.add('diag-invalid-plan', 0, { denyPlan: true });
+    await s.run(s.now() + 600_000, s.connect());
+    const diagStore2 = new WorkerDiagnosticsStore(s.store.databasePath, { readOnly: true });
+    try {
+      const records = diagStore2.listForCase(s.shiftId, 'local-fixture/diag-invalid-plan');
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({
+        phase: 'challenger_plan',
+        code: 'INVALID_AGENT_OUTPUT',
+        leaseOwnership: 'active',
+      });
+      expect(records[0]!.rejectionCodes).toContain('selectedGenerators: not_in_allowed_generators');
+    } finally { diagStore2.close(); }
+  });
 });

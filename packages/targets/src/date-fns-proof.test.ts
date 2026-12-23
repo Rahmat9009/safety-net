@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { parseStrykerReport } from '@safety-net/mutation';
 import type { Candidate, FaultMapping } from '@safety-net/orchestration';
-import { coupledMutation, exposedArguments, observeFailure, witnessMatcher } from './date-fns-proof.js';
+import { coupledMutation, exposedArguments, namedControlTestArguments, observeFailure, witnessMatcher } from './date-fns-proof.js';
 
 const original = "import { expect, it } from 'vitest';\nimport { format } from './index.js';\nit('baseline', () => expect(format(0, 'P')).toBe('P'));\n";
 const args = (input: string) => exposedArguments(original,
@@ -19,6 +19,18 @@ it('recognizes the exact calibrated epoch with either literal syntax without los
 
 it('preserves an explicit NaN argument as a numeric sentinel', () => {
   expect(args('NaN')).toEqual([[Number.NaN, "'PP'"]]);
+});
+
+it('P1-2: binds calibrated witness inputs directly to the named control test rather than a sibling decoy test', () => {
+  const parseOriginal = "import { describe, expect, it } from 'vitest';\nimport { parse } from './index.js';\nit('baseline', () => expect(parse('2020', 'yyyy', 0)).toEqual(new Date('2020-01-01T00:00:00.000Z')));\n";
+  const bound = `${parseOriginal}it('rejects a prefixed numeric offset with X', () => {\n  expect(parse('q+07', "X'7'", 0)).toEqual(new Date('Invalid Date'));\n});\n`;
+  expect(namedControlTestArguments(parseOriginal, bound, 'rejects a prefixed numeric offset with X', 'parse'))
+    .toEqual([['q+07', "X'7'", 0]]);
+  const decoy = `${parseOriginal}it('rejects a prefixed numeric offset with X', () => {\n  expect(parse('Z', 'X', 0)).toEqual(new Date('1970-01-01T00:00:00.000Z'));\n});\nit('decoy', () => {\n  expect(parse('q+07', "X'7'", 0)).toEqual(new Date('Invalid Date'));\n});\n`;
+  expect(namedControlTestArguments(parseOriginal, decoy, 'rejects a prefixed numeric offset with X', 'parse'))
+    .toEqual([['Z', 'X', 0]]);
+  expect(namedControlTestArguments(parseOriginal, decoy, 'rejects a prefixed numeric offset with X', 'parse'))
+    .not.toContainEqual(['q+07', "X'7'", 0]);
 });
 
 const fault: FaultMapping = { originalFaultId: 'quote fault', testId: 'quoted tokens', assertionId: 'quoted literal',

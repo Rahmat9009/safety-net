@@ -128,11 +128,12 @@ it('B08/B10: local-fixture safe refactor reaches PR_PENDING with independent com
     expect(prompts).toHaveLength(1);
     const lines = options.files[file]!.trimEnd().split('\n');
     expect(JSON.parse(prompts[0]!)).toMatchObject({
-      action: expect.stringMatching(/sourceContext.*targetSpan.*sourceSlice.*apply_patch.*authorized region.*locked tests/u),
+      action: expect.stringMatching(/sourceContext.*targetSpan.*Step 1: call read_slice.*sourceSlice.*Step 2: call apply_patch.*authorized region.*locked tests/u),
       file, symbol: 'distanceLabel', contract: options.publicContract,
       targetSpan: { startLine: 3, endLine: 3 }, sourceSlice: { start_line: 1, end_line: 12 },
       sourceContext: lines.map((text, index) => ({ line: index + 1, text })),
     });
+    expect(JSON.parse(prompts[0]!).action).not.toContain('if needed, call read_slice');
   } finally { await rm(folder, { recursive: true, force: true }); }
 }, 50_000);
 

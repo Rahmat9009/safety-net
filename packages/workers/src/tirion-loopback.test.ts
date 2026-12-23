@@ -929,6 +929,167 @@ describe.runIf(canRunRealBwrap)('real bwrap + Tirion against mock Ollama (no clo
       await expect.poll(() => upstreamClosed.mock.calls.length, { timeout: 500 }).toBe(1);
     }, { signal: controller.signal });
   }, realTestTimeout);
+
+  it.each([
+    {
+      name: 'production-sized parse/test.ts (2,529 lines)',
+      testFile: 'src/parse/test.ts',
+      sourceFile: 'src/parse/index.ts',
+      appendFile: 'src/parse/safety-net-append.test.ts',
+      symbol: 'parse',
+      blocks: 505,
+      appendedTest: "it('rejects a prefixed numeric offset with X', () => {\n  expect(parse('q+07', \"X'7'\", 0)).toEqual(new Date('Invalid Date'));\n});\n",
+      expectedTestId: 'rejects a prefixed numeric offset with X',
+    },
+    {
+      name: 'production-sized format/test.ts (1,023 lines)',
+      testFile: 'src/format/test.ts',
+      sourceFile: 'src/format/index.ts',
+      appendFile: 'src/format/safety-net-append.test.ts',
+      symbol: 'format',
+      blocks: 204,
+      appendedTest: "it('preserves quoted multi-character long format tokens', () => {\n  expect(format(512994775000, \"'PP'\")).toBe('PP');\n});\n",
+      expectedTestId: 'preserves quoted multi-character long format tokens',
+    },
+  ])('applies scoped append-only create_file edit on $name preserving every original byte', async scenario => {
+    const largeLines = [
+      "import { describe, expect, it } from 'vitest';",
+      `import { ${scenario.symbol} } from './index.js';`,
+      `describe('${scenario.symbol}', () => {`,
+    ];
+    for (let i = 0; i < scenario.blocks; i++) {
+      largeLines.push(`  describe('group ${i}', () => {`);
+      largeLines.push(`    it('case ${i}', () => {`);
+      largeLines.push(`      expect(${i}).toBe(${i});`);
+      largeLines.push('    });');
+      largeLines.push('  });');
+    }
+    largeLines.push('});');
+    const largeOriginal = `${largeLines.join('\n')}\n`;
+    const largeFiles = {
+      [scenario.testFile]: largeOriginal,
+      [scenario.sourceFile]: `export function ${scenario.symbol}(..._args: unknown[]) { return ''; }\n`,
+    };
+    const sent: string[] = [];
+    let advertisedTools: string[] = [];
+    const handler = nativeOllama((body, response) => {
+      if (sent.length === 0) {
+        advertisedTools = body.tools?.map(tool => tool.function.name) ?? [];
+        const call: NativeToolCall = {
+          function: {
+            name: 'apply_patch',
+            arguments: { operations: [{ kind: 'create_file', path: scenario.appendFile, contents: scenario.appendedTest }] },
+          },
+        };
+        sent.push('apply_patch');
+        answerChat(response, body, call);
+      } else {
+        answerChat(response, body);
+      }
+    });
+    await withRealDriver(handler, async ({ driver, assertStopped }) => {
+      const result = await runScopedTestEdit({
+        files: largeFiles,
+        testPath: scenario.testFile,
+        appendPath: scenario.appendFile,
+        publicModule: './index.js',
+        publicSymbol: scenario.symbol,
+        prompt: 'Create append test.',
+        timeoutMs: realTestRequest.timeoutMs,
+      }, async invocation => {
+        const exit = await driver(invocation);
+        expect(JSON.parse(exit.stdout).tools).toMatchObject({ calls: 1, successes: 1, errors: 0, denials: 0 });
+        await expect(lstat(join(invocation.root, scenario.appendFile))).rejects.toMatchObject({ code: 'ENOENT' });
+        return exit;
+      });
+      expect(advertisedTools).toEqual(['apply_patch']);
+      expect(sent).toEqual(['apply_patch']);
+      expect(result.test.startsWith(largeOriginal)).toBe(true);
+      expect(result.test).toBe(largeOriginal + scenario.appendedTest);
+      expect(result.addedTests).toEqual([scenario.expectedTestId]);
+      expect(validateTestEdit(largeOriginal, result.test, './index.js', scenario.symbol)).toEqual([scenario.expectedTestId]);
+      await assertStopped();
+    });
+  }, realTestTimeout);
+
+  it('rejects whitespace-only or missing append-only file as EMPTY_DIFF and keeps testPath read-only in bwrap', async () => {
+    const appendFile = 'safety-net-append.test.ts';
+    const sent: string[] = [];
+    const handler = nativeOllama((body, response) => {
+      if (sent.length === 0) {
+        sent.push('apply_patch');
+        answerChat(response, body, {
+          function: {
+            name: 'apply_patch',
+            arguments: { operations: [{ kind: 'create_file', path: appendFile, contents: '   \n\t\n' }] },
+          },
+        });
+      } else {
+        answerChat(response, body);
+      }
+    });
+    await withRealDriver(handler, async ({ driver, assertStopped }) => {
+      await expect(runScopedTestEdit({ ...realTestRequest, appendPath: appendFile }, checkUnchanged(driver, files)))
+        .rejects.toThrow('EMPTY_DIFF');
+      await assertStopped();
+    });
+  }, realTestTimeout);
+
+  it('rejects a stray file alongside appendPath and keeps canonical files unchanged', async () => {
+    const appendFile = 'safety-net-append.test.ts';
+    const sent: string[] = [];
+    const handler = nativeOllama((body, response) => {
+      if (sent.length === 0) {
+        sent.push('apply_patch');
+        answerChat(response, body, {
+          function: {
+            name: 'apply_patch',
+            arguments: { operations: [{ kind: 'create_file', path: appendFile, contents: "test('boundary', () => expect(threshold(5)).toBe(false));\n" }] },
+          },
+        });
+      } else {
+        answerChat(response, body);
+      }
+    });
+    const onBeforeStagingVerification = vi.fn(async (root: string) => {
+      await writeFile(join(root, 'stray.ts'), 'stray');
+    });
+    await withRealDriver(handler, async ({ driver, assertStopped }) => {
+      await expect(runScopedTestEdit({ ...realTestRequest, appendPath: appendFile }, checkUnchanged(driver, files)))
+        .rejects.toThrow('UNAUTHORIZED_DIFF');
+      expect(onBeforeStagingVerification).toHaveBeenCalledOnce();
+      await assertStopped();
+    }, { onBeforeStagingVerification });
+  }, realTestTimeout);
+
+  it('rejects a policy-violating spread syntax test authored in append-only mode', async () => {
+    const appendFile = 'safety-net-append.test.ts';
+    const sent: string[] = [];
+    const handler = nativeOllama((body, response) => {
+      if (sent.length === 0) {
+        sent.push('apply_patch');
+        answerChat(response, body, {
+          function: {
+            name: 'apply_patch',
+            arguments: {
+              operations: [{
+                kind: 'create_file',
+                path: appendFile,
+                contents: "test('spread bad', () => expect(threshold(...[5])).toBe(false));\n",
+              }],
+            },
+          },
+        });
+      } else {
+        answerChat(response, body);
+      }
+    });
+    await withRealDriver(handler, async ({ driver, assertStopped }) => {
+      await expect(runScopedTestEdit({ ...realTestRequest, appendPath: appendFile }, driver))
+        .rejects.toThrow('UNSUPPORTED_ASSERTION');
+      await assertStopped();
+    });
+  }, realTestTimeout);
 });
 
 describe('loopback launch validation', () => {

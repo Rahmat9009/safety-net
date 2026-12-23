@@ -106,6 +106,22 @@ it('rebases the frozen quoted-token mutation onto the authorized repaired initia
     .toBe(quotedRepair.replace(")+('|$)", ")('|$)"));
 });
 
+it('P1-2: remaps S5850 anchored timezone branch mutations across both (?:^...)|Z and (?:^...)|(?:Z) groupings', () => {
+  const originalRegex = '/^([+-])(\\d{2})(\\d{2})?|Z/';
+  const replacementRegex = '/([+-])(\\d{2})(\\d{2})?|Z/';
+  const originalSource = `export const timezonePatterns = { basicOptionalMinutes: ${originalRegex} };\n`;
+  const start = originalSource.indexOf(originalRegex) + 1;
+  const scope = { original: originalSource, span: { start, end: start + originalRegex.length - 2 },
+    decisionId: 'timezonePatterns.basicOptionalMinutes', helperModule: true };
+  const fault = regexFault(originalRegex, replacementRegex);
+  const groupedLeft = originalSource.replace(originalRegex, '/(?:^([+-])(\\d{2})(\\d{2})?)|Z/');
+  const groupedBoth = originalSource.replace(originalRegex, '/(?:^([+-])(\\d{2})(\\d{2})?)|(?:Z)/');
+  expect(mapCandidateFault(groupedLeft, 'parse', undefined, fault, scope))
+    .toBe(originalSource.replace(originalRegex, '/(?:([+-])(\\d{2})(\\d{2})?)|Z/'));
+  expect(mapCandidateFault(groupedBoth, 'parse', undefined, fault, scope))
+    .toBe(originalSource.replace(originalRegex, '/(?:([+-])(\\d{2})(\\d{2})?)|(?:Z)/'));
+});
+
 it.each([
   ['wrong decision', quotedRepair, 'missing'],
   ['missing explicit decision', quotedRepair, undefined],
