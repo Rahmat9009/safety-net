@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises';
+import { freemem } from 'node:os';
 import { agent, createOllamaChatProvider, type OmegaAgent } from '@future-agi/omega-core';
 import { type AgentRole } from '@safety-net/domain';
 import { getRoleInstruction, ROLE_INSTRUCTIONS, ROLE_INSTRUCTION_DIGESTS, ROLE_POLICY_VERSION, SHARED_ROLE_POLICY }
@@ -40,10 +42,55 @@ export function createLocalOllamaProvider(options: LocalOllamaOptions = {}) {
   if (!Number.isSafeInteger(numCtx) || numCtx <= 0) throw new Error('INVALID_OLLAMA_CONTEXT');
   const origin = loopbackOrigin(baseUrl);
   const fetchLocal = globalThis.fetch;
-  const provider = createOllamaChatProvider({ model, baseUrl: origin, numCtx, ...(id === undefined ? {} : { id }),
+  const provider = createOllamaChatProvider({ model, baseUrl: origin, numCtx, nativeStructuredOutput: true, ...(id === undefined ? {} : { id }),
     billing: 'free', totalTimeoutMs: 300_000, fetch: (input, init) => fetchLocal(input, { ...init, redirect: 'error' }) });
   localProviders.add(provider);
   return provider;
+}
+
+export async function readAvailableMemoryBytes(): Promise<number | undefined> {
+  try {
+    const text = await readFile('/proc/meminfo', 'utf8');
+    const match = /^MemAvailable:\s+(\d+)\s+kB$/mu.exec(text);
+    if (match?.[1]) return Number(match[1]) * 1024;
+  } catch { /* Non-Linux or unavailable /proc/meminfo falls back to os.freemem(). */ }
+  const free = freemem();
+  return Number.isFinite(free) && free >= 0 ? free : undefined;
+}
+
+export interface ReleaseLocalOllamaOptions {
+  readonly model?: string;
+  readonly baseUrl?: string;
+  readonly fetch?: typeof fetch;
+  readonly timeoutMs?: number;
+  readonly minAvailableBytes?: number;
+  readonly readAvailableBytes?: () => Promise<number | undefined>;
+}
+
+/** Loopback-only model unload for heavy non-inference boundaries (never call during active inference). */
+export async function releaseLocalOllamaModel(options: ReleaseLocalOllamaOptions = {}): Promise<'unloaded' | 'skipped' | 'failed'> {
+  const { model = defaultModel, baseUrl = defaultBaseUrl, fetch: transport = globalThis.fetch,
+    timeoutMs = 5_000, minAvailableBytes, readAvailableBytes = readAvailableMemoryBytes } = options;
+  if (!/^[\w.-]+(?:\/[\w.-]+)?(?::[\w.-]+)?$/.test(model) || /(?:^|[/:._-])cloud(?:$|[/:._-])/i.test(model)) {
+    throw new Error('OLLAMA_LOCAL_MODEL_REQUIRED');
+  }
+  const origin = loopbackOrigin(baseUrl);
+  if (minAvailableBytes !== undefined) {
+    const available = await readAvailableBytes().catch(() => undefined);
+    if (available !== undefined && available >= minAvailableBytes) return 'skipped';
+  }
+  try {
+    const response = await transport(new URL('/api/chat', origin), {
+      method: 'POST',
+      redirect: 'error',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model, messages: [], keep_alive: 0, stream: false }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return response.ok ? 'unloaded' : 'failed';
+  } catch {
+    return 'failed';
+  }
 }
 
 export interface SafetyNetAgentOptions {

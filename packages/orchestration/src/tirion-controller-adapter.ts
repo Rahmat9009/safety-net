@@ -56,8 +56,20 @@ function checkInvocation(invocation: WorkerInvocation, stateDir: string): void {
   if (!validWorkerTimeout(invocation.timeoutMs) ||
       typeof invocation.prompt !== 'string' || invocation.prompt.length > 32_768) throw new Error('INVALID_WORKER_BUDGET');
   if (!safeTirionPath(invocation.testPath)) throw new Error('UNSAFE_PATH');
+  if (invocation.appendPath !== undefined && invocation.replacePath !== undefined) throw new Error('UNSAFE_PATH');
   if (invocation.appendPath !== undefined && (!safeTirionPath(invocation.appendPath) ||
       invocation.appendPath === invocation.testPath || dirname(invocation.appendPath) !== dirname(invocation.testPath))) {
+    throw new Error('UNSAFE_PATH');
+  }
+  if (invocation.replacePath !== undefined) {
+    const span = invocation.replaceSpan;
+    if (!safeTirionPath(invocation.replacePath) || invocation.replacePath === invocation.testPath ||
+        dirname(invocation.replacePath) !== dirname(invocation.testPath) ||
+        !span || !Number.isSafeInteger(span.startLine) || !Number.isSafeInteger(span.endLine) ||
+        span.startLine < 1 || span.endLine < span.startLine) {
+      throw new Error('UNSAFE_PATH');
+    }
+  } else if (invocation.replaceSpan !== undefined) {
     throw new Error('UNSAFE_PATH');
   }
 }
@@ -107,6 +119,8 @@ export function createControllerTirionDriver(options: ControllerTirionOptions): 
     checkSignal();
     const call: WorkerInvocation = { root: invocation.root, testPath: invocation.testPath,
       ...(invocation.appendPath === undefined ? {} : { appendPath: invocation.appendPath }),
+      ...(invocation.replacePath === undefined ? {} : { replacePath: invocation.replacePath }),
+      ...(invocation.replaceSpan === undefined ? {} : { replaceSpan: invocation.replaceSpan }),
       prompt: invocation.prompt, timeoutMs: invocation.timeoutMs };
     checkInvocation(call, stateDir);
     await ensurePrivateState(stateDir);
@@ -114,6 +128,8 @@ export function createControllerTirionDriver(options: ControllerTirionOptions): 
     if (previous && !previous.receipt) throw reconciliationRequired();
     const invocationDigest = hash(canonicalSerialize({ shiftId, caseId, revision, role, testPath: call.testPath,
       ...(call.appendPath === undefined ? {} : { appendPath: call.appendPath }),
+      ...(call.replacePath === undefined ? {} : { replacePath: call.replacePath }),
+      ...(call.replaceSpan === undefined ? {} : { replaceSpan: call.replaceSpan }),
       prompt: call.prompt, timeoutMs: call.timeoutMs }));
     const journal = suppliedJournal ?? await DurableToolJournal.open(join(stateDir, 'tirion-controller.sqlite'));
     try {

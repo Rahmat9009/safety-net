@@ -5,7 +5,15 @@ import { z } from 'zod';
 import { validateTestEdit } from './test-policy.js';
 import { validateWorkspaceRoot, withTestWorkspace } from './workspace.js';
 
-export interface WorkerInvocation { root: string; testPath: string; appendPath?: string; prompt: string; timeoutMs: number }
+export interface WorkerInvocation {
+  root: string;
+  testPath: string;
+  appendPath?: string;
+  replacePath?: string;
+  replaceSpan?: { startLine: number; endLine: number };
+  prompt: string;
+  timeoutMs: number;
+}
 export interface WorkerExit { code: number | null; stdout: string }
 export type WorkerDriver = (invocation: WorkerInvocation) => Promise<WorkerExit>;
 
@@ -16,6 +24,17 @@ export function defaultAppendTestPath(testPath: string, existingPaths?: Readonly
   if (!existingPaths || !Object.hasOwn(existingPaths, base)) return base;
   for (let index = 1; ; index++) {
     const candidate = `${prefix}safety-net-append-${index}.test.ts`;
+    if (!Object.hasOwn(existingPaths, candidate)) return candidate;
+  }
+}
+
+export function defaultReplaceSourcePath(sourcePath: string, existingPaths?: Readonly<Record<string, unknown>>): string {
+  const dir = dirname(sourcePath);
+  const prefix = dir === '.' ? '' : `${dir}/`;
+  const base = `${prefix}safety-net-replace.ts`;
+  if (!existingPaths || !Object.hasOwn(existingPaths, base)) return base;
+  for (let index = 1; ; index++) {
+    const candidate = `${prefix}safety-net-replace-${index}.ts`;
     if (!Object.hasOwn(existingPaths, candidate)) return candidate;
   }
 }

@@ -68,12 +68,20 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
     } catch { /* Private diagnostic capture must never alter workflow outcomes. */ }
     finally { store.close(); }
   };
-  const classifyDiagnosticCode = (rawCode: string, error: unknown): WorkerDiagnosticCode | undefined => {
+  const classifyDiagnosticCode = (rawCode: string, error: unknown, phase: 'net_builder' | 'fixer' = 'net_builder'): WorkerDiagnosticCode | undefined => {
     if (isLeaseInterruption(error) || rawCode === 'STALE_LEASE_TOKEN') return 'STALE_LEASE_TOKEN';
     if (rawCode === 'EMPTY_DIFF') return 'EMPTY_DIFF';
     if (rawCode === 'WORKER_TIMEOUT') return 'WORKER_TIMEOUT';
     if (rawCode === 'MALFORMED_WORKER_RESULT') return 'MALFORMED_WORKER_RESULT';
     if (rawCode === 'INVALID_AGENT_OUTPUT') return 'INVALID_AGENT_OUTPUT';
+    if (phase === 'fixer') {
+      if (['SOURCE_EDIT_REJECTED', 'WORKER_EXIT', 'UNAUTHORIZED_DIFF', 'INVALID_SOURCE_SYNTAX', 'ANALYZER_SUPPRESSION',
+        'SOURCE_SCOPE_OR_API_CHANGED', 'NO_SEMANTIC_SOURCE_EDIT', 'UNSUPPORTED_SOURCE_ESCAPE', 'AMBIGUOUS_SOURCE_SCOPE',
+        'UNBOUND_SOURCE_SPAN', 'MISSING_AUTHORIZED_SYMBOL', 'LOCKED_TREE_MISMATCH'].includes(rawCode)) {
+        return 'SOURCE_EDIT_REJECTED';
+      }
+      return undefined;
+    }
     if (['TESTS_REJECTED', 'WORKER_EXIT', 'UNAUTHORIZED_DIFF', 'NO_ADDITIVE_TEST', 'UNSUPPORTED_ASSERTION',
       'UNSUPPORTED_TEST', 'EXISTING_TEST_CHANGED', 'INVALID_TEST_SYNTAX', 'ASSERTION_REQUIRED', 'DUPLICATE_TEST',
       'SELF_COMPARISON', 'SOURCE_READ', 'MUTATION_AWARE', 'UNSUPPORTED_DIRECTIVE', 'DATE_FNS_PROOF_INPUT_MISMATCH'].includes(rawCode)) {
@@ -285,7 +293,7 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
     const { allowedGenerators, challenge, files, pinnedSha, history, freeze, verify, workerTimeoutMs } = netBuilders;
     const planStep = 'challenger-plan';
     const planHold = { status: 'HOLD', reason: 'INVALID_AGENT_OUTPUT', roleDigest: getRoleDigest('Challenger'), attempts: 0 } as const;
-    const target = publication?.controller.policy;
+    const target = publication?.controller.policy ?? options.publicationTarget;
     const buildNetWallStart = now();
     const buildNetMonoStart = performance.now();
     let net: Awaited<ReturnType<typeof runNetBuilders>>;
@@ -452,6 +460,33 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
         key: binding,
         assertActive,
         reconcileIncompleteWriter: (attempt, permissionId) => reconcileIncompleteWriter('Fixer', attempt, permissionId),
+        onWriterFailure: ({ attempt, error, code: rawCode, workspaceBytesChanged }) => {
+          const diagCode = classifyDiagnosticCode(rawCode, error, 'fixer');
+          if (!diagCode) return;
+          const attemptId = job(`source:${attempt}`);
+          const meta = lastWriterMeta.get(writerKey('Fixer', attempt));
+          const timings = lastWriterTimings.get(writerKey('Fixer', attempt));
+          const sessionStats = budget.caseSessions(shiftId, caseId).find(s => s.sessionKey === attemptId);
+          recordDiagnostic({
+            phase: 'fixer',
+            attempt,
+            code: diagCode,
+            modelId: meta?.modelId ?? options.writers.fixer.loopback?.model,
+            ...(meta?.toolNames ? { toolNames: meta.toolNames } : {}),
+            ...(meta?.toolCounts ? { toolCounts: meta.toolCounts } : {}),
+            rejectionCodes: [rawCode],
+            ...(meta?.patchAttempted !== undefined ? { patchAttempted: meta.patchAttempted } : {}),
+            ...((meta?.workspaceBytesChanged ?? workspaceBytesChanged) !== undefined
+              ? { workspaceBytesChanged: meta?.workspaceBytesChanged ?? workspaceBytesChanged } : {}),
+            ...(meta?.wallClockDurationMs !== undefined ? { wallClockDurationMs: meta.wallClockDurationMs } :
+              timings?.wallClockDurationMs !== undefined ? { wallClockDurationMs: timings.wallClockDurationMs } : {}),
+            ...(meta?.monotonicDurationMs !== undefined ? { monotonicDurationMs: meta.monotonicDurationMs } :
+              timings?.monotonicDurationMs !== undefined ? { monotonicDurationMs: timings.monotonicDurationMs } : {}),
+            requestCount: meta?.requestCount ?? sessionStats?.requests ?? 0,
+            metadataRequestCount: meta?.metadataRequestCount ?? sessionStats?.metadataRequests ?? 0,
+            leaseOwnership: diagCode === 'STALE_LEASE_TOKEN' || signal?.aborted ? 'expired_or_stale' : 'active',
+          });
+        },
         handoff(attempt, candidateDigest, repairDiffDigest) {
           register('Fixer', 'candidate-source', candidateDigest);
           register('Fixer', 'repair-diff', repairDiffDigest);

@@ -91,12 +91,42 @@ async function checkedSnapshot(root: string) {
   catch (cause) { throw new Error('UNAUTHORIZED_DIFF', { cause }); }
 }
 
-async function validateInvocation({ root, testPath, appendPath, timeoutMs, prompt }: WorkerInvocation, stateDir: string) {
+function spliceLines(original: string, startLine: number, endLine: number, replacement: string): string {
+  const lineStarts = [0];
+  for (let index = 0; index < original.length; index++) {
+    if (original[index] === '\n') lineStarts.push(index + 1);
+  }
+  const totalLines = original.endsWith('\n') ? lineStarts.length - 1 : lineStarts.length;
+  if (!Number.isSafeInteger(startLine) || !Number.isSafeInteger(endLine) || startLine < 1 || endLine < startLine || endLine > totalLines) {
+    throw new Error('UNSAFE_PATH');
+  }
+  const from = lineStarts[startLine - 1]!;
+  const nextStart = lineStarts[endLine];
+  const lineHasLf = nextStart !== undefined && original[nextStart - 1] === '\n';
+  const lineHasCrLf = lineHasLf && nextStart! >= 2 && original[nextStart! - 2] === '\r';
+  const lineEnding = lineHasCrLf ? '\r\n' : lineHasLf ? '\n' : '';
+  const to = nextStart ?? original.length;
+  const normalized = replacement.replace(/\r\n?/gu, '\n').replace(/\n+$/u, '');
+  const formatted = lineEnding === '\r\n' ? normalized.replace(/\n/gu, '\r\n') : normalized;
+  return original.slice(0, from) + formatted + lineEnding + original.slice(to);
+}
+
+async function validateInvocation({ root, testPath, appendPath, replacePath, replaceSpan, timeoutMs, prompt }: WorkerInvocation, stateDir: string) {
   if (!validWorkerTimeout(timeoutMs) || prompt.length > 32_768) {
     throw new Error('INVALID_WORKER_BUDGET');
   }
   if (!safeTreePath(testPath)) throw new Error('UNSAFE_PATH');
+  if (appendPath !== undefined && replacePath !== undefined) throw new Error('UNSAFE_PATH');
   if (appendPath !== undefined && (!safeTreePath(appendPath) || appendPath === testPath || dirname(appendPath) !== dirname(testPath))) {
+    throw new Error('UNSAFE_PATH');
+  }
+  if (replacePath !== undefined) {
+    if (!safeTreePath(replacePath) || replacePath === testPath || dirname(replacePath) !== dirname(testPath) ||
+        !replaceSpan || !Number.isSafeInteger(replaceSpan.startLine) || !Number.isSafeInteger(replaceSpan.endLine) ||
+        replaceSpan.startLine < 1 || replaceSpan.endLine < replaceSpan.startLine) {
+      throw new Error('UNSAFE_PATH');
+    }
+  } else if (replaceSpan !== undefined) {
     throw new Error('UNSAFE_PATH');
   }
   await validateWorkspaceRoot(root);
@@ -130,9 +160,10 @@ async function removeStaging(dir: string) {
 async function stageEdit<T>(invocation: WorkerInvocation, tree: Tree,
   launch: (invocation: WorkerInvocation, stagedTree: Tree) => Promise<LoopbackExit>, hooks: StagingHooks,
   accept: (session: string, output: Buffer, digest: string) => Promise<T>) {
-  const { root, testPath, appendPath } = invocation;
+  const { root, testPath, appendPath, replacePath, replaceSpan } = invocation;
   const baseline = tree.get(testPath);
-  if (!baseline?.bytes || (appendPath !== undefined && tree.has(appendPath))) throw new Error('UNSAFE_PATH');
+  if (!baseline?.bytes || (appendPath !== undefined && tree.has(appendPath)) ||
+      (replacePath !== undefined && tree.has(replacePath))) throw new Error('UNSAFE_PATH');
   // mkdtemp creates the private (0700) parent atomically; the staged tree retains baseline modes.
   const dir = await mkdtemp(join(tmpdir(), 'safety-net-staged-'));
   const staged = join(dir, 'work');
@@ -176,6 +207,29 @@ async function stageEdit<T>(invocation: WorkerInvocation, tree: Tree,
         ? Buffer.concat([baseline.bytes, Buffer.from('\n', 'utf8'), appended.bytes])
         : Buffer.concat([baseline.bytes, appended.bytes]);
       new TextDecoder('utf-8', { fatal: true }).decode(outputBytes);
+      const combinedTree = new Map(before);
+      combinedTree.set(testPath, { ...before.get(testPath)!, hash: sha256(outputBytes), bytes: outputBytes });
+      outputTreeDigest = treeDigest(combinedTree);
+    } else if (replacePath !== undefined && replaceSpan !== undefined) {
+      if (!after.has(replacePath)) {
+        verifyTree(before, after);
+        throw diagnosticError('EMPTY_DIFF', exit.stderr ?? '', extractLoopbackMeta(exit, undefined, { ...timings, workspaceBytesChanged: false }));
+      }
+      const replaced = after.get(replacePath)!;
+      if (!replaced.bytes || replaced.nlink !== 1 || (replaced.mode & 0o111) !== 0) throw unauthorized();
+      const withoutReplaced = new Map(after);
+      withoutReplaced.delete(replacePath);
+      verifyTree(before, withoutReplaced);
+      const replacedText = new TextDecoder('utf-8', { fatal: true }).decode(replaced.bytes);
+      if (!replacedText.trim()) {
+        throw diagnosticError('EMPTY_DIFF', exit.stderr ?? '', extractLoopbackMeta(exit, undefined, { ...timings, workspaceBytesChanged: false }));
+      }
+      const originalText = new TextDecoder('utf-8', { fatal: true }).decode(baseline.bytes);
+      const spliced = spliceLines(originalText, replaceSpan.startLine, replaceSpan.endLine, replacedText);
+      outputBytes = Buffer.from(spliced, 'utf8');
+      if (baseline.hash === sha256(outputBytes)) {
+        throw diagnosticError('EMPTY_DIFF', exit.stderr ?? '', extractLoopbackMeta(exit, undefined, { ...timings, workspaceBytesChanged: false }));
+      }
       const combinedTree = new Map(before);
       combinedTree.set(testPath, { ...before.get(testPath)!, hash: sha256(outputBytes), bytes: outputBytes });
       outputTreeDigest = treeDigest(combinedTree);
@@ -377,7 +431,7 @@ function runChild(argv: string[], invocation: WorkerInvocation, options: TirionL
 }
 
 async function launchLoopback(invocation: WorkerInvocation, tree: Tree, options: TirionLoopbackOptions, bin: string, target: string) {
-  const { root, testPath, appendPath, timeoutMs } = invocation;
+  const { root, testPath, appendPath, replacePath, replaceSpan, timeoutMs } = invocation;
   const dir = dirname(root);
   const socketPath = options.socketPath ?? join(dir, 'ollama.sock');
   const passwd = join(dir, 'passwd');
@@ -389,8 +443,8 @@ in_process = true
 [provider_profiles.ollama]
 service = "ollama"
 base_url = "http://127.0.0.1:11434/api"
-num_ctx = 16384
-keep_alive = "30m"
+num_ctx = 8192
+keep_alive = "5m"
 [model_profiles.loopback]
 provider_profile = "ollama"
 base_model = "${options.model}"
@@ -402,14 +456,22 @@ build = "loopback"
     ? `Create ONLY ${appendPath} in /work using apply_patch with {"operations":[{"kind":"create_file","path":"${appendPath}","contents":"<raw TypeScript test statements>"}]} and omit then_run.\n` +
       `Write ONLY raw, syntactically valid TypeScript Vitest test statements to be appended to ${testPath}.\n` +
       'Do NOT include Markdown code fences (```), import statements, surrounding file content, or extra closing braces like });, and do NOT edit any existing file.\n' +
+      'Pass individual positional arguments directly (for example, fn(arg1, arg2)); NEVER wrap positional arguments in an array like fn([...]) or use spread syntax (...).\n' +
       'Always use JSON-compatible double-quoted string literals (for example, "\'x\'"); never use single-quoted string literals.\n' +
       'The ONLY available tool is apply_patch; NEVER call read_slice, shell, bash, write_file, list_dir, glob, or any other tool.\n' +
       'Reply "Done." only after apply_patch succeeds with a non-empty file.\n'
-    : `Edit only ${testPath} in /work. Available tools are ONLY read_slice and apply_patch; NEVER call shell or any other tool.\n` +
-      `Read the file with read_slice first. Then call apply_patch with {"operations":[{"kind":"search_replace","path":"${testPath}",` +
-      '"search":"<exact existing lines>","replace":"<replacement lines>","expected_sha256":null}]} and omit then_run. ' +
-      'Only stop after apply_patch succeeds with a non-empty edit.\n' +
-      'Calling any tool other than read_slice or apply_patch (for example, bash, shell, list_dir, or glob) is denied and fails this run.\n';
+    : replacePath !== undefined && replaceSpan !== undefined
+      ? `Create ONLY ${replacePath} in /work using apply_patch with {"operations":[{"kind":"create_file","path":"${replacePath}","contents":"<exact replacement TypeScript line(s) for targetLines>"}]} and omit then_run.\n` +
+        `Write ONLY the exact replacement TypeScript line(s) for lines ${replaceSpan.startLine}-${replaceSpan.endLine} of ${testPath}, preserving exact behavior under the public contract.\n` +
+        'Keep the declaration/indentation prefix and trailing punctuation of targetLines unchanged unless required by the authorized edit; do NOT include Markdown code fences (```), line numbers, unrelated surrounding lines, or suppression comments (NOSONAR, @ts-ignore, eslint-disable).\n' +
+        'Do NOT edit any existing file.\n' +
+        'The ONLY available tool is apply_patch; NEVER call read_slice, shell, bash, write_file, list_dir, glob, or any other tool.\n' +
+        'Reply "Done." only after apply_patch succeeds with a non-empty file.\n'
+      : `Edit only ${testPath} in /work. Available tools are ONLY read_slice and apply_patch; NEVER call shell or any other tool.\n` +
+        `Read the file with read_slice first. Then call apply_patch with {"operations":[{"kind":"search_replace","path":"${testPath}",` +
+        '"search":"<exact existing lines>","replace":"<replacement lines>","expected_sha256":null}]} and omit then_run. ' +
+        'Only stop after apply_patch succeeds with a non-empty edit.\n' +
+        'Calling any tool other than read_slice or apply_patch (for example, bash, shell, list_dir, or glob) is denied and fails this run.\n';
   await writeFile(instructions, instructionsText, { flag: 'wx', mode: 0o600 });
   checkAbort(options.signal);
   const bridge = await startOllamaBridge({ socketPath, target, model: options.model, timeoutMs });
@@ -424,7 +486,7 @@ build = "loopback"
       '--dir', sessionDir, '--chmod', '0700', sessionDir, '--ro-bind', passwd, '/etc/passwd',
       '--ro-bind', settings, '/sandbox/home/.tirion/config/user-settings.toml', '--ro-bind', instructions, '/sandbox/instructions',
       '--ro-bind', socketPath, '/sandbox/ollama.sock', '--ro-bind', bin, '/tirion', '--bind', root, '/work'];
-    const writablePath = appendPath ?? testPath;
+    const writablePath = appendPath ?? replacePath ?? testPath;
     for (const name of tree.keys()) {
       const parent = dirname(name);
       if (name !== '.' && name !== writablePath && !writablePath.startsWith(`${name}/`) &&
@@ -432,7 +494,7 @@ build = "loopback"
         argv.push('--ro-bind', join(root, name), `/work/${name}`);
       }
     }
-    const allowTools = appendPath !== undefined
+    const allowTools = appendPath !== undefined || replacePath !== undefined
       ? ['--allow-tool', 'apply_patch']
       : ['--allow-tool', 'read_slice', '--allow-tool', 'apply_patch'];
     argv.push('--chdir', '/work', '--', '/usr/bin/python3', '-I', '-B', '-S', '-c', relay, '/tirion',

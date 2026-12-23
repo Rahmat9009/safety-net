@@ -109,6 +109,7 @@ export function validateSourceEdit(original: string, candidate: string, scope: S
 
 export interface SourceEditRequest {
   files: Readonly<Record<string, string>>; sourcePath: string; testPath: string;
+  replacePath?: string; replaceSpan?: { startLine: number; endLine: number };
   acceptedTreeDigest: string; testDiffDigest: string; scope: SourceScope; prompt: string; timeoutMs?: number;
 }
 
@@ -116,6 +117,8 @@ export function runScopedSourceEdit(request: SourceEditRequest, driver: WorkerDr
   return withSourceWorkspace(request.files, request.sourcePath, request.testPath, async workspace => {
     if (workspace.acceptedDigest !== request.acceptedTreeDigest) deny('LOCKED_TREE_MISMATCH');
     const sessionId = await executeScopedWorker(driver, { root: workspace.root, testPath: request.sourcePath,
+      ...(request.replacePath === undefined ? {} : { replacePath: request.replacePath }),
+      ...(request.replaceSpan === undefined ? {} : { replaceSpan: request.replaceSpan }),
       prompt: request.prompt, timeoutMs: request.timeoutMs ?? 900_000 });
     const { before, after, test: source } = await workspace.verify();
     validateSourceEdit(request.files[request.sourcePath]!, source, request.scope);

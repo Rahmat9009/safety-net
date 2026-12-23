@@ -56,6 +56,8 @@ export interface CaseControllerOptions {
   /** Live writers use the supervised controller adapter and distinct ephemeral sessions. Drivers are fixture-only. */
   writers: { stateDir: string; netBuilder: WriterOptions; fixer: WriterOptions };
   publication?: CasePublication;
+  /** Optional local publication destination metadata for offline PR_PENDING cases published later via reconcile. */
+  publicationTarget?: { repo: string; project: string };
   /** Optional read-only Night Desk capture. The repair workflow never dispatches an Investigator model. */
   investigator?: InvestigatorReportMode;
 }
@@ -115,6 +117,7 @@ function bind(options: CaseControllerOptions) {
     publicContract, callStyle ?? null, entryPath ?? null, historyProbes, requiredHistory, publicProbes, mappedFaults,
     shrinkVersion, batchTimeoutMs, publication ? [publication.request, publication.controller.policy] : null,
     ...(publication?.buildCommits ? ['dynamic-commits/v1'] : []),
+    ...(options.publicationTarget ? [['publication-target/v1', options.publicationTarget]] : []),
     ...(options.investigator ? [['night-desk/v1', options.investigator]] : []),
     ...(netBuilders.challengeBinding === undefined ? [] : [['challenge-binding', netBuilders.challengeBinding]]),
     ...(netBuilders.workerTimeoutMs === undefined && debtSurgeons.workerTimeoutMs === undefined ? [] :
