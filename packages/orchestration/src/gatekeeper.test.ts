@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
-import { caseMarker, RemoteError } from '@safety-net/integrations';
+import { branchForPublication, caseMarker, createGitBranchPublisher, RemoteError } from '@safety-net/integrations';
 import { Gatekeeper } from './gatekeeper.js';
 import { base, fixture, h1, h1Candidate, h2, issue, newState, policy, review, synthetic, tree } from '../../../tests/fixtures/gatekeeper-platform.js';
 import { GatekeeperStore } from './gatekeeper-store.js';
@@ -20,6 +20,134 @@ function setup(hooks?: Parameters<typeof fixture>[2]) {
   return { ...local, store, db, publish: () => local.gatekeeper.publish(h1Candidate, 'Local fixture', review),
     reconcile: () => local.gatekeeper.reconcile(caseId, { once: true }) };
 }
+
+it.each([
+  ['Could not resolve host', {}, 'BACKOFF', 'TRANSIENT'],
+  ['', { killed: true }, 'BACKOFF', 'TRANSIENT'],
+  ['HTTP 502', {}, 'BACKOFF', 'TRANSIENT'],
+  ['Connection reset by peer', {}, 'BACKOFF', 'TRANSIENT'],
+  ['HTTP 429', {}, 'BACKOFF', 'RATE_LIMITED'],
+  ['HTTP 401', {}, 'HOLD', 'AUTHENTICATION'],
+  ['HTTP 403', {}, 'HOLD', 'PERMISSION_DENIED'],
+  ['[rejected] (non-fast-forward)', {}, 'HOLD', 'REJECTED'],
+  ['[rejected] (stale info)', {}, 'HOLD', 'REJECTED'],
+] as const)('maps Git push failure %s to the correct Gatekeeper disposition', async (message, flags, disposition, reason) => {
+  const f = setup();
+  const push = createGitBranchPublisher({ directory: '/fixture/controller', repo: policy.repo, allowlist: [policy.repo],
+    upstream: [], token: 'fixture_token', run: async args => {
+      if (args.includes('push')) throw Object.assign(new Error(message), flags);
+    } });
+  f.github.publishBranch = input => push(policy.repo, input);
+  await expect(f.publish()).resolves.toMatchObject({ disposition, reason });
+  expect(f.state.creates).toBe(0);
+});
+
+it.each([
+  ['push', 'rejected'], ['push', 'lost'], ['push', 'landed'],
+  ['create', 'rejected'], ['create', 'lost'], ['create', 'landed'],
+  ['check', 'rejected'], ['check', 'lost'], ['check', 'landed'],
+] as const)('recovers %s after a %s write across a SQLite restart', async (effect, outcome) => {
+  const f = setup();
+  let now = Date.now();
+  const clock = { now: () => now, random: () => 0.5, sleep: async (ms: number) => { now += ms; } };
+  const controller = (store: GatekeeperStore) => new Gatekeeper({ store, github: f.github, sonar: f.sonar, policy, clock, authorize: () => true });
+  const publish = (gate: Gatekeeper) => gate.publish(h1Candidate, 'Local fixture', review);
+  if (effect === 'check') await publish(controller(f.store));
+  const fail = async <A, T>(write: (input: A) => Promise<T>, input: A): Promise<T> => {
+    if (outcome === 'landed') await write(input);
+    throw new RemoteError('TRANSIENT', undefined, outcome === 'rejected');
+  };
+  const { publishBranch, createPullRequest, publishVerification } = f.github;
+  if (effect === 'push') f.github.publishBranch = input => fail(publishBranch, input);
+  if (effect === 'create') f.github.createPullRequest = input => fail(createPullRequest, input);
+  if (effect === 'check') f.github.publishVerification = (head, id) => fail(() => publishVerification(head, id), undefined);
+  const run = (gate: Gatekeeper) => effect === 'check' ? gate.reconcile(caseId, { once: true }) : publish(gate);
+  await expect(run(controller(f.store))).resolves.toMatchObject({ disposition: 'BACKOFF', reason: 'TRANSIENT' });
+  Object.assign(f.github, { publishBranch, createPullRequest, publishVerification });
+  const reopened = new GatekeeperStore(f.db);
+  cleanups.push(() => reopened.close());
+  const resumed = controller(reopened);
+  const delay = outcome === 'rejected' ? 5000 : 15_000;
+  if (outcome !== 'landed') {
+    await expect(run(resumed)).resolves.toMatchObject({ disposition: 'BACKOFF', reason: 'TRANSIENT', retryAfterMs: delay });
+    now += delay;
+  }
+  await expect(run(resumed)).resolves.toMatchObject(effect === 'check' ? { state: 'READY_FOR_REVIEW' } : { reason: 'PR_BOUND' });
+  expect([f.state.pushes, f.state.creates, f.state.publications]).toEqual([1, 1, effect === 'check' ? 1 : 0]);
+});
+
+it.each([
+  ['open', false, 'ISSUE_ALREADY_PUBLISHED'],
+  ['closed', true, 'ISSUE_ALREADY_MERGED'],
+  ['closed', false, 'ISSUE_CLOSED_UNMERGED'],
+] as const)('blocks another shift with an existing %s PR (merged: %s)', async (state, merged, reason) => {
+  const first = setup();
+  const second = setup();
+  await first.publish();
+  Object.assign(first.state.prs[0]!, { state, merged });
+  // Move the PR off the current issue branch: repo-wide marker lookup must still find it.
+  if (state === 'closed' && !merged) {
+    await expect(first.reconcile()).resolves.toMatchObject({ state: 'CLOSED_UNMERGED' });
+    expect(first.store.priorIssuePublication(policy.repo, h1Candidate.issueKey, 'next-shift')).toBe('ISSUE_CLOSED_UNMERGED');
+  }
+  first.state.prs[0]!.head.ref = branchForPublication(policy.repo, 'legacy-branch');
+  const gate = new Gatekeeper({ store: second.store, github: first.github, sonar: first.sonar, policy, authorize: () => true });
+  await expect(gate.publish({ ...h1Candidate, caseId: 'next-shift' }, 'Local fixture', review))
+    .resolves.toMatchObject({ disposition: 'HOLD', reason });
+  expect([first.state.pushes, first.state.creates]).toEqual([1, 1]);
+});
+
+it.each([h1, h2])('recovers an orphan issue branch only if it points at the tested head (%s)', async head => {
+  const f = setup();
+  f.state.branchHeads = { [branchForPublication(policy.repo, h1Candidate.issueKey)]: head };
+  await expect(f.publish()).resolves.toMatchObject(head === h1 ? { reason: 'PR_BOUND' } : { reason: 'BRANCH_HEAD_CONFLICT' });
+  expect([f.state.pushes, f.state.creates]).toEqual([0, head === h1 ? 1 : 0]);
+});
+
+it('fences concurrent publication across independent SQLite databases', async () => {
+  const first = setup();
+  const second = setup();
+  const gate = new Gatekeeper({ store: second.store, github: first.github, sonar: first.sonar, policy, authorize: () => true });
+  const results = await Promise.all([first.publish(), gate.publish({ ...h1Candidate, caseId: 'racing-shift' }, 'Local fixture', review)]);
+  expect(results.filter(result => result.reason === 'PR_BOUND')).toHaveLength(1);
+  expect([first.state.pushes, first.state.creates]).toEqual([1, 1]);
+});
+
+it.each([10, 120])('resumes the immutable Sonar task after a %i minute outage', async minutes => {
+  const f = setup();
+  await f.publish();
+  let now = Date.now();
+  const clock = { now: () => now, random: () => 0.5, sleep: async (ms: number) => { now += ms; } };
+  const gate = new Gatekeeper({ store: f.store, github: f.github, sonar: f.sonar, policy, clock, authorize: () => true });
+  f.state.taskStatus = 'PENDING';
+  await expect(gate.reconcile(caseId, { once: true })).resolves.toMatchObject({ reason: 'SONAR_PENDING' });
+  now += minutes * 60_000;
+  const read = f.sonar.readTask;
+  f.sonar.readTask = async () => { throw new RemoteError('TRANSIENT'); };
+  await expect(gate.reconcile(caseId, { once: true })).resolves.toMatchObject({ disposition: 'BACKOFF', reason: 'TRANSIENT' });
+  f.sonar.readTask = read;
+  if (minutes > 15) {
+    await expect(gate.reconcile(caseId, { once: true })).resolves.toMatchObject({ disposition: 'HOLD', reason: 'POLL_TIMEOUT' });
+  }
+  f.state.taskStatus = 'SUCCESS';
+  await expect(gate.reconcile(caseId, { once: true })).resolves.toMatchObject({ state: 'READY_FOR_REVIEW' });
+  expect(new Set(f.state.reads)).toEqual(new Set(['ce-h1']));
+});
+
+it.each(['head', 'base'] as const)('rejects stale %s before an expired Sonar probe', async stale => {
+  const f = setup();
+  await f.publish();
+  let now = Date.now();
+  const gate = new Gatekeeper({ store: f.store, github: f.github, sonar: f.sonar, policy, authorize: () => true,
+    clock: { now: () => now, random: () => 0.5, sleep: async (ms: number) => { now += ms; } } });
+  f.state.taskStatus = 'PENDING';
+  await gate.reconcile(caseId, { once: true });
+  now += 120 * 60_000;
+  if (stale === 'head') f.state.branchHead = h2;
+  else f.state.mainHead = h2;
+  await expect(gate.reconcile(caseId, { once: true })).resolves.toMatchObject({ disposition: 'HOLD', reason: `STALE_${stale.toUpperCase()}` });
+  expect(f.state.reads).toEqual(['ce-h1']);
+});
 
 it('does not publish a digest-shaped candidate without trusted controller authorization', async () => {
   const f = setup();

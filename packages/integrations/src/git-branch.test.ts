@@ -11,6 +11,30 @@ vi.mock('node:child_process', async importOriginal => {
   return { ...actual, execFile: vi.fn(actual.execFile) };
 });
 
+it.each([
+  ['Could not resolve host', {}, 'TRANSIENT', true],
+  ['', { killed: true, signal: 'SIGTERM' }, 'TRANSIENT', false],
+  ['RPC failed; HTTP 502', {}, 'TRANSIENT', false],
+  ['Connection reset by peer', {}, 'TRANSIENT', false],
+  ['The requested URL returned error: 401', {}, 'AUTHENTICATION', true],
+  ['The requested URL returned error: 403', {}, 'PERMISSION_DENIED', true],
+  ['The requested URL returned error: 429', {}, 'RATE_LIMITED', true],
+  ['[rejected] (non-fast-forward)', {}, 'REJECTED', true],
+  ['[rejected] (stale info)', {}, 'REJECTED', true],
+  ['unclassified failure', {}, 'TRANSIENT', false],
+] as const)('classifies push stderr %s without exposing raw diagnostics', async (stderr, flags, reason, writeRejected) => {
+  vi.mocked(execFile).mockImplementationOnce((...args) => {
+    (args.at(-1) as (error: null, stdout: string, stderr: string) => void)(null, '', '');
+    return {} as ReturnType<typeof execFile>;
+  }).mockImplementationOnce((...args) => {
+    (args.at(-1) as (error: Error, stdout: string, stderr: string) => void)(
+      Object.assign(new Error('private command'), flags), '', `${stderr} https://example.invalid/private fixture_token`);
+    return {} as ReturnType<typeof execFile>;
+  });
+  const publish = createGitBranchPublisher({ ...config, directory: '/fixture/controller' });
+  await expect(publish(repo, { branch, head: 'a'.repeat(40) })).rejects.toMatchObject({ message: reason, reason, writeRejected });
+});
+
 const git = '/usr/bin/git';
 const repo = 'fixture/project';
 const branch = branchForCase('isolated');

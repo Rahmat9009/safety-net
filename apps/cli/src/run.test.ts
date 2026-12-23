@@ -2,14 +2,15 @@ import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { branchForCase } from '@safety-net/integrations';
-import { createShiftCheckpoint, dispatchShiftQueue, GatekeeperStore, ModelBudgetStore, runProductionShift,
+import { branchForCase, RemoteError } from '@safety-net/integrations';
+import { createShiftCheckpoint, dispatchShiftQueue, GatekeeperStore, ModelBudgetStore, PublicationController, runProductionShift,
   resumeCaseController, ROLE_INSTRUCTION_DIGESTS, ROLE_POLICY_VERSION, runCaseController,
   type CaseControllerOptions, type CaseOutcomeReport, type ProductionShiftOptions, type PublicCaseReceipt, type ShiftJobLease,
   type ShiftJobResult } from '@safety-net/orchestration';
-import { readVerifiedShiftBundle } from '@safety-net/reports';
+import { readVerifiedShiftBundle, verifyFollowupAddendum } from '@safety-net/reports';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { h1Candidate, policy } from '../../../tests/fixtures/gatekeeper-platform.js';
+import { fixture, h1Candidate, policy, review } from '../../../tests/fixtures/gatekeeper-platform.js';
+import { runCli } from './index.js';
 import { argumentsFor, loadSettings } from './options.js';
 import { executeShift } from './run.js';
 import { findRun, statePath } from './state.js';
@@ -89,9 +90,10 @@ function scriptedDispatch(makeResult: (job: ShiftJobLease, options: ProductionSh
   });
 }
 
-function completed(job: ShiftJobLease, { shiftId }: ProductionShiftOptions, publicEvidence: PublicCaseReceipt, published = true): ShiftJobResult {
+function completed(job: ShiftJobLease, { shiftId }: ProductionShiftOptions, publicEvidence: PublicCaseReceipt, published = true,
+  finalState: CaseOutcomeReport['finalState'] = published ? 'READY_FOR_REVIEW' : 'OUT_OF_SCOPE'): ShiftJobResult {
   return { status: 'succeeded', ...createShiftCheckpoint({ schemaVersion: 1, shiftId, caseId: job.caseId,
-    executionMode: 'live', finalState: published ? 'READY_FOR_REVIEW' : 'OUT_OF_SCOPE', reason: published ? 'GATES_PASSED' : 'FIXTURE_DONE',
+    executionMode: 'live', finalState, reason: published ? 'GATES_PASSED' : 'FIXTURE_DONE',
     handoffs: [1, 2].map(() => ({ recordedAtMs: Date.now(), envelope: { sender: 'Prover', receiver: 'Reporter',
       requestedAction: 'RECORD_OUTCOME', shortReason: 'FIXTURE' } })), publicEvidence,
     ...(published ? { publication: { pr: 7, prUrl: 'https://github.com/fixture/rules/pull/7' } } : {}) }) };
@@ -101,10 +103,21 @@ it('seals backed-off work as CARRYOVER at the overnight cutoff', async () => {
   const start = Date.parse('2026-01-01T00:00:00Z');
   let clock = start;
   const attempted: number[] = [];
+  let carriedCase = '';
   const actual = await vi.importActual<typeof import('@safety-net/orchestration')>('@safety-net/orchestration');
   vi.mocked(runProductionShift).mockImplementation(actual.runProductionShift);
   const offline = async ({ shiftId, caseId, revision, dbPath }: CaseControllerOptions): Promise<CaseOutcomeReport> => {
     attempted.push(clock - start);
+    if (!carriedCase) {
+      carriedCase = caseId;
+      const store = new GatekeeperStore(dbPath);
+      try {
+        const local = fixture(store);
+        local.github.branchHead = async () => { throw new RemoteError('TRANSIENT'); };
+        await expect(local.gatekeeper.publish({ ...h1Candidate, caseId }, 'Local fixture', review))
+          .resolves.toMatchObject({ disposition: 'BACKOFF' });
+      } finally { store.close(); }
+    }
     const budget = new ModelBudgetStore(dbPath);
     try {
       return { schemaVersion: 1, executionMode: 'live', shiftId, caseId, revision, finalState: 'PR_PENDING', reason: 'TRANSIENT',
@@ -121,7 +134,62 @@ it('seals backed-off work as CARRYOVER at the overnight cutoff', async () => {
   expect(clock).toBe(start + 60_000);
   expect(result.manifest).toMatchObject({ endedAtUtc: new Date(clock).toISOString(),
     counts: { carryover: 1, byOutcome: { CARRYOVER: 1 } } });
-  expect(result.cases).toMatchObject([{ outcome: 'CARRYOVER', reason: 'TRANSIENT', job: { attempts: 4 } }]);
+  expect(result.cases).toMatchObject([{ outcome: 'CARRYOVER', reason: 'TRANSIENT',
+    nextAction: 'Retry when the remote service is reachable.', job: { attempts: 4 } }]);
+  expect(result.events).toContainEqual(expect.objectContaining({ kind: 'RECOVERY', attempt: 4, status: 'CARRYOVER', reasonCode: 'TRANSIENT' }));
+  const resume = vi.spyOn(PublicationController.prototype, 'resume').mockResolvedValue({
+    state: 'PR_PENDING', reason: 'SONAR_PENDING', disposition: 'WAIT', pr: 1, prUrl: 'https://github.com/fixture/rules/pull/1',
+  });
+  try {
+    const live = ports(['network']);
+    live.publication = ({ dbPath }) => {
+      const store = new GatekeeperStore(dbPath);
+      const local = fixture(store);
+      store.close();
+      return { dbPath, directory: repoDir, github: local.github, sonar: local.sonar, policy };
+    };
+    const write = vi.fn<(text: string) => void>();
+    await expect(runCli(['reconcile', '--case', carriedCase, '--config', join(root, 'config.json'), '--json'], { cwd, live, write, env: {} }))
+      .resolves.toBe(0);
+    expect(resume).toHaveBeenCalledExactlyOnceWith(carriedCase, { allowPostCutoffReconciliation: true });
+    expect(JSON.parse(write.mock.calls[0]![0])).toMatchObject({ state: 'PR_PENDING', reason: 'SONAR_PENDING', disposition: 'WAIT', pr: 1 });
+    expect(await bundle('outage')).toEqual(result);
+    expect(attempted).toHaveLength(4);
+  } finally { resume.mockRestore(); }
+});
+
+it.each(['PR_PENDING', 'READY_FOR_REVIEW'] as const)('reconciles a shift sealed at %s without rewriting it', async outcome => {
+  scriptedDispatch((job, options) => completed(job, options, {}, true, outcome));
+  const live = ports(['format-issue']);
+  live.publication = ({ dbPath }) => {
+    const store = new GatekeeperStore(dbPath);
+    try { const remote = fixture(store); return { dbPath, directory: repoDir, github: remote.github, sonar: remote.sonar, policy }; }
+    finally { store.close(); }
+  };
+  await executeShift(await settings(), cwd, 'followup', live);
+  const before = await bundle('followup');
+  const entry = before.cases[0]!;
+  expect(entry.outcome).toBe(outcome);
+  const mergeSha = 'e'.repeat(40);
+  const resume = vi.spyOn(PublicationController.prototype, 'resume').mockResolvedValue({ state: 'CONFIRMED_FIXED',
+    disposition: 'ADVANCED', reason: 'MAIN_EXPLICITLY_FIXED', reviewReceipt: { schemaVersion: 1, candidate: h1Candidate, policy,
+      branch: branchForCase(entry.caseId), state: 'CONFIRMED_FIXED', pr: 7, prUrl: entry.review!.prUrl!, mergeSha,
+      mainAnalysisId: 'analysis-main', confirmedIssueStatus: 'FIXED', approval: { headSha: h1Candidate.headSha,
+        baseSha: h1Candidate.baseSha, testedTree: h1Candidate.testedTree, runId: 1, attempt: 1, sonarCheckId: 2,
+        verificationCheckId: 3, analysisId: 'analysis-pr', ownerReview: { id: 1, ownerId: policy.ownerId,
+          headSha: h1Candidate.headSha, submittedAt: '2026-05-01T12:00:00Z' }, mergedAt: '2026-05-01T12:01:00Z' } } });
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse(before.manifest.endedAtUtc) + 1_000);
+  try {
+    const write = vi.fn<(text: string) => void>();
+    const args = ['reconcile', '--case', entry.caseId, '--config', join(root, 'config.json'), '--json'];
+    await expect(runCli(args, { cwd, live, write, env: {} })).resolves.toBe(0);
+    const result = JSON.parse(write.mock.calls[0]![0]);
+    expect(result).toMatchObject({ state: 'CONFIRMED_FIXED', confirmationId: expect.any(String) });
+    const runs = join(state(), 'live', 'runs');
+    await expect(verifyFollowupAddendum(join(runs, 'followup'), join(runs, 'followups', `${result.confirmationId}.json`)))
+      .resolves.toMatchObject({ caseId: entry.caseId, prUrl: entry.review!.prUrl, mergeRevision: mergeSha, mainAnalysisId: 'analysis-main' });
+    expect(await bundle('followup')).toEqual(before);
+  } finally { clock.mockRestore(); resume.mockRestore(); }
 });
 
 it('passes the configured budget to shift dispatch and refuses an unfinished plan with changed limits', async () => {
@@ -149,12 +217,15 @@ it('seals verified case, mutation, challenge, commit and budget evidence', async
     const session = { ...identity, role: 'Net Builder' as const, sessionKey: 'fixture-session' };
     budget.reserveTirionSession(session);
     budget.reserveTirionRequest({ ...session, provider: 'fixture', reservationId: 'writer' });
-    budget.settleReservation('writer', 'succeeded');
+    budget.settleReservation('writer', { status: 'succeeded', inputTokens: 10 });
     budget.reserveTirionMetadataRequest({ ...session, provider: 'fixture', reservationId: 'metadata' });
-    return completed(job, options, { issue: 'format-issue', symbol: 'format',
-      faults: [{ faultId: 'a'.repeat(64), disposition: 'NEWLY_CAUGHT', baselineSurvival: 'Two baseline replays', testFailure: 'Exact threshold' }],
+    budget.settleReservation('metadata', 'failed');
+    return completed(job, options, { issue: 'format-issue', symbol: 'format', rule: 'fixture-rule', filePath: 'src/format/index.ts',
+      proofSummary: { baselineRuns: 2, additiveRuns: 2, strengthenedRuns: 2, removalRestoredSurvivor: true },
+      faults: [{ faultId: 'a'.repeat(64), disposition: 'NEWLY_CAUGHT', baselineSurvival: 'Two baseline replays',
+        testFailure: '/P+p+/g uses a deterministic seed value' }],
       history: { status: 'COMPLETE', searchedScope: 'src/format/index.ts', revision, priorScenarios: ['EXISTING_TEST'] },
-      challenge: { status: 'COMPLETE', verdict: 'pass', category: 'NONE', comparisons: { historical: 1, public: 2, hidden: 32 } },
+      challenge: { status: 'COMPLETE', verdict: 'pass', category: 'NONE', plannedDistinct: 35, comparisons: { historical: 1, public: 2, hidden: 32 } },
       review: { missedBehavior: 'Quoted tokens expanded', newTest: 'Exact threshold', testCommit: 'b'.repeat(40), repairCommit: 'c'.repeat(40),
         checks: ['Types', 'Build', 'CI run 130 (attempt 1)'], issueUrl: 'https://sonarcloud.io/project/issues?id=fixture-project',
         sonarUrl: 'https://sonarcloud.io/dashboard?id=fixture-project&pullRequest=7' },
@@ -163,17 +234,26 @@ it('seals verified case, mutation, challenge, commit and budget evidence', async
   });
   await executeShift(await settings(), cwd, 'evidence', ports(['format-issue']));
   const result = await bundle('evidence');
-  expect(result.manifest).toMatchObject({ schemaVersion: 1, counts: { faults: { coveredSurvivors: 1, newlyCaught: 1 } },
+  expect(result.manifest).toMatchObject({ schemaVersion: 1, platformRevision: expect.stringMatching(/^[a-f0-9]{40}$/u), counts: { faults: { coveredSurvivors: 1, newlyCaught: 1 } },
     budget: { requestsByRole: { Scout: 1, 'Net Builder': 1, Fixer: 0 }, tirionSessions: 1, tirionRequests: 1,
-      tirionMetadataRequests: 1, failedRequests: 1, totalLocalRequests: 2, paidSpendUsdCents: 0 } });
+      tirionMetadataRequests: 1, failedRequests: 1, failedMetadataRequests: 1, uncertainRequests: 0,
+      tokens: { input: 10, output: null, reasoning: null, total: null }, totalLocalRequests: 2, paidSpendUsdCents: 0 } });
   expect(result.summary.budget).toEqual(result.manifest.budget);
   expect(result.cases[0]).toMatchObject({ issue: 'format-issue', symbol: 'format', history: { status: 'COMPLETE', revision },
-    challenge: { status: 'COMPLETE', verdict: 'pass', comparisons: { hidden: 32 } },
+    challenge: { status: 'COMPLETE', verdict: 'pass', plannedDistinct: 35, comparisons: { hidden: 32 } },
+    rule: 'fixture-rule', filePath: 'src/format/index.ts',
+    proofSummary: { baselineRuns: 2, additiveRuns: 2, strengthenedRuns: 2, removalRestoredSurvivor: true },
+    faults: [{ testFailure: '/P+p+/g uses a deterministic seed value' }],
     review: { testCommit: 'b'.repeat(40), repairCommit: 'c'.repeat(40), prUrl: 'https://github.com/fixture/rules/pull/7',
       checks: expect.arrayContaining(['CI run 130 (attempt 1)']) },
     tirionSessions: [{ sessionKey: 'fixture-session', role: 'Net Builder', requests: 1, metadataRequests: 1 }] });
   expect(result.artifacts.filter(file => /\/(history|challenge)\.json$/u.test(file.path)).map(file => JSON.parse(file.content).status))
     .toEqual(['COMPLETE', 'COMPLETE']);
+  for (const path of ['report.md', 'report.html']) {
+    const report = result.artifacts.find(file => file.path === path)!.content;
+    expect(report).toContain('35 planned distinct comparisons');
+    expect(report).not.toContain('unknown planned distinct comparisons');
+  }
 });
 
 it.each([
@@ -199,6 +279,8 @@ it('rejects a stale local HEAD before readiness probes, preparation or queue dis
 it('skips a prior shift PR, a merged Gatekeeper issue, and explicit exclusions before applying maxCases', async () => {
   scriptedDispatch((job, options) => completed(job, options, { issue: 'previous', symbol: 'distanceLabel' }));
   await executeShift(await settings(), cwd, 'earlier', ports(['previous']));
+  scriptedDispatch((job, options) => completed(job, options, { issue: 'closed' }, true, 'CLOSED_UNMERGED'));
+  await executeShift(await settings(), cwd, 'earlier-closed', ports(['closed']));
   const gatekeeper = new GatekeeperStore(statePath(state(), 'live'));
   try {
     const candidate = { ...h1Candidate, caseId: 'older-candidate', issueKey: 'merged' };
@@ -215,7 +297,7 @@ it('skips a prior shift PR, a merged Gatekeeper issue, and explicit exclusions b
     return completed(job, options, { issue, symbol: 'distanceLabel' }, false);
   });
   const configured = await settings({ dateFns: { repoDir, targetRevision: revision, excludeIssueKeys: ['blocked'] } });
-  const live = ports(['previous', 'merged', 'blocked', 'next']);
+  const live = ports(['previous', 'merged', 'closed', 'blocked', 'next']);
   await executeShift(configured, cwd, 'later', live);
   expect(attempted).toEqual(['next']);
   expect((await findRun(state(), 'later', 'live'))?.jobs).toHaveLength(1);
@@ -224,6 +306,8 @@ it('skips a prior shift PR, a merged Gatekeeper issue, and explicit exclusions b
     expect.objectContaining({ issue: 'previous', outcome: 'OUT_OF_SCOPE', reason: 'ISSUE_ALREADY_PUBLISHED' }),
     expect.objectContaining({ issue: 'merged', outcome: 'OUT_OF_SCOPE', reason: 'ISSUE_ALREADY_MERGED' }),
     expect.objectContaining({ issue: 'blocked', outcome: 'OUT_OF_SCOPE', reason: 'ISSUE_EXCLUDED_BY_CONFIG' }),
+    expect.objectContaining({ issue: 'closed', outcome: 'OUT_OF_SCOPE', reason: 'ISSUE_CLOSED_UNMERGED',
+      nextAction: 'Review why the pull request closed before authorizing another attempt.' }),
   ]));
-  expect(result.manifest.counts).toMatchObject({ total: 4, uniqueJobs: 1 });
+  expect(result.manifest.counts).toMatchObject({ total: 5, uniqueJobs: 1 });
 });

@@ -449,7 +449,8 @@ describe('M3/M4 to M5 publication (local fixture)', () => {
     const local = gatekeeperFixture(store, state, hooks);
     store.close();
     local.github.commitTree = async () => state.scan.tree;
-    const open = () => new PublicationController({ dbPath: path, directory, github: local.github, sonar: local.sonar, policy });
+    const open = (clock?: ConstructorParameters<typeof PublicationController>[0]['clock']) =>
+      new PublicationController({ dbPath: path, directory, github: local.github, sonar: local.sonar, policy, ...(clock ? { clock } : {}) });
     return { path, open, state, github: local.github };
   }
 
@@ -474,6 +475,33 @@ describe('M3/M4 to M5 publication (local fixture)', () => {
     await expect(f.open().resume(request.caseId)).resolves.toMatchObject({ state: 'PR_PENDING', reason: 'PERMISSION_UNVERIFIED' });
     expect([f.state.pushes, f.state.creates, f.state.publications, f.state.supersessions]).toEqual([1, 1, 1, 1]);
     expect(f.state.verifications[0]?.conclusion).toBe('failure');
+  });
+
+  it.each([false, true])('reconciles durable publication after cutoff without accepting a moved base (%s)', async moved => {
+    const f = await platform(`cutoff-${moved}`);
+    const artifacts = new PrivateChallengeStore(f.path);
+    const deadline = artifacts.read<AcceptedRepair>(repairKey(request.caseId, request.revision), 'accepted')!.deadline;
+    artifacts.close();
+    let now = deadline - 1000;
+    const clock = { now: () => now, random: () => 0.5, sleep: async (ms: number) => { now += ms; } };
+    const { publishBranch } = f.github;
+    f.github.publishBranch = async () => { throw new RemoteError('TRANSIENT', undefined, true); };
+    await expect(f.open(clock).start(request)).resolves.toMatchObject({ disposition: 'BACKOFF' });
+    now += 120 * 60_000;
+    f.github.publishBranch = publishBranch;
+    if (moved) f.state.mainHead = 'f'.repeat(40);
+    await expect(f.open(clock).resume(request.caseId)).resolves.toMatchObject({ reason: 'PUBLICATION_DEADLINE_EXPIRED' });
+    await expect(f.open(clock).resume(request.caseId, { allowPostCutoffReconciliation: true })).resolves.toMatchObject(moved ?
+      { disposition: 'HOLD', reason: 'STALE_BASE' } : { state: 'READY_FOR_REVIEW', pr: 1 });
+    expect([f.state.pushes, f.state.creates]).toEqual(moved ? [0, 0] : [1, 1]);
+    if (moved) {
+      const store = new GatekeeperStore(f.path);
+      try {
+        const record = store.current(request.caseId)!.value;
+        expect(record.invalidatedAt).toBe(now);
+        expect(store.priorIssuePublication(record.candidate.repo, record.candidate.issueKey, 'new-case')).toBeUndefined();
+      } finally { store.close(); }
+    }
   });
 
   it.each(['push', 'create'] as const)('resumes an ambiguous %s response without duplicate effects', async stage => {

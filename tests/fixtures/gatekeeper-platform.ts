@@ -1,4 +1,4 @@
-import { bracketMainAnalysis, branchForCase, isVerificationCheck, RemoteError, renderReview, replaceReviewEvidence, reviewEvidence,
+import { bracketMainAnalysis, isVerificationCheck, RemoteError, renderReview, replaceReviewEvidence, reviewEvidence,
   verificationCheckName, type CheckRun, type CiJob, type CiRun, type GitHubPort,
   type PullRequest, type ScanArtifact, type SonarAnalysis, type SonarGate, type SonarIssue, type SonarPort, type SonarTask } from '@safety-net/integrations';
 import { Gatekeeper } from '../../packages/orchestration/src/gatekeeper.js';
@@ -26,7 +26,7 @@ export const issue: SonarIssue = { key: h1Candidate.issueKey, project: policy.pr
   rule: h1Candidate.rule, issueStatus: 'OPEN', line: 3 };
 
 export interface PlatformState {
-  branchHead?: string; mainHead: string; prs: PullRequest[]; pushes: number; creates: number; publications: number; updates: number; supersessions: number;
+  branchHead?: string; branchHeads?: Record<string, string>; mainHead: string; prs: PullRequest[]; pushes: number; creates: number; publications: number; updates: number; supersessions: number;
   attempts: number; activeRun: number; runStatus: string; runConclusion: string | null; scopeOk: boolean;
   attemptStartedAt: string | null; earlierAttemptStarts?: Record<number, string>;
   mainCi: CiRun | undefined;
@@ -54,24 +54,31 @@ export function fixture(store: GatekeeperStore, state = newState(), hooks: {
     run_number: state.activeRun, run_attempt: state.attempts, head_sha: head, event: 'pull_request', status: state.runStatus,
     conclusion: state.runConclusion, repository: repo, head_repository: repo, pull_requests: [{ number: 1 }],
     created_at: initialStart, run_started_at: state.attemptStartedAt });
+  const branchHead = (branch: string) => branch === 'main' ? state.mainHead :
+    state.branchHeads ? state.branchHeads[branch] : state.branchHead;
   const github: GitHubPort = {
     repo: policy.repo,
-    branchHead: async branch => branch === 'main' ? state.mainHead : state.branchHead,
+    branchHead: async branch => branchHead(branch),
     publishBranch: async input => {
-      if (input.previous !== state.branchHead) throw new Error('FIXTURE_BRANCH_CONFLICT');
+      if (input.previous !== branchHead(input.branch)) throw new RemoteError('REJECTED', undefined, true);
       state.pushes++;
       state.branchHead = input.head;
-      const pr = state.prs.find(item => item.state === 'open');
+      if (state.branchHeads) state.branchHeads[input.branch] = input.head;
+      const pr = state.prs.find(item => item.state === 'open' && item.head.ref === input.branch);
       if (pr) pr.head.sha = input.head;
       hooks.persist?.();
       await hooks.step?.('push');
     },
     commitTree: async () => tree,
     workflowUnchanged: async () => state.scopeOk,
-    listCasePulls: async () => structuredClone(state.prs),
+    listCasePulls: async branch => structuredClone(state.prs.filter(pr => pr.head.ref === branch)),
+    listRepoPulls: async () => structuredClone(state.prs),
     createPullRequest: async input => {
-      const pr = { number: 1, state: 'open' as const, html_url: 'https://github.com/fixture/rules/pull/1', body: renderReview(input.caseId, input.headSha, input.review),
-        head: { sha: input.headSha, ref: branchForCase(input.caseId), repo }, base: { sha: input.baseSha, ref: 'main', repo },
+      if (state.prs.some(pr => pr.state === 'open' && pr.head.ref === input.branch)) throw new RemoteError('REJECTED', undefined, true);
+      const number = state.prs.length + 1;
+      const pr = { number, state: 'open' as const, html_url: `https://github.com/fixture/rules/pull/${number}`,
+        body: renderReview(input.caseId, input.headSha, input.review, input.issueKey ? { repo: policy.repo, issueKey: input.issueKey } : undefined),
+        head: { sha: input.headSha, ref: input.branch, repo }, base: { sha: input.baseSha, ref: 'main', repo },
         merged: false, merge_commit_sha: null, merged_by: null };
       state.creates++;
       state.prs.push(pr);

@@ -6,11 +6,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { runInNewContext } from 'node:vm';
 import type { ModelProvider } from '@future-agi/omega-core';
 import type { WorkerDriver } from '@safety-net/workers';
+import * as integrations from '@safety-net/integrations';
 import { buildPatchedGitTree, buildTwoStageCommits, RemoteError, type PublicationTree } from '@safety-net/integrations';
 import { searchHistory } from '../../history/src/index.js';
 import ts from 'typescript';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { fixture as remoteFixture, issue, newState, ownerMerge, policy } from '../../../tests/fixtures/gatekeeper-platform.js';
+import * as challenger from '../../challenger/src/index.js';
 import { buildChallengePlan, environmentDigest, PrivateChallengeStore } from '../../challenger/src/index.js';
 import { parseStrykerReport, type MutatedRun } from '../../mutation/src/index.js';
 import { digestText, DurableToolJournal, GatekeeperStore, HandoffLedgerStore, ModelBudgetStore, NetBuildersStore, PublicationController,
@@ -320,10 +322,13 @@ it('composes all eight roles with independent artifact intake, budgets and real 
   expect(Object.keys(result.roleDigests)).toHaveLength(8);
   expect(result.handoffs).toEqual(storedHandoffs(f.options));
   expect(result.publicEvidence).toMatchObject({ issue: f.options.inventory.issues[0]!.issueKey, symbol: 'distanceLabel',
-    history: { status: 'COMPLETE', revision: f.base }, challenge: { verdict: 'pass', comparisons: { historical: 1, public: 1, hidden: 3 } },
+    rule: issue.rule, filePath: file,
+    proofSummary: { baselineRuns: 2, additiveRuns: 2, strengthenedRuns: 2, removalRestoredSurvivor: true },
+    history: { status: 'COMPLETE', revision: f.base }, challenge: { verdict: 'pass', plannedDistinct: 5, comparisons: { historical: 1, public: 1, hidden: 3 } },
     faults: [{ disposition: 'NEWLY_CAUGHT', baselineSurvival: expect.any(String), testFailure: expect.stringContaining(edge) }],
     review: { testCommit: f.options.publication!.request.tree!.testCommit, repairCommit: f.options.publication!.request.tree!.head,
-      newTest: edge, checks: expect.arrayContaining(['Build', 'Mapped fault replay', expect.stringMatching(/^CI run /u)]) },
+      newTest: edge, checks: expect.arrayContaining(['Build: passed', 'Full test suites: 2/2 passed', 'Mapped fault replay: 1 passed',
+        expect.stringMatching(/^CI run /u)]) },
     tirionSessions: expect.arrayContaining([{ role: 'Net Builder', requests: 1 }, { role: 'Fixer', requests: 1 }]
       .map(receipt => expect.objectContaining(receipt))) });
   const canonical = /^[a-f0-9]{64}$/u;
@@ -358,6 +363,9 @@ it.each([
   reported(result, 'HELD', reason);
   expect(f.events.includes('Challenger review')).toBe(reviewerRan);
   expect(f.events.includes('engineering')).toBe(engineeringRan);
+  if (reason === 'GATE_BUILD') expect(result.publicEvidence?.review?.checks).toEqual([
+    'Types: passed', 'Lint: passed', 'Build: failed', 'LCOV: passed', 'Full test suites: 2/2 passed', 'Mapped fault replay: 0 passed',
+  ]);
   if (reviewerRan) expect(result.challengerReview).toBe('veto' in scenario ? 'veto' : 'pass');
   if ('wrongFix' in scenario) {
     expect(result.debtSurgeons?.retries).toBe(1);
@@ -473,6 +481,23 @@ it('rejects moved spans before dispatch and refuses to resume under a different 
   expect(f.netBuilder).not.toHaveBeenCalled();
   await expect(resumeCaseController({ ...f.options, revision: 'other-revision' })).rejects.toThrow('CASE_CONTROLLER_BINDING_MISMATCH');
   expect(await resumeCaseController(f.options)).toEqual(result);
+});
+
+it('retains baseline fault evidence when the gap is held', async () => {
+  const f = await fixture({ noPublication: true });
+  const freeze = vi.mocked(f.options.netBuilders.freeze);
+  const original = freeze.getMockImplementation()!;
+  freeze.mockImplementation(async candidate => {
+    const gap = await original(candidate);
+    return { ...gap, faults: gap.faults.map(originalFault => {
+      const fault = { ...originalFault };
+      delete fault.witness;
+      return fault;
+    }) };
+  });
+  const result = await runCaseController(f.options);
+  reported(result, 'HELD', 'NO_VERIFIED_GAP');
+  expect(result.publicEvidence?.faults).toEqual([{ faultId: expect.stringMatching(/^[a-f0-9]{64}$/u), disposition: 'AMBIGUOUS' }]);
 });
 
 it('requires the supported historical probes before granting source write access', async () => {
@@ -796,7 +821,9 @@ it('D07: production resume reclaims expired shift and job leases, fences late wo
 
 it('requeues a transient publication poll on attempt two and resumes at the persisted retry time without duplicate side effects', async () => {
   const s = shiftFixture();
-  const f = await s.add('network', 1);
+  const f = await s.add('network', 1, { dynamicPublication: true });
+  const cloneCheckout = vi.spyOn(integrations, 'withPublicationCheckout');
+  const replay = vi.spyOn(challenger, 'verifyPassingDifferential');
   const gh = f.options.publication!.controller.github;
   const latestCi = gh.latestCi;
   gh.latestCi = vi.fn(latestCi).mockRejectedValueOnce(new RemoteError('TRANSIENT', 8_000))
@@ -808,6 +835,28 @@ it('requeues a transient publication poll on attempt two and resumes at the pers
   await expect(s.run(undefined, s.connect())).resolves.toMatchObject({ status: 'drained',
     completed: [{ jobKey: 'network', attempt: 3 }], failed: [], carryover: [] });
   expect(s.now()).toBe(start + 19_000);
+  expect(cloneCheckout).toHaveBeenCalledOnce();
+  expect(replay).toHaveBeenCalledOnce();
+  expect(storedHandoffs(f.options).filter(({ envelope }) => envelope.requestedAction === 'RECORD_OUTCOME')).toHaveLength(1);
   expect(f.generate).toHaveBeenCalledTimes(3);
   expect([f.state.pushes, f.state.creates, f.state.publications]).toEqual([1, 1, 1]);
 });
+
+it.each([['permission', 'PERMISSION_UNVERIFIED'], ['writer receipt', 'AST_SCOPE_UNVERIFIED'], ['tree', 'GIT_TREE_MISMATCH']] as const)(
+  'fails closed when a bound publication loses its %s', async (binding, reason) => {
+    const f = await fixture();
+    const replay = vi.spyOn(challenger, 'verifyPassingDifferential');
+    await expect(runCaseController(f.options)).resolves.toMatchObject({ finalState: 'READY_FOR_REVIEW' });
+    if (binding === 'tree') await writeFile(join(f.directory, file), before);
+    else {
+      const db = new DatabaseSync(f.options.dbPath);
+      try {
+        if (binding === 'writer receipt') db.prepare('DELETE FROM m3_writer_receipts').run();
+        else db.prepare('INSERT INTO m4_revocations SELECT permission_id, ? FROM m5_publication_intent').run(f.currentTime.ms);
+      } finally { db.close(); }
+    }
+    const controller = new PublicationController(f.options.publication!.controller);
+    await expect(controller.resume(f.options.caseId)).resolves.toMatchObject({ state: 'PR_PENDING', reason });
+    expect(replay).toHaveBeenCalledOnce();
+    expect([f.state.pushes, f.state.creates, f.state.publications]).toEqual([1, 1, 1]);
+  });

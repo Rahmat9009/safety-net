@@ -14,6 +14,21 @@ it.each(['https://sonarcloud.io.evil.example', 'https://sonarcloud.io@evil.examp
   expect(() => parseScannerReport(report.replace(host, server))).toThrow('UNAPPROVED_TARGET');
 });
 
+it('probes the immutable task on expiry, but never beyond the shift deadline', async () => {
+  const transport = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(null, { status: 502 }))
+    .mockResolvedValueOnce(Response.json({ task: { id: scanner.ceTaskId, componentKey: projectKey, status: 'SUCCESS', analysisId: 'a1' } }))
+    .mockResolvedValueOnce(Response.json({ projectStatus: { status: 'OK', conditions: [] } }));
+  const sonar = new SonarClient({ projectKey, token, fetch: transport });
+  const clock = { now: () => 2000, random: () => 0.5, sleep: vi.fn(async () => {}) };
+  const options = { deadline: 1000, shiftDeadline: 2001, clock, probeOnExpiry: true };
+  await expect(pollSonar(sonar, scanner, { ...options, shiftDeadline: 2000 })).rejects.toThrow('POLL_TIMEOUT');
+  expect(transport).not.toHaveBeenCalled();
+  await expect(pollSonar(sonar, scanner, options)).rejects.toThrow('TRANSIENT');
+  await expect(pollSonar(sonar, scanner, options)).resolves.toMatchObject({ status: 'COMPUTED', analysisId: 'a1' });
+  expect(transport).toHaveBeenCalledTimes(3);
+  expect(clock.sleep).not.toHaveBeenCalled();
+});
+
 it('never follows a redirect or uses the URL from report-task.txt', async () => {
   const transport = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 302, headers: { location: 'https://invalid.example/' } }));
   const sonar = new SonarClient({ projectKey, token, fetch: transport });

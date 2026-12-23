@@ -3,7 +3,10 @@ import { lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { redactPublicText, redactPublicValue, scanForLeaks, verifyShiftBundle, writeShiftBundle,
+import { renderHtml } from './html.js';
+import { jsonLine, makeManifest, makeSummary } from './model.js';
+import { renderMarkdown } from './report.js';
+import { readVerifiedShiftBundle, redactPublicText, redactPublicValue, scanForLeaks, verifyFollowupAddendum, verifyShiftBundle, writeShiftBundle,
   type LateConfirmation, type ShiftMode, type WriteShiftBundleOptions } from './index.js';
 
 let directory: string;
@@ -107,6 +110,53 @@ describe('D08: sealed shift and late addenda', () => {
       .rejects.toMatchObject({ code: 'FOLLOWUP_CONFLICT' });
     await expect(writeShiftBundle({ ...initial, cases: [], events: [] })).rejects.toMatchObject({ code: 'SEALED_CONFLICT' });
     await expect(verifyShiftBundle(initial.outputDir)).resolves.toMatchObject({ summary });
+  });
+
+  it.each(['PR_PENDING', 'READY_FOR_REVIEW'] as const)('binds a late confirmation to the sealed %s PR', async outcome => {
+    const initial = fixture();
+    const prUrl = 'https://example.invalid/pull/71';
+    const cases = initial.cases.map(entry => entry.caseId === 'ready' ? { ...entry, outcome,
+      rule: 'fixture-rule', filePath: 'src/boundary.ts', tirionSessions: [{ sessionKey: 'writer', role: 'Fixer' as const,
+        reservedAtMs: 1, requests: 2, metadataRequests: 3 }], review: { ...entry.review, prUrl } } : entry);
+    const input = { ...initial, cases: [...cases, { shiftId: initial.shift.shiftId, mode: initial.shift.mode,
+      caseId: 'fixed', outcome: 'CONFIRMED_FIXED' as const, reason: 'Fixed on main', eligible: true, investigated: true }] };
+    await writeShiftBundle(input);
+    const before = await bytesForBundle(input.outputDir);
+    const late = { ...confirmation(input), caseId: 'ready', mainAnalysisId: 'main-71' };
+    for (const candidate of [late, { ...late, prUrl: 'https://example.invalid/pull/72' }]) {
+      await expect(writeShiftBundle({ ...input, lateConfirmations: [candidate] })).rejects.toMatchObject({ code: 'INVALID_FOLLOWUP' });
+    }
+    const { followupPaths, summary } = await writeShiftBundle({ ...input, lateConfirmations: [{ ...late, prUrl }] });
+    expect(await bytesForBundle(input.outputDir)).toEqual(before);
+    expect(summary.counts).toMatchObject({ prPending: Number(outcome === 'PR_PENDING'), confirmedFixed: 1 });
+    await expect(verifyFollowupAddendum(input.outputDir, followupPaths[0]!)).resolves.toMatchObject({ ...late, prUrl });
+    const tampered = join(directory, 'tampered.json');
+    await writeFile(tampered, (await readFile(followupPaths[0]!, 'utf8')).replace('/pull/71', '/pull/72'));
+    await expect(verifyFollowupAddendum(input.outputDir, tampered)).rejects.toMatchObject({ code: 'INVALID_FOLLOWUP' });
+    for (const path of ['report.md', 'report.html']) {
+      const report = await file(input.outputDir, path);
+      for (const detail of ['PR #71', 'Commit A: test-commit', 'Commit B: repair-commit', 'Passed checks: CI, Sonar',
+        'Tirion sessions: 1 · 2 inference requests · 3 metadata requests', 'cases/ready/outcome.json', '1 confirmed fixed on main']) expect(report).toContain(detail);
+      if (path.endsWith('.html')) expect(report).not.toContain('https://');
+    }
+  });
+
+  it('appends to an earlier schema-v1 seal without rebuilding the original reports', async () => {
+    const initial = fixture();
+    await writeShiftBundle(initial);
+    const { cases } = await readVerifiedShiftBundle(initial.outputDir);
+    const summary = makeSummary(initial.shift, cases, true);
+    const manifest = makeManifest(initial.shift, summary);
+    for (const [path, content] of Object.entries({ 'manifest.json': jsonLine(manifest), 'summary.json': jsonLine(summary),
+      'report.md': renderMarkdown(manifest, summary, cases), 'report.html': renderHtml(manifest, summary, cases) })) {
+      await writeFile(join(initial.outputDir, path), content);
+    }
+    await refreshInventory(initial.outputDir);
+    const before = await bytesForBundle(initial.outputDir);
+    const late = { ...confirmation(initial), caseId: 'ready', prUrl: cases.find(entry => entry.caseId === 'ready')!.review!.prUrl! };
+    const { followupPaths } = await writeShiftBundle({ ...initial, lateConfirmations: [late] });
+    expect(await bytesForBundle(initial.outputDir)).toEqual(before);
+    await expect(verifyFollowupAddendum(initial.outputDir, followupPaths[0]!)).resolves.toMatchObject(late);
   });
 
   it('publishes one seal and one addendum when identical deliveries race', async () => {
@@ -229,7 +279,7 @@ describe('D13: export redaction and fail-closed integrity', () => {
   const fakeCredentials = ['ghp_fakeSample', 'gho_fakeSample', 'github_pat_fakeSample', 'Bearer fake.sample-123',
     'Basic ZmFrZTpzYW1wbGU=', 'sk-fake_sample', 'AIzaFakeSample', 'token=fake-sample', 'secret="fixture sample"',
     "password='fixture sample'", 'api_key=fake.sample'];
-  const fakePaths = ['/home/user/fake-plan.json', '/Users/user/project', '/workspace/private/log', 'C:\\Users\\user\\sealed.txt',
+  const fakePaths = ['/home/user/fake-plan.json', '/Users/user/project', '/workspace/private/log', '/tmp/a', '/etc/passwd', '/custom/dir/secret.key', '/dir/file.json', '/a/b/c', 'C:\\Users\\user\\sealed.txt',
     'file:///home/user/fake-plan.json'];
   const fields = ['privateInputs', 'reserveInputs', 'privateHashes', 'reserveHashes', 'seed', 'privatePlan'];
 
@@ -237,6 +287,12 @@ describe('D13: export redaction and fail-closed integrity', () => {
     expect(scanForLeaks(marker)).not.toEqual([]);
     expect(redactPublicText(`prefix ${marker} suffix`)).toBe('prefix REDACTED suffix');
     expect(scanForLeaks(redactPublicText(marker))).toEqual([]);
+  });
+
+  it.each(['/P+p+/g', "/P+p+|P+|p+|''|'(''|[^'])+('|$)|./g", '/([Z+-].*)$/', '/[T ]/',
+    '"/04/1986"', '04/04/1986', 'deterministic seed value'])('preserves benign evidence %s', evidence => {
+    expect(scanForLeaks(evidence)).toEqual([]);
+    expect(redactPublicText(evidence)).toBe(evidence);
   });
 
   it('drops private fields recursively, including nested arrays, while leaving public values intact', () => {
