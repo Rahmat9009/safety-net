@@ -80,6 +80,9 @@ export interface ModelBudgetSnapshot {
   /** All inference requests, including Tirion; metadata is counted separately. */
   requestsByRole: RoleCounts;
   failedRequests: number;
+  uncertainRequests: number;
+  failedMetadataRequests: number;
+  tokens?: { input: number | null; output: number | null; reasoning: number | null; total: number | null };
   omegaRequests: number;
   tirionSessions: number;
   tirionRequests: number;
@@ -236,10 +239,21 @@ export class ModelBudgetStore {
       const counts = new Map(this.db.prepare('SELECT role, COUNT(*) AS used FROM m55_budget_requests WHERE shift_id = ? GROUP BY role')
         .all(key).map(row => [row['role'], count.parse(row['used'])]));
       const requestsByRole = roleCounts(role => counts.get(role) ?? 0);
-      const failedRequests = count.parse(this.db.prepare(`SELECT
-        (SELECT COUNT(*) FROM m55_budget_requests WHERE shift_id = ? AND json_extract(settlement, '$.status') = 'failed') +
-        (SELECT COUNT(*) FROM m6_budget_metadata m JOIN m55_budget_sessions s USING (session_key)
-          WHERE s.shift_id = ? AND json_extract(m.settlement, '$.status') = 'failed') AS failed`).get(key, key)?.['failed']);
+      const usage = this.db.prepare(`SELECT
+        COUNT(CASE WHEN json_extract(settlement, '$.status') = 'failed' THEN 1 END) AS failed,
+        COUNT(CASE WHEN json_extract(settlement, '$.status') = 'uncertain' THEN 1 END) AS uncertain,
+        SUM(json_extract(settlement, '$.inputTokens')) AS input,
+        SUM(json_extract(settlement, '$.outputTokens')) AS output,
+        SUM(json_extract(settlement, '$.reasoningTokens')) AS reasoning,
+        SUM(json_extract(settlement, '$.totalTokens')) AS total
+        FROM m55_budget_requests WHERE shift_id = ?`).get(key)!;
+      const failedRequests = count.parse(usage['failed']);
+      const uncertainRequests = count.parse(usage['uncertain']);
+      const failedMetadataRequests = count.parse(this.db.prepare(`SELECT COUNT(*) AS failed
+        FROM m6_budget_metadata m JOIN m55_budget_sessions s USING (session_key)
+        WHERE s.shift_id = ? AND json_extract(m.settlement, '$.status') IN ('failed', 'uncertain')`).get(key)?.['failed']);
+      const tokens = { input: count.nullable().parse(usage['input']), output: count.nullable().parse(usage['output']),
+        reasoning: count.nullable().parse(usage['reasoning']), total: count.nullable().parse(usage['total']) };
       const omegaRequests = this.omegaUsage(key);
       const sessions = this.db.prepare(`SELECT s.session_key,
         (SELECT COUNT(*) FROM m55_budget_requests r WHERE r.session_key = s.session_key) AS used,
@@ -252,7 +266,8 @@ export class ModelBudgetStore {
       const tirionMetadataRequestsBySession = Object.fromEntries(metadataUsage);
       const tirionMetadataRequests = metadataUsage.reduce((sum, [, used]) => sum + used, 0);
       const totalLocalRequests = this.totalUsage(key);
-      return { shiftId: key, byRole, requestsByRole, failedRequests, omegaRequests, tirionSessions: sessions.length, tirionRequests, tirionRequestsBySession,
+      return { shiftId: key, byRole, requestsByRole, failedRequests, uncertainRequests, failedMetadataRequests,
+        ...(Object.values(tokens).some(value => value !== null) ? { tokens } : {}), omegaRequests, tirionSessions: sessions.length, tirionRequests, tirionRequestsBySession,
         tirionMetadataRequests, tirionMetadataRequestsBySession, totalLocalRequests, remaining: {
           byRole: roleCounts(role => limits.roleCaps[role] - byRole[role]),
           omegaRequests: limits.omegaReasoningCeiling - omegaRequests,

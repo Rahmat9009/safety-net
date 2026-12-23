@@ -1,8 +1,8 @@
 import { z } from 'zod';
 import { approvedArtifactLocation, parseArtifactZip, readArtifactResponse } from './github-artifact.js';
-import { assertApprovedTarget, branchForCase, caseBranch, checkRun, ciJob, ciRun, isCasePull, isVerificationCheck, pullRequest, pullSummary,
+import { assertApprovedTarget, branchForCase, branchForPublication, caseBranch, checkRun, ciJob, ciRun, isCasePull, isVerificationCheck, pullRequest, pullSummary,
   renderReview, replaceReviewEvidence, reviewEvidence, scanArtifactName, validateEffectId, verificationCheckName, workflowPath,
-  type BranchPublisher, type BranchUpdate, type CiRun, type GitHubPort, type PullEvidenceUpdate, type PullRequest, type ReviewBody,
+  type BranchPublisher, type BranchUpdate, type CiRun, type GitHubPort, type PullEvidenceUpdate, type PullRequest,
   type VerificationTarget } from './github-contract.js';
 import { gitSha, JsonApi, positiveInt, RemoteError } from './http.js';
 
@@ -66,11 +66,21 @@ export class GitHubClient implements GitHubPort {
     }
   }
 
+  private async preWriteHead(branch: string) {
+    try { return await this.branchHead(branch); }
+    catch (error) {
+      if (error instanceof RemoteError && (error.reason === 'TRANSIENT' || error.reason === 'RATE_LIMITED')) {
+        throw new RemoteError(error.reason, error.retryAfterMs, true);
+      }
+      throw error;
+    }
+  }
+
   async publishBranch(input: BranchUpdate) {
     const branch = caseBranch.parse(input.branch);
     const head = gitSha.parse(input.head);
     const previous = input.previous === undefined ? undefined : gitSha.parse(input.previous);
-    if (await this.branchHead(branch) !== previous) throw new RemoteError('REJECTED');
+    if (await this.preWriteHead(branch) !== previous) throw new RemoteError('REJECTED');
     if (this.push) {
       await this.push(this.repo, { branch, head, ...(previous ? { previous } : {}) });
       return;
@@ -101,14 +111,27 @@ export class GitHubClient implements GitHubPort {
       { state: 'all', head, per_page: '100', page: String(page) }));
   }
 
-  async createPullRequest(input: { caseId: string; branch: string; baseSha: string; headSha: string; title: string; review: ReviewBody }) {
-    if (input.branch !== branchForCase(input.caseId)) throw new RemoteError('UNAPPROVED_TARGET');
-    if (await this.branchHead(input.branch) !== gitSha.parse(input.headSha) ||
-        await this.branchHead('main') !== gitSha.parse(input.baseSha)) throw new RemoteError('REJECTED');
+  listRepoPulls() {
+    return allPages(page => this.api.read(z.array(pullSummary), `${this.path}/pulls`,
+      { state: 'all', base: 'main', per_page: '100', page: String(page) }));
+  }
+
+  async createPullRequest(input: Parameters<GitHubPort['createPullRequest']>[0]) {
+    if (input.branch !== branchForCase(input.caseId) &&
+        (input.issueKey === undefined || input.branch !== branchForPublication(this.repo, input.issueKey))) {
+      throw new RemoteError('UNAPPROVED_TARGET');
+    }
+    if (await this.preWriteHead(input.branch) !== gitSha.parse(input.headSha) ||
+        await this.preWriteHead('main') !== gitSha.parse(input.baseSha)) throw new RemoteError('REJECTED');
     const title = z.string().trim().min(1).max(240).parse(input.title);
     const data = await this.api.write(pullSummary, `${this.path}/pulls`, 'POST',
-      { title, head: input.branch, base: 'main', body: renderReview(input.caseId, input.headSha, input.review) });
-    const pr = await this.readPullRequest(data.number);
+      { title, head: input.branch, base: 'main', body: renderReview(input.caseId, input.headSha, input.review,
+        input.issueKey ? { repo: this.repo, issueKey: input.issueKey } : undefined) });
+    const pr = await this.readPullRequest(data.number).catch((error: unknown) => {
+      // The PR POST already succeeded; even a definite failure of this read is ambiguous for the effect.
+      if (error instanceof RemoteError) throw new RemoteError(error.reason, error.retryAfterMs);
+      throw error;
+    });
     this.assertPullBinding(pr, input);
     return pr;
   }
@@ -120,13 +143,14 @@ export class GitHubClient implements GitHubPort {
   }
 
   private assertPullBinding(pr: PullRequest, input: Omit<PullEvidenceUpdate, 'number' | 'review'>) {
-    if (!isCasePull(pr, this.repo, input.caseId) || pr.head.sha !== input.headSha || pr.base.sha !== input.baseSha) {
+    if (!caseBranch.safeParse(pr.head.ref).success || !isCasePull(pr, this.repo, input.caseId, input.branch ?? pr.head.ref) || pr.head.sha !== input.headSha || pr.base.sha !== input.baseSha) {
       throw new RemoteError('INVALID_RESPONSE');
     }
   }
 
   async updatePullEvidence(input: PullEvidenceUpdate) {
     const pr = await this.readPullRequest(input.number);
+    input = { ...input, branch: input.branch ?? pr.head.ref };
     this.assertPullBinding(pr, input);
     if (pr.state !== 'open' || pr.body === null) throw new RemoteError('REJECTED');
     const body = replaceReviewEvidence(pr.body, reviewEvidence(input.headSha, input.review));

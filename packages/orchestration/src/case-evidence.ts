@@ -19,12 +19,14 @@ const review = z.strictObject({ missedBehavior: text.optional(), newTest: text.o
 
 /** Closed public receipt. Never spread a raw Prover, Challenger, or worker record into it. */
 export const publicCaseReceiptSchema = z.strictObject({
-  issue: text.optional(), symbol: text.optional(),
+  issue: text.optional(), symbol: text.optional(), rule: text.optional(), filePath: text.optional(),
+  proofSummary: z.strictObject({ baselineRuns: count, additiveRuns: count, strengthenedRuns: count,
+    removalRestoredSurvivor: z.boolean() }).optional(),
   history: z.strictObject({ status: z.enum(['COMPLETE', 'LIMITED', 'FAILED']), searchedScope: text, revision: text,
     priorScenarios: z.array(text), limitation: text.optional() }).optional(),
   challenge: z.strictObject({ status: z.literal('COMPLETE'), verdict: z.enum(['pass', 'fail', 'insufficient']),
     category: z.enum(['NONE', 'BEHAVIOR_DIFFERENCE', 'EVIDENCE_INSUFFICIENT']),
-    comparisons: z.strictObject({ historical: count, public: count, hidden: count }) }).optional(),
+    plannedDistinct: count.optional(), comparisons: z.strictObject({ historical: count, public: count, hidden: count }) }).optional(),
   faults: z.array(fault).optional(), review: review.optional(), tirionSessions: z.array(tirionSessionReceipt).optional(),
 });
 export type PublicCaseReceipt = z.infer<typeof publicCaseReceiptSchema>;
@@ -37,8 +39,8 @@ export function publicHistory(history: HistoryRecord): NonNullable<PublicCaseRec
     priorScenarios: history.scenarioDisposition ? [history.scenarioDisposition] : [], ...(limitation ? { limitation } : {}) };
 }
 
-export function publicChallenge({ verdict, category, comparisons }: PublicChallengeResult): NonNullable<PublicCaseReceipt['challenge']> {
-  return { status: 'COMPLETE', verdict, category, comparisons: { historical: comparisons.historical,
+export function publicChallenge({ verdict, category, comparisons }: PublicChallengeResult, plannedDistinct?: number): NonNullable<PublicCaseReceipt['challenge']> {
+  return { status: 'COMPLETE', verdict, category, ...(plannedDistinct === undefined ? {} : { plannedDistinct }), comparisons: { historical: comparisons.historical,
     public: comparisons.public, hidden: comparisons.hidden } };
 }
 
@@ -64,7 +66,10 @@ export function publicFaultEvidence(frozen: readonly FrozenFault[], verifiedGap:
     review.missedBehavior = killed.flatMap(item => item.witness ? [`Expected ${item.witness.original}; mutant returned ${item.witness.mutated}`] : []).join('; ');
     review.newTest = prover!.evidence.addedTests.join('; ');
   }
-  return { faults, review };
+  const evidence = prover?.evidence;
+  return { faults, review, ...(evidence ? { proofSummary: { baselineRuns: evidence.baseline.length,
+    additiveRuns: evidence.additive.length, strengthenedRuns: evidence.mandatoryFaults.reduce((total, item) => total + item.strengthenedRuns.length, 0),
+    removalRestoredSurvivor: evidence.mandatoryFaults.length > 0 && evidence.mandatoryFaults.every(item => item.removal?.disposable === true) } } : {}) };
 }
 
 export function publicReview(record: ReviewRecord): NonNullable<PublicCaseReceipt['review']> {

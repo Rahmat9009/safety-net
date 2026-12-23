@@ -14,6 +14,7 @@ export * from './repair-gates.js';
 export * from './debt-surgeons.js';
 export * from './gatekeeper.js';
 export * from './gatekeeper-store.js';
+export { explicitlyFixed } from './gatekeeper-policy.js';
 export * from './gatekeeper-types.js';
 export * from './publication-controller.js';
 export * from './case-controller.js';

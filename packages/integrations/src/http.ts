@@ -79,12 +79,26 @@ export class JsonApi {
     const url = new URL(path, this.origin);
     if (url.origin !== this.origin) throw new RemoteError('UNAPPROVED_TARGET');
     url.search = new URLSearchParams(query).toString();
-    const token = typeof this.#token === 'string' ? this.#token : await this.#token();
-    const response = await this.transport(url, { method, redirect: 'manual',
+    let token: string;
+    try { token = typeof this.#token === 'string' ? this.#token : await this.#token(); }
+    catch (error) {
+      if (method !== 'GET' && error instanceof RemoteError) throw new RemoteError(error.reason, error.retryAfterMs, true);
+      throw error;
+    }
+    const request = { method, redirect: 'manual' as const,
       signal: AbortSignal.timeout(Math.max(1, Math.ceil(timeoutMs))),
       headers: { Accept: 'application/json', ...this.headers, Authorization: `Bearer ${token}`,
         ...(body ? { 'Content-Type': 'application/json' } : {}) },
-      ...(body ? { body: JSON.stringify(body) } : {}) }).catch(() => { throw new RemoteError('TRANSIENT'); });
+      ...(body ? { body: JSON.stringify(body) } : {}) };
+    let response: Response;
+    try {
+      response = await this.transport(url, request);
+    } catch (error) {
+      const failure = error as { code?: string; cause?: { code?: string } } | null;
+      const preConnect = [failure?.code, failure?.cause?.code].some(code =>
+        code !== undefined && ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(code));
+      throw new RemoteError('TRANSIENT', undefined, method !== 'GET' && preConnect);
+    }
     if (!response.ok) {
       const error = await responseError(response, this.now());
       // A rate-limit HTTP response to the write itself is a definite rejection, unlike a lost response or a follow-up read.

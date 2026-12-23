@@ -76,7 +76,7 @@ async function verifyScope(directory: string, tree: PublicationTree, a: Accepted
 }
 
 export async function verifyPublication(input: { caseId: string; revision: string; directory: string; tree: PublicationTree;
-  permissions: NetBuildersStore; artifacts: PrivateChallengeStore; now: () => number; treeBinding?: 'deferred-commits' }) {
+  permissions: NetBuildersStore; artifacts: PrivateChallengeStore; now: () => number; treeBinding?: 'deferred-commits'; bound?: { digest: string }; policy: unknown }) {
   const { caseId, revision, directory, tree, permissions, artifacts, now, treeBinding } = input;
   const accepted = artifacts.read<AcceptedRepair>(repairKey(caseId, revision), 'accepted');
   requireEvidence(accepted?.schemaVersion === 1 && accepted.state === 'PR_PENDING' && accepted.caseId === caseId &&
@@ -87,7 +87,10 @@ export async function verifyPublication(input: { caseId: string; revision: strin
   const prover = verifyProver(artifacts.read<ProverArtifact>(proverKey(caseId, revision, p.certificateDigest), 'prover'), p);
   requireEvidence(historyProbesMatch(prover, accepted.challenge.publicProbes.filter(probe => probe.lane === 'historical'),
     accepted.challenge.requiredHistory), 'HISTORY_PROBES_UNVERIFIED');
-  await verifyScope(directory, tree, accepted, p, prover);
+  if (input.bound) {
+    try { readPublicationTree(directory, tree, p.baselineSha, p.approvedFile, p.lockedTestPath!, { objectsOnly: treeBinding === 'deferred-commits' }); }
+    catch { throw new EvidenceDenied('GIT_TREE_MISMATCH'); }
+  } else await verifyScope(directory, tree, accepted, p, prover);
   const tested = accepted.engineering.gitTree;
   requireEvidence(tested && tested.base === p.baselineSha && tested.testedTree === tree.testedTree &&
     ((tested.testCommit === tree.testCommit && tested.head === tree.head) ||
@@ -121,8 +124,12 @@ export async function verifyPublication(input: { caseId: string; revision: strin
   const differential = { ...accepted.challenge, store: artifacts, planDigest: plan.planDigest,
     selectionDigest: plan.selectionDigest, original: accepted.files[p.approvedFile]!, candidate, symbol: p.approvedSymbol,
     probes, deadline: now() + 120_000, now };
-  const challenger = await verifyPassingDifferential(differential, accepted.summary);
+  const challenger = input.bound ? passingDifferentialDigest(differential, accepted.summary)
+    : await verifyPassingDifferential(differential, accepted.summary);
   requireEvidence(challenger, 'CHALLENGER_UNVERIFIED');
+  const verifiedProofDigest = sealedDigest([sealedDigest(accepted), sealedDigest(p), sealedDigest(prover),
+    sealedDigest(plan), tree, input.policy, challenger]);
+  requireEvidence(!input.bound || input.bound.digest === verifiedProofDigest, 'PUBLICATION_EVIDENCE_CHANGED');
   function assertCurrent() {
     verifyPermission(permissions, accepted!);
     requireEvidence(same(artifacts.read(repairKey(caseId, revision), 'accepted'), accepted) &&
@@ -132,5 +139,5 @@ export async function verifyPublication(input: { caseId: string; revision: strin
     'PUBLICATION_EVIDENCE_CHANGED');
   }
   assertCurrent();
-  return { accepted, prover, permit: p, challenger, assertCurrent };
+  return { accepted, prover, permit: p, challenger, verifiedProofDigest, assertCurrent };
 }

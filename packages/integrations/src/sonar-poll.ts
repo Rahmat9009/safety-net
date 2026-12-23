@@ -34,23 +34,35 @@ async function read<T>(operation: (remaining: number) => Promise<T>, deadline: n
 
 /** A restart uses the same task and original deadline, not a fresh 15-minute budget. */
 export async function pollSonar(sonar: SonarPort, scanner: ScannerTask, options: {
-  deadline: number; clock?: Clock; once?: boolean;
+  deadline: number; clock?: Clock; once?: boolean; probeOnExpiry?: boolean; shiftDeadline?: number;
 }): Promise<SonarPollResult> {
   const clock = options.clock ?? systemClock;
-  const deadline = Math.min(options.deadline, clock.now() + SONAR_POLL_LIMIT_MS);
+  const deadline = Math.min(options.deadline, clock.now() + SONAR_POLL_LIMIT_MS, options.shiftDeadline ?? Infinity);
+  const probe = options.probeOnExpiry && clock.now() >= options.deadline;
+  const timeout = () => {
+    const remaining = (options.shiftDeadline ?? Infinity) - clock.now();
+    if (remaining <= 0) throw new RemoteError('POLL_TIMEOUT');
+    return Math.min(30_000, Math.max(1, remaining));
+  };
+  const probeRead = async <T>(operation: (ms: number) => Promise<T>) => {
+    const result = await operation(timeout());
+    timeout(); // Do not accept a result arriving after the shift cutoff.
+    return result;
+  };
   let delay = INITIAL_DELAY_MS;
   try {
     for (;;) {
       const budget = { retries: 0 };
-      const task = await read(ms => sonar.readTask(scanner, ms), deadline, clock, budget);
+      const task = probe ? await probeRead(ms => sonar.readTask(scanner, ms)) : await read(ms => sonar.readTask(scanner, ms), deadline, clock, budget);
       if (task.id !== scanner.ceTaskId || task.componentKey !== scanner.projectKey) throw new RemoteError('INVALID_RESPONSE');
       if (task.status === 'FAILED' || task.status === 'CANCELED') return { status: task.status };
       if (task.status === 'SUCCESS') {
         const analysisId = task.analysisId;
         if (!analysisId) return { status: 'MISSING' };
-        const gate = await read(ms => sonar.qualityGate(analysisId, ms), deadline, clock, budget);
+        const gate = probe ? await probeRead(ms => sonar.qualityGate(analysisId, ms)) : await read(ms => sonar.qualityGate(analysisId, ms), deadline, clock, budget);
         return { status: 'COMPUTED', analysisId, gate };
       }
+      if (probe) throw new RemoteError('POLL_TIMEOUT');
       if (options.once) return { status: 'PENDING' };
       await wait(jitter(delay, clock), deadline, clock);
       delay = Math.min(delay * 2, MAX_DELAY_MS);

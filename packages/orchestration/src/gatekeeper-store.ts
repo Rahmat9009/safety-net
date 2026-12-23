@@ -34,7 +34,16 @@ export class GatekeeperStore {
       CREATE TABLE IF NOT EXISTS m5_check_withdrawal (external_id TEXT PRIMARY KEY, case_id TEXT NOT NULL,
         target TEXT NOT NULL, intent_at INTEGER NOT NULL, retry_at INTEGER NOT NULL, resolved_at INTEGER);
       CREATE TABLE IF NOT EXISTS m4_revocations (id TEXT PRIMARY KEY, at INTEGER NOT NULL);
-      COMMIT;`);
+      `);
+    try {
+      const columns = this.db.prepare('PRAGMA table_info(m5_effect)').all();
+      if (!columns.some(column => column['name'] === 'failure_kind')) this.db.exec('ALTER TABLE m5_effect ADD COLUMN failure_kind TEXT');
+      if (!columns.some(column => column['name'] === 'retry_reason')) this.db.exec('ALTER TABLE m5_effect ADD COLUMN retry_reason TEXT');
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   close() { this.db.close(); }
@@ -55,13 +64,19 @@ export class GatekeeperStore {
   }
 
   priorIssuePublication(repo: string, issueKey: string, excludingCase: string) {
-    const records = this.db.prepare(`SELECT version, payload FROM m5_review WHERE case_id <> ?
+    return GatekeeperStore.priorIssuePublication(this.db, repo, issueKey, excludingCase);
+  }
+
+  static priorIssuePublication(db: DatabaseSync, repo: string, issueKey: string, excludingCase: string) {
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='m5_review'").get()) return undefined;
+    const records = db.prepare(`SELECT version, payload FROM m5_review WHERE case_id <> ?
       AND json_extract(payload, '$.candidate.repo') = ? COLLATE NOCASE
       AND json_extract(payload, '$.candidate.issueKey') = ?`).all(excludingCase, repo, issueKey)
-      .map(row => this.decode(row)!.value);
+      .map(row => reviewRecord.parse(JSON.parse(String(row['payload']))));
     if (records.some(record => record.state === 'MERGED_PENDING_MAIN' || record.state === 'CONFIRMED_FIXED')) return 'ISSUE_ALREADY_MERGED';
-    if (records.some(record => record.pr !== undefined)) return 'ISSUE_ALREADY_PUBLISHED';
-    if (records.length) return 'ISSUE_PUBLICATION_RECONCILIATION_REQUIRED';
+    if (records.some(record => record.pr !== undefined && record.state !== 'CLOSED_UNMERGED')) return 'ISSUE_ALREADY_PUBLISHED';
+    if (records.some(record => record.state === 'CLOSED_UNMERGED')) return 'ISSUE_CLOSED_UNMERGED';
+    if (records.some(record => record.invalidatedAt === undefined)) return 'ISSUE_PUBLICATION_RECONCILIATION_REQUIRED';
     return undefined;
   }
 
@@ -108,10 +123,10 @@ export class GatekeeperStore {
     const { candidate, scan, gate } = record;
     if (!scan || !gate) return record;
     const externalId = verificationId(record, scan, gate.analysisId);
-    const effect = this.db.prepare('SELECT remote_id, retry_at FROM m5_effect WHERE id = ?').get(externalId);
+    const effect = this.db.prepare('SELECT remote_id, retry_at, failure_kind FROM m5_effect WHERE id = ?').get(externalId);
     const remoteId = effect?.['remote_id'];
     const checkId = record.verificationCheckId ?? (typeof remoteId === 'string' ? Number(remoteId) : undefined);
-    if (checkId === undefined && effect?.['retry_at'] !== null) return record;
+    if (checkId === undefined && effect?.['retry_at'] !== null && effect?.['failure_kind'] !== 'OUTCOME_UNKNOWN') return record;
     const target: VerificationTarget = { head: candidate.headSha, externalId, ...record.policy.verificationApp, checkId };
     this.db.prepare('INSERT OR IGNORE INTO m5_check_withdrawal VALUES (?, ?, ?, ?, ?, NULL)')
       .run(externalId, candidate.caseId, JSON.stringify(target), now, retryAt);
@@ -207,30 +222,35 @@ export class GatekeeperStore {
       this.assertCurrent(prior);
       const created = this.db.prepare('INSERT OR IGNORE INTO m5_effect (id, kind, digest, intent_at) VALUES (?, ?, ?, ?)')
         .run(id, kind, digest, now).changes === 1;
-      const row = this.db.prepare('SELECT digest, remote_id, retry_at FROM m5_effect WHERE id = ?').get(id);
+      const row = this.db.prepare('SELECT digest, remote_id, retry_at, retry_reason FROM m5_effect WHERE id = ?').get(id);
       if (row?.['digest'] !== digest) throw new GatekeeperConflict();
       const retryAt = row['retry_at'];
       const retry = typeof retryAt === 'number' && retryAt <= now && this.db.prepare(`UPDATE m5_effect
-        SET attempt = attempt + 1, intent_at = ?, retry_at = NULL WHERE id = ? AND remote_id IS NULL AND retry_at <= ?`)
+        SET attempt = attempt + 1, intent_at = ?, retry_at = NULL, failure_kind = NULL, retry_reason = NULL WHERE id = ? AND remote_id IS NULL AND retry_at <= ?`)
         .run(now, id, now).changes === 1;
-      return { created: created || retry, remoteId: typeof row['remote_id'] === 'string' ? row['remote_id'] : undefined,
-        retryAfterMs: typeof retryAt === 'number' && retryAt > now ? retryAt - now : undefined };
+      const remoteId = typeof row['remote_id'] === 'string' ? row['remote_id'] : undefined;
+      const retryReason = row['retry_reason'] === 'TRANSIENT' ? 'TRANSIENT' as const : 'RATE_LIMITED' as const;
+      if (typeof retryAt === 'number' && retryAt > now) return { created: false, remoteId, retryAfterMs: retryAt - now, retryReason };
+      return { created: created || retry, remoteId };
     });
   }
 
   async dispatch<T>(id: string, now: () => number, write: () => Promise<T>): Promise<T> {
     try { return await write(); }
     catch (error) {
-      if (error instanceof RemoteError && error.reason === 'RATE_LIMITED' && error.writeRejected) {
-        this.db.prepare('UPDATE m5_effect SET retry_at = ? WHERE id = ? AND remote_id IS NULL')
-          .run(now() + Math.max(1000, error.retryAfterMs ?? 60_000), id);
+      if (error instanceof RemoteError && (error.reason === 'RATE_LIMITED' || error.reason === 'TRANSIENT')) {
+        const minimum = error.writeRejected ? 1000 : 15_000;
+        const fallback = error.writeRejected ? (error.reason === 'RATE_LIMITED' ? 60_000 : 5000) : 15_000;
+        const retryAt = now() + Math.max(minimum, Math.min(error.retryAfterMs ?? fallback, 1_800_000));
+        this.db.prepare('UPDATE m5_effect SET retry_at = ?, failure_kind = ?, retry_reason = ? WHERE id = ? AND remote_id IS NULL')
+          .run(retryAt, error.writeRejected ? 'WRITE_REJECTED' : 'OUTCOME_UNKNOWN', error.reason, id);
       }
       throw error;
     }
   }
 
   settle(id: string, remoteId: string, reconciled: boolean, now: number) {
-    const result = this.db.prepare(`UPDATE m5_effect SET remote_id = ?, reconciled = ?, resolved_at = ?
+    const result = this.db.prepare(`UPDATE m5_effect SET remote_id = ?, reconciled = ?, resolved_at = ?, retry_at = NULL, failure_kind = NULL, retry_reason = NULL
       WHERE id = ? AND remote_id IS NULL`).run(remoteId, Number(reconciled), now, id);
     if (!result.changes && this.db.prepare('SELECT remote_id FROM m5_effect WHERE id = ?').get(id)?.['remote_id'] !== remoteId) {
       throw new GatekeeperConflict();

@@ -90,13 +90,17 @@ export class NetBuildersStore {
     const row = this.db.prepare('SELECT payload FROM m5_publication_intent WHERE case_id = ?').get(caseId);
     return row && JSON.parse(String(row['payload'])) as T;
   }
-  bindPublication(caseId: string, permissionId: string, value: unknown) {
+  bindPublication(caseId: string, permissionId: string, value: unknown, legacy?: unknown) {
     const payload = JSON.stringify(value);
     // The permission association and the immutable input are reserved together, before any remote intent.
     this.db.prepare(`INSERT OR IGNORE INTO m5_publication_intent
       SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM m4_revocations WHERE id = ?)
       AND EXISTS (SELECT 1 FROM m3_source_permissions WHERE id = ? AND consumed IS NOT NULL)`)
       .run(caseId, permissionId, payload, permissionId, permissionId);
+    if (legacy !== undefined) this.db.prepare(`UPDATE m5_publication_intent SET payload = ?
+      WHERE case_id = ? AND permission_id = ? AND payload = ?
+      AND NOT EXISTS (SELECT 1 FROM m4_revocations WHERE id = ?)`)
+      .run(payload, caseId, permissionId, JSON.stringify(legacy), permissionId);
     const row = this.db.prepare('SELECT permission_id, payload FROM m5_publication_intent WHERE case_id = ?').get(caseId);
     return row?.['permission_id'] === permissionId && row['payload'] === payload;
   }

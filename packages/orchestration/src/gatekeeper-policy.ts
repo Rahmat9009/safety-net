@@ -8,7 +8,7 @@ export class GatekeeperStop extends Error {
 
 export function matchingPull(pr: PullSummary, record: ReviewRecord) {
   const { candidate } = record;
-  return pr.head.ref === record.branch && isCasePull(pr, candidate.repo, candidate.caseId);
+  return isCasePull(pr, candidate.repo, candidate.caseId, record.branch);
 }
 
 export function validateRun(run: CiRun, record: ReviewRecord) {

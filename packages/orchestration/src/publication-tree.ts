@@ -6,7 +6,7 @@ import { repoPath } from './scout.js';
 export type { PublicationTree } from '@safety-net/integrations';
 
 /** Read only from a controller-owned checkout. Never execute hooks or resolve a worker-controlled ref. */
-export function readPublicationTree(directory: string, tree: PublicationTree, base: string, sourcePath: string, testPath: string) {
+export function readPublicationTree(directory: string, tree: PublicationTree, base: string, sourcePath: string, testPath: string, options: { objectsOnly?: boolean } = {}) {
   const deny = (): never => { throw new Error('GIT_TREE_MISMATCH'); };
   const git = (...args: string[]) => execFileSync('/usr/bin/git', ['-c', 'core.fsmonitor=false', '--no-replace-objects', ...args], {
     cwd: directory, encoding: 'buffer', timeout: 15_000, maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
@@ -16,8 +16,9 @@ export function readPublicationTree(directory: string, tree: PublicationTree, ba
   const { testCommit, head } = tree;
   if (!isAbsolute(directory)) deny();
   assertTwoStageCommitTree(directory, tree, base, sourcePath, testPath);
-  if (text('rev-parse', 'HEAD').trim() !== head ||
-    text('status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none', '--no-renames') !== '') deny();
+  // Deferred commits live as objects in the baseline checkout; its worktree is not the publication candidate.
+  if (!options.objectsOnly && (text('rev-parse', 'HEAD').trim() !== head ||
+    text('status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none', '--no-renames') !== '')) deny();
   return (commit: string, path: string) => {
     if (![base, testCommit, head].includes(commit) || !repoPath(path)) deny();
     return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(git('cat-file', 'blob', `${commit}:${path}`));

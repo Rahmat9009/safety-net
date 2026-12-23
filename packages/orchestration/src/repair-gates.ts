@@ -1,6 +1,6 @@
 import ts from 'typescript';
 import { sourceDigest } from '../../challenger/src/index.js';
-import { exportedFunction, referencedPrivateInitializer, referencedPrivateInitializers, revisedExportedRegex } from '../../workers/src/source-bindings.js';
+import { containsSpan, exportedFunction, referencedPrivateInitializer, referencedPrivateInitializers, revisedExportedRegex } from '../../workers/src/source-bindings.js';
 import type { SuiteRun } from '../../mutation/src/prover.js';
 import type { PublicationTree } from './publication-tree.js';
 
@@ -94,6 +94,40 @@ function regexMatches(file: ts.SourceFile, symbol: string, fault: Extract<FaultM
 type RegexScope = { original: string; span: { start: number; end: number }; decisionId?: string; helperModule?: boolean };
 type RegexFault = Extract<FaultMapping, { kind: 'regex-literal' }>;
 
+function staticPropertyName(name: ts.PropertyName) {
+  return ts.isIdentifier(name) || ts.isStringLiteral(name) ? name.text : undefined;
+}
+
+function scopedObjectRegex(initializer: ts.ObjectLiteralExpression, original: ts.SourceFile,
+  file: ts.SourceFile, body: ts.Block, fault: RegexFault, scope: RegexScope) {
+  const declaration = initializer.parent;
+  if (!ts.isVariableDeclaration(declaration) || !ts.isIdentifier(declaration.name)) return;
+  const declName = declaration.name.text;
+  const { start, end } = scope.span;
+  const scoped = initializer.properties.filter((prop): prop is ts.PropertyAssignment =>
+    ts.isPropertyAssignment(prop) && containsSpan(prop, start, end));
+  const [prop] = scoped;
+  if (scoped.length !== 1 || !prop) return;
+  const propKey = staticPropertyName(prop.name);
+  if (propKey === undefined || (scope.decisionId !== declName && scope.decisionId !== `${declName}.${propKey}`)) return;
+
+  const uniqueProperty = (object: ts.ObjectLiteralExpression) => {
+    if (object.properties.some(member => ts.isSpreadAssignment(member) || ts.isComputedPropertyName(member.name))) return;
+    const matches = object.properties.filter(member => member.name && staticPropertyName(member.name) === propKey);
+    const [match] = matches;
+    return matches.length === 1 && match && ts.isPropertyAssignment(match) ? match : undefined;
+  };
+  if (uniqueProperty(initializer) !== prop || !ts.isRegularExpressionLiteral(prop.initializer) ||
+      prop.initializer.getText(original) !== fault.originalRegex) return;
+
+  const matches = [...referencedPrivateInitializers(file, body)].filter(node => ts.isVariableDeclaration(node.parent) &&
+    ts.isIdentifier(node.parent.name) && node.parent.name.text === declName);
+  const [candidate] = matches;
+  if (matches.length !== 1 || !candidate || !ts.isObjectLiteralExpression(candidate)) return;
+  const candidateProp = uniqueProperty(candidate);
+  return candidateProp && ts.isRegularExpressionLiteral(candidateProp.initializer) ? candidateProp.initializer : undefined;
+}
+
 function scopedRegex(file: ts.SourceFile, symbol: string, fault: RegexFault, scope: RegexScope) {
   const original = ts.createSourceFile('original.ts', scope.original, ts.ScriptTarget.Latest, true);
   if (!scope.decisionId) return;
@@ -105,6 +139,9 @@ function scopedRegex(file: ts.SourceFile, symbol: string, fault: RegexFault, sco
   const candidate = exportedFunction(file, symbol);
   if (!entry || !candidate) return;
   const initializer = referencedPrivateInitializer(original, entry.body, scope.span.start, scope.span.end);
+  if (initializer && ts.isObjectLiteralExpression(initializer)) {
+    return scopedObjectRegex(initializer, original, file, candidate.body, fault, scope);
+  }
   const named = (node: ts.Expression) => ts.isVariableDeclaration(node.parent) &&
     ts.isIdentifier(node.parent.name) && node.parent.name.text === scope.decisionId;
   if (!initializer || !named(initializer) || !ts.isRegularExpressionLiteral(initializer) ||
@@ -112,6 +149,29 @@ function scopedRegex(file: ts.SourceFile, symbol: string, fault: RegexFault, sco
   const matches = [...referencedPrivateInitializers(file, candidate.body)].filter(named);
   const [node] = matches;
   return matches.length === 1 && node && ts.isRegularExpressionLiteral(node) ? node : undefined;
+}
+
+function hasTopLevelAlternation(pattern: string, unicodeSets: boolean) {
+  let classes = 0;
+  let depth = 0;
+  for (let i = 0; i < pattern.length; i++) {
+    const char = pattern[i];
+    if (char === '\\') i++;
+    else if (char === '[' && (classes === 0 || unicodeSets)) classes++;
+    else if (classes > 0) {
+      if (char === ']') classes--;
+    } else if (char === '(') depth++;
+    else if (char === ')') depth--;
+    else if (char === '|' && depth === 0) return true;
+  }
+  return false;
+}
+
+function endsWithUnescapedDollar(pattern: string) {
+  if (!pattern.endsWith('$')) return false;
+  let i = pattern.length - 2;
+  while (i >= 0 && pattern[i] === '\\') i--;
+  return (pattern.length - 2 - i) % 2 === 0;
 }
 
 function rebaseRegex(candidate: string, { originalRegex, replacementRegex }: RegexFault) {
@@ -135,6 +195,19 @@ function rebaseRegex(candidate: string, { originalRegex, replacementRegex }: Reg
       repaired === `(?:${original.slice(0, -2)})|Z`) {
     const mutated = `/(?:${replacement.slice(0, -2)})|Z/${flags}`;
     return isRegexLiteral(mutated) ? mutated : undefined;
+  }
+  if (repairedFlags === flags) {
+    const dropsEnd = endsWithUnescapedDollar(original) && replacement === original.slice(0, -1);
+    const dropsStart = original.startsWith('^') && replacement === original.slice(1);
+    if ((dropsEnd || dropsStart) && !hasTopLevelAlternation(original, flags.includes('v')) &&
+        !hasTopLevelAlternation(repaired, flags.includes('v'))) {
+      const pattern = dropsEnd && endsWithUnescapedDollar(repaired) ? repaired.slice(0, -1) :
+        dropsStart && repaired.startsWith('^') ? repaired.slice(1) : undefined;
+      if (pattern !== undefined) {
+        const mutated = `/${pattern}/${repairedFlags}`;
+        return mutated !== candidate && isRegexLiteral(mutated) ? mutated : undefined;
+      }
+    }
   }
   let start = 0;
   while (start < original.length && original[start] === replacement[start]) start++;

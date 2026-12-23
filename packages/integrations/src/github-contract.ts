@@ -31,6 +31,16 @@ export function branchForCase(caseId: string) {
 export function caseMarker(caseId: string) {
   return `<!-- safety-net:case:${hashIdentity([caseKey.parse(caseId)])} -->`;
 }
+export function issueMarker(repo: string, issueKey: string) {
+  return `<!-- safety-net:issue:${hashIdentity([repository.parse(repo), caseKey.parse(issueKey)])} -->`;
+}
+export function branchForPublication(repo: string, issueKey: string) {
+  return `safety-net/${hashIdentity(['issue', repository.parse(repo), caseKey.parse(issueKey)]).slice(0, 16)}`;
+}
+export function hasIssueMarker(pr: PullSummary, repo: string, issueKey: string) {
+  const marker = issueMarker(repo, issueKey);
+  return pr.body?.split('\n').some(line => line.trim() === marker) ?? false;
+}
 export function reviewEvidence(head: string, raw: ReviewBody) {
   const body = reviewBody.parse(raw);
   const sections = [['Public assertion', body.assertion], ['Diff A — tests', body.testDiff], ['Diff B — repair', body.repairDiff],
@@ -39,8 +49,9 @@ export function reviewEvidence(head: string, raw: ReviewBody) {
   return [evidenceStart, `Verified head: \`${gitSha.parse(head)}\``, ...sections.map(([title, text]) => `## ${title}\n\n${text}`), evidenceEnd].join('\n\n');
 }
 
-export function renderReview(caseId: string, head: string, raw: ReviewBody) {
-  return `${caseMarker(caseId)}\n\n${reviewEvidence(head, raw)}`;
+export function renderReview(caseId: string, head: string, raw: ReviewBody, publication?: { repo: string; issueKey: string }) {
+  const issue = publication ? `\n${issueMarker(publication.repo, publication.issueKey)}` : '';
+  return `${caseMarker(caseId)}${issue}\n\n${reviewEvidence(head, raw)}`;
 }
 
 function evidenceRange(body: string) {
@@ -63,13 +74,13 @@ export function replaceReviewEvidence(body: string, evidence: string) {
   return range ? body.slice(0, range.start) + evidence + body.slice(range.end) : `${body}\n\n${evidence}`;
 }
 
-export function isCasePull(pr: PullSummary, repo: string, caseId: string) {
+export function isCasePull(pr: PullSummary, repo: string, caseId: string, branch = branchForCase(caseId)) {
   const marker = caseMarker(caseId);
-  return pr.head.ref === branchForCase(caseId) && pr.head.repo?.full_name.toLowerCase() === repo && pr.base.ref === 'main' &&
+  return pr.head.ref === branch && pr.head.repo?.full_name.toLowerCase() === repo && pr.base.ref === 'main' &&
     pr.base.repo?.full_name.toLowerCase() === repo && pr.body?.split('\n').filter(line => line.trim() === marker).length === 1;
 }
 
-export type PullEvidenceUpdate = { number: number; caseId: string; baseSha: string; headSha: string; review: ReviewBody };
+export type PullEvidenceUpdate = { number: number; caseId: string; branch?: string; baseSha: string; headSha: string; review: ReviewBody };
 export type VerificationTarget = { head: string; externalId: string; appId: number; slug: string; checkId?: number | undefined };
 
 export function isVerificationCheck(check: CheckRun, target: VerificationTarget) {
@@ -114,7 +125,8 @@ export interface GitHubPort {
   commitTree(sha: string): Promise<string>;
   workflowUnchanged(path: string, base: string, head: string): Promise<boolean>;
   listCasePulls(branch: string): Promise<PullSummary[]>;
-  createPullRequest(input: { caseId: string; branch: string; baseSha: string; headSha: string; title: string; review: ReviewBody }): Promise<PullRequest>;
+  listRepoPulls?(): Promise<PullSummary[]>;
+  createPullRequest(input: { caseId: string; issueKey?: string; branch: string; baseSha: string; headSha: string; title: string; review: ReviewBody }): Promise<PullRequest>;
   readPullRequest(number: number): Promise<PullRequest>;
   updatePullEvidence(input: PullEvidenceUpdate): Promise<PullRequest>;
   latestCi(workflowId: number, head: string, branch: string): Promise<CiRun | undefined>;
