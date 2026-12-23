@@ -1,15 +1,16 @@
 import { execFile } from 'node:child_process';
 import { resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { digestText, PublicationController, resolveModelBudgetLimits } from '@safety-net/orchestration';
+import { digestText, GatekeeperStore, NetBuildersStore, PublicationController, resolveModelBudgetLimits } from '@safety-net/orchestration';
 import { redactPublicValue, ShiftBundleError, type ShiftMode } from '@safety-net/reports';
 import { CatalogError, createBundleCatalog, startReadOnlyServer, type SealedShift } from '@safety-net/server';
 import { argumentsFor, CliError, help, loadSettings, publicId, type Arguments, type ExitCode, type Settings } from './options.js';
 import { diagnose } from './doctor.js';
 import { runDrill } from './drill.js';
-import { describeRun, executeShift, publishSnapshot } from './run.js';
+import { DATE_FNS_REPO } from './live-date-fns-publication.js';
+import { describeRun, executeShift, planExclusions, publishSnapshot } from './run.js';
 import { findRun, openState, statePath, withOwner } from './state.js';
-import { fixtureTarget, inventory, type LivePorts } from './target.js';
+import { compareIssues, fixtureTarget, inventory, type LivePorts } from './target.js';
 
 export type { LivePorts, PreparedTarget } from './target.js';
 const exec = promisify(execFile);
@@ -65,7 +66,8 @@ async function reconcile(settings: Settings, caseId: string, live: LivePorts | u
   const mergeRevision = entry.mergeRevision;
   const prUrl = entry.review?.prUrl;
   const openReview = (entry.outcome === 'PR_PENDING' || entry.outcome === 'READY_FOR_REVIEW') && prUrl;
-  if (!openReview && (entry.outcome !== 'MERGED_PENDING_MAIN' || !mergeRevision)) throw new CliError(5, 'MERGE_RECEIPT_REQUIRED');
+  const carryover = entry.outcome === 'CARRYOVER' || (entry.outcome === 'PR_PENDING' && !prUrl);
+  if (!carryover && !openReview && (entry.outcome !== 'MERGED_PENDING_MAIN' || !mergeRevision)) throw new CliError(5, 'MERGE_RECEIPT_REQUIRED');
   if (!live?.publication) throw new CliError(3, 'AUTHORIZED_LIVE_ADAPTER_REQUIRED');
   const found = await findRun(settings.stateDir, entry.shiftId, 'live');
   if (!found?.row.bundle_json) throw new CliError(5, 'SHIFT_NOT_SEALED');
@@ -74,21 +76,32 @@ async function reconcile(settings: Settings, caseId: string, live: LivePorts | u
   const state = await openState(settings.stateDir, 'live');
   try {
     return await withOwner(state, entry.shiftId, async () => {
-      const result = await controller.resume(caseId);
-      if (result.state !== 'CONFIRMED_FIXED') return { state: result.state, reason: result.reason };
+      if (carryover) {
+        const permissions = new NetBuildersStore(dbPath);
+        const gatekeeper = new GatekeeperStore(dbPath);
+        try {
+          const current = gatekeeper.current(caseId)?.value;
+          if (permissions.publication(caseId) === undefined && (!current || current.invalidatedAt !== undefined)) {
+            throw new CliError(5, 'MERGE_RECEIPT_REQUIRED');
+          }
+        } finally { gatekeeper.close(); permissions.close(); }
+      }
+      const result = await controller.resume(caseId, carryover ? { allowPostCutoffReconciliation: true } : undefined);
+      if (result.state !== 'CONFIRMED_FIXED') return { state: result.state, reason: result.reason,
+        ...(carryover ? { disposition: result.disposition, pr: result.pr, prUrl: result.prUrl } : {}) };
       const receipt = result.reviewReceipt;
       if (!receipt?.mergeSha || (mergeRevision && receipt.mergeSha !== mergeRevision) || (prUrl && receipt.prUrl !== prUrl) ||
           receipt.confirmedIssueStatus !== 'FIXED' || !receipt.mainAnalysisId || !receipt.approval) {
         throw new CliError(5, 'MAIN_CONFIRMATION_EVIDENCE_REQUIRED');
       }
-      // An immutable bundle sealed at PR_PENDING cannot accept a merge-bound addendum.
-      if (!mergeRevision) return { state: result.state, mergeRevision: receipt.mergeSha, mainAnalysisId: receipt.mainAnalysisId };
-      const confirmationId = `main-${digestText(JSON.stringify([entry.shiftId, caseId, entry.mergeRevision, receipt.mainAnalysisId]))}`;
+      if (carryover) return { state: result.state, mergeRevision: receipt.mergeSha, mainAnalysisId: receipt.mainAnalysisId };
+      const confirmationId = `main-${digestText(JSON.stringify([entry.shiftId, caseId, receipt.mergeSha, receipt.mainAnalysisId]))}`;
       const now = Date.now();
       state.db.prepare('INSERT OR IGNORE INTO cli_confirmations VALUES (?, ?)').run(confirmationId, now);
       const observed = Number(state.db.prepare('SELECT observed_ms FROM cli_confirmations WHERE confirmation_id=?').get(confirmationId)?.['observed_ms']);
       await publishSnapshot({ stateDir: settings.stateDir, mode: 'live' }, entry.shiftId, found.row.bundle_json!, [{ confirmationId, caseId,
-        mode: 'live', shiftId: entry.shiftId, confirmedAtUtc: new Date(observed).toISOString(), mergeRevision,
+        mode: 'live', shiftId: entry.shiftId, confirmedAtUtc: new Date(observed).toISOString(), mergeRevision: receipt.mergeSha,
+        ...(prUrl ? { prUrl } : {}), mainAnalysisId: receipt.mainAnalysisId,
         summary: `Gatekeeper confirmed the exact merge on main analysis ${receipt.mainAnalysisId}.` }]);
       return { state: result.state, confirmationId };
     });
@@ -119,11 +132,18 @@ async function commandResult(args: Arguments, settings: Settings, cwd: string, i
     case 'plan': {
       const result = await inventory(settings, cwd, io.live);
       const { totalLocalCeiling } = resolveModelBudgetLimits(settings.budget);
+      const candidates = new Map<string, string | undefined>([...settings.issueKeys, ...settings.excludeIssueKeys].map(key => [key, undefined]));
+      for (const item of result.candidates) candidates.set(item.issueKey, item.symbol);
+      const history = settings.mode === 'live' ? await planExclusions(settings, DATE_FNS_REPO, candidates) : [];
+      const excluded = new Set(history.map(entry => entry.issue));
+      const exclusions = new Map(result.exclusions.map(entry => [entry.issueKey, entry]));
+      for (const { issue, reason } of history) exclusions.set(issue, { issueKey: issue, reason });
       const plan = { schemaVersion: 1, target: result.target, revision: result.revision, mode: settings.mode,
         durationMinutes: settings.durationMinutes, maxCases: settings.maxCases, localRequestCeiling: totalLocalCeiling,
         mappedFindings: result.candidates.length,
-        ...(settings.mode === 'live' ? { plannedIssueKeys: result.candidates.slice(0, settings.maxCases).map(item => item.issueKey) } : {}),
-        exclusions: result.exclusions, capacity: 'not measured', reserveWorkload: 'not qualified' };
+        ...(settings.mode === 'live' ? { plannedIssueKeys: result.candidates.filter(item => !excluded.has(item.issueKey))
+          .slice(0, settings.maxCases).map(item => item.issueKey) } : {}),
+        exclusions: [...exclusions.values()].sort((a, b) => compareIssues(a.issueKey, b.issueKey)), capacity: 'not measured', reserveWorkload: 'not qualified' };
       return { ...plan, planId: await recordInput(settings, 'plan', plan) };
     }
     case 'run': {

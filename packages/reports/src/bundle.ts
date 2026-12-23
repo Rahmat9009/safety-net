@@ -2,7 +2,7 @@ import { link, lstat, mkdir, mkdtemp, open, rename, rm } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path';
 import { bundleIo, checksumsFor, hasCode, inventoryName, listFiles, readEvidence, sha256 } from './files.js';
 import { renderHtml } from './html.js';
-import { assertIdentity, assertPublic, caseSchema, confirmationSchema, eventSchema, eventsText, jsonLine, makeManifest, makeSummary,
+import { assertFollowup, assertPublic, caseSchema, confirmationSchema, eventSchema, eventsText, jsonLine, makeManifest, makeSummary,
   orderedCases, parseWith, projectEvents, shiftSchema, ShiftBundleError, type CaseEvidence, type LateConfirmation, type PublicCase,
   type ShiftEvidence, type ShiftEvent } from './model.js';
 import { casePath, renderMarkdown } from './report.js';
@@ -62,11 +62,9 @@ function prepareAddenda(directory: string, shift: ShiftEvidence, cases: readonly
   const seen = new Set<string>();
   return confirmations.map(raw => {
     const confirmation = parseWith(confirmationSchema, raw, 'INVALID_FOLLOWUP');
-    assertIdentity(shift, confirmation);
-    const entry = byId.get(confirmation.caseId);
+    assertFollowup(shift, byId.get(confirmation.caseId), confirmation);
     const foldedId = confirmation.confirmationId.toLowerCase();
-    if (seen.has(foldedId) || entry?.outcome !== 'MERGED_PENDING_MAIN' || entry.mergeRevision !== confirmation.mergeRevision ||
-        Date.parse(confirmation.confirmedAtUtc) <= Date.parse(shift.endedAtUtc)) throw new ShiftBundleError('INVALID_FOLLOWUP');
+    if (seen.has(foldedId)) throw new ShiftBundleError('INVALID_FOLLOWUP');
     seen.add(foldedId);
     const content = jsonLine({ ...confirmation, schemaVersion: 1, outcome: 'CONFIRMED_FIXED', shiftInventorySha256: seal });
     assertPublic(content);
@@ -104,22 +102,33 @@ export async function writeShiftBundle({ outputDir, shift: rawShift, cases: rawC
       return { ...outcome, history, challenge };
     }));
     const events = projectEvents(shift, cases, rawEvents.map(event => parseWith(eventSchema, event, 'INVALID_EVENT')));
-    const summary = makeSummary(shift, cases);
-    const manifest = makeManifest(shift, summary);
-    const files = new Map<string, string>([['manifest.json', jsonLine(manifest)], ['summary.json', jsonLine(summary)],
-      ['events.jsonl', eventsText(events)], ['report.md', renderMarkdown(manifest, summary, cases)],
-      ['report.html', renderHtml(manifest, summary, cases)]]);
-    for (const { history, challenge, ...outcome } of cases) {
-      files.set(casePath(outcome.caseId, 'outcome'), jsonLine(outcome));
-      files.set(casePath(outcome.caseId, 'history'), jsonLine(history));
-      files.set(casePath(outcome.caseId, 'challenge'), jsonLine(challenge));
+    function render(legacy: boolean) {
+      const summary = makeSummary(shift, cases, legacy);
+      const manifest = makeManifest(shift, summary);
+      const files = new Map<string, string>([['manifest.json', jsonLine(manifest)], ['summary.json', jsonLine(summary)],
+        ['events.jsonl', eventsText(events)], ['report.md', renderMarkdown(manifest, summary, cases)],
+        ['report.html', renderHtml(manifest, summary, cases)]]);
+      for (const { history, challenge, ...outcome } of cases) {
+        files.set(casePath(outcome.caseId, 'outcome'), jsonLine(outcome));
+        files.set(casePath(outcome.caseId, 'history'), jsonLine(history));
+        files.set(casePath(outcome.caseId, 'challenge'), jsonLine(challenge));
+      }
+      for (const content of files.values()) assertPublic(content);
+      const inventory = checksumsFor(files);
+      assertPublic(inventory);
+      files.set(inventoryName, inventory);
+      return { manifest, summary, files, addenda: prepareAddenda(directory, shift, cases, sha256(inventory), lateConfirmations) };
     }
-    for (const content of files.values()) assertPublic(content);
-    const inventory = checksumsFor(files);
-    assertPublic(inventory);
-    files.set(inventoryName, inventory);
-    const addenda = prepareAddenda(directory, shift, cases, sha256(inventory), lateConfirmations);
-    await publish(directory, files);
+    let rendered = render(false);
+    try { await publish(directory, rendered.files); }
+    catch (error) {
+      if (!(error instanceof ShiftBundleError) || error.code !== 'SEALED_CONFLICT') throw error;
+      const legacy = render(true);
+      // Only accept a byte-for-byte earlier seal. Never publish a new legacy bundle.
+      if (!(await existing(directory, legacy.files))) throw error;
+      rendered = legacy;
+    }
+    const { manifest, summary, addenda } = rendered;
     const followupPaths: string[] = [];
     for (const { name, content } of addenda) followupPaths.push(await appendAddendum(join(dirname(directory), 'followups'), name, content));
     return { manifest, summary, followupPaths };

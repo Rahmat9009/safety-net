@@ -56,19 +56,30 @@ export function createDateFnsRemotes(env: NodeJS.ProcessEnv, transport: typeof f
     });
     return { directory: source.repoDir, id, installationId, privateKey, policy };
   }
+  function githubFor({ directory, id, installationId, privateKey }: ReturnType<typeof configuration>) {
+    const token = githubAppToken({ ...destination, appId: id, installationId, fetch: transport, privateKey: async () => {
+      try { return await privateKey(); }
+      catch { throw new RemoteError('AUTHENTICATION'); }
+    } });
+    return new GitHubClient({ ...destination, token, fetch: transport, push: async (repo, update) => {
+      const installationToken = await token().catch((error: unknown) => {
+        if (error instanceof RemoteError && (error.reason === 'TRANSIENT' || error.reason === 'RATE_LIMITED')) {
+          throw new RemoteError(error.reason, error.retryAfterMs, true);
+        }
+        throw error;
+      });
+      const push = createGitBranchPublisher({ ...destination, directory, token: installationToken });
+      await push(repo, update);
+    } });
+  }
   return {
     sonar,
+    github: (settings: Settings) => githubFor(configuration(settings)),
     async checkPublication(settings: Settings) { await configuration(settings).privateKey(); },
     publication({ settings, dbPath }: { settings: Settings; dbPath: string; caseId?: string }): PublicationControllerOptions {
-      const { directory, id, installationId, privateKey, policy } = configuration(settings);
-      const token = githubAppToken({ ...destination, appId: id, installationId, fetch: transport, privateKey: async () => {
-        try { return await privateKey(); }
-        catch { throw new RemoteError('AUTHENTICATION'); }
-      } });
-      const github = new GitHubClient({ ...destination, token, fetch: transport, push: async (repo, update) => {
-        const push = createGitBranchPublisher({ ...destination, directory, token: await token() });
-        await push(repo, update);
-      } });
+      const config = configuration(settings);
+      const { directory, policy } = config;
+      const github = githubFor(config);
       // Gatekeeper binds the approved Actions attempt to its scanner artifact and calls pollSonar on this client.
       return { dbPath, directory, github, sonar: sonar(), policy };
     },

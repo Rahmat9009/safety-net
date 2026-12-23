@@ -1,8 +1,8 @@
-import { resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 import { z } from 'zod';
 import { bundleIo, decodeEvidence, inventoryName, isEvidencePath, listFiles, readEvidence, requiredFiles, sha256 } from './files.js';
 import { renderHtml } from './html.js';
-import { assertPublic, challengeSchema, eventsText, historySchema, jsonLine, makeManifest, makeSummary, orderedCases,
+import { assertFollowup, assertPublic, challengeSchema, confirmationSchema, eventsText, historySchema, jsonLine, makeManifest, makeSummary, orderedCases,
   outcomeSchema, parseWith, projectEvents, publicEventSchema, shiftSchema, ShiftBundleError, type PublicCase } from './model.js';
 import { casePath, renderMarkdown } from './report.js';
 
@@ -59,7 +59,9 @@ function verifyArtifacts(files: ReadonlyMap<string, string>) {
   const shift = parseWith(shiftSchema, shiftRecord, 'INVALID_ARTIFACT');
   if (schemaVersion !== 1 || isolatedMode !== true) throw new ShiftBundleError('INVALID_ARTIFACT');
   const cases = orderedCases(shift, readCases(files, get));
-  const summary = makeSummary(shift, cases);
+  // Earlier schema-v1 seals did not emit the PR-pending count or the shared case details.
+  const legacy = typeof counts === 'object' && counts !== null && !Object.hasOwn(counts, 'prPending');
+  const summary = makeSummary(shift, cases, legacy);
   const manifest = makeManifest(shift, summary);
   if (counts === undefined || manifestText !== jsonLine(manifest) || get('summary.json') !== jsonLine(summary)) {
     throw new ShiftBundleError('TOTALS_MISMATCH');
@@ -101,7 +103,7 @@ export async function readVerifiedShiftBundle(bundleDir: string) {
       assertPublic(content);
       files.set(path, content);
     }
-    return { ...verifyArtifacts(files), artifacts: [...inventory].map(([path, digest]) => ({ path, digest, content: files.get(path)! })) };
+    return { ...verifyArtifacts(files), inventorySha256: sha256(inventoryText), artifacts: [...inventory].map(([path, digest]) => ({ path, digest, content: files.get(path)! })) };
   });
 }
 
@@ -109,4 +111,18 @@ export async function readVerifiedShiftBundle(bundleDir: string) {
 export async function verifyShiftBundle(bundleDir: string) {
   const { manifest, summary, fileCount } = await readVerifiedShiftBundle(bundleDir);
   return { manifest, summary, fileCount };
+}
+
+export async function verifyFollowupAddendum(bundleDir: string, followupPath: string) {
+  return bundleIo(async () => {
+    const { manifest, cases, inventorySha256 } = await readVerifiedShiftBundle(bundleDir);
+    const path = resolve(followupPath);
+    const content = decodeEvidence(await readEvidence(dirname(path), basename(path), true));
+    assertPublic(content);
+    const schema = confirmationSchema.extend({ schemaVersion: z.literal(1), outcome: z.literal('CONFIRMED_FIXED'),
+      shiftInventorySha256: z.literal(inventorySha256) });
+    const addendum = parseWith(schema, readJson(content), 'INVALID_FOLLOWUP');
+    assertFollowup(manifest, cases.find(entry => entry.caseId === addendum.caseId), addendum);
+    return addendum;
+  });
 }

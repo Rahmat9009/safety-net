@@ -1,5 +1,5 @@
 import type { Manifest, PublicCase, Summary } from './model.js';
-import { casePath, regressionNotes, reportOverview } from './report.js';
+import { caseDetails, casePath, regressionNotes, reportOverview } from './report.js';
 
 const entities: Readonly<Record<string, string>> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
@@ -32,9 +32,9 @@ ul{padding-inline-start:1.4rem;margin-block:0.4rem}footer{border-top:1px solid #
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto;transition:none;animation:none}}
 `;
 
-function card(entry: PublicCase): string {
+function card(entry: PublicCase, legacy: boolean): string {
   return `<article><h3><code>${escapeHtml(entry.caseId)}</code></h3>${badge(entry.outcome)}
-<p>${escapeHtml(entry.reason)}</p><ul>${regressionNotes(entry).map(note => `<li>${escapeHtml(note)}</li>`).join('')}</ul>
+<p>${escapeHtml(entry.reason)}</p><ul>${[...legacy ? [] : caseDetails(entry), ...regressionNotes(entry)].map(note => `<li>${escapeHtml(note)}</li>`).join('')}</ul>
 <div><a href="${escapeHtml(casePath(entry.caseId, 'outcome'))}">Outcome</a>
 <a href="${escapeHtml(casePath(entry.caseId, 'history'))}">History</a>
 <a href="${escapeHtml(casePath(entry.caseId, 'challenge'))}">Challenge</a></div></article>`;
@@ -52,7 +52,7 @@ export function renderHtml(manifest: Manifest, summary: Summary, cases: readonly
 <nav aria-label="Report evidence"><a href="#cases">Case outcomes</a><a href="events.jsonl">Evidence log</a>
 <a href="manifest.json">Shift manifest</a><a href="checksums.sha256">Checksums</a></nav></header>
 <main>${section('Review first', overview.review)}${section('Shift and mode isolation', overview.shift)}
-<section id="cases" class="wide"><h2>Case outcomes</h2>${cases.length ? cases.map(card).join('\n') : '<p>No case evidence was recorded.</p>'}</section>
+<section id="cases" class="wide"><h2>Case outcomes</h2>${cases.length ? cases.map(entry => card(entry, summary.counts.prPending === undefined)).join('\n') : '<p>No case evidence was recorded.</p>'}</section>
 ${section('Held and carryover', overview.withheld)}${section('Regression checks', overview.regression)}
 ${section('Post-merge status', overview.postMerge)}${section('Overnight usage', overview.budget)}</main>
 <footer>Static offline report · Links stay inside this bundle.</footer></body></html>

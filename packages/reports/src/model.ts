@@ -22,12 +22,14 @@ const count = z.int().nonnegative();
 const measuredCount = count.nullable();
 const identity = z.strictObject({ shiftId: id, mode: z.enum(['local', 'drill', 'live']) });
 const budget = z.strictObject({ totalLocalRequests: measuredCount, verifiedFreeRequests: measuredCount,
-  paidSpendUsdCents: measuredCount, failedRequests: measuredCount.optional(),
+  paidSpendUsdCents: measuredCount, failedRequests: measuredCount.optional(), uncertainRequests: measuredCount.optional(),
+  failedMetadataRequests: count.optional(), tokens: z.strictObject({ input: measuredCount, output: measuredCount,
+    reasoning: measuredCount, total: measuredCount }).optional(),
   requestsByRole: z.record(AgentRoleSchema, count).optional(), tirionSessions: count.optional(),
   tirionRequests: count.optional(), tirionMetadataRequests: count.optional() })
   .refine(value => value.requestsByRole === undefined || value.totalLocalRequests ===
     Object.values(value.requestsByRole).reduce((sum, requests) => sum + requests, 0));
-export const shiftSchema = identity.extend({ targetRepo: display, targetRevision: display, startedAtUtc: utc, endedAtUtc: utc, budget })
+export const shiftSchema = identity.extend({ targetRepo: display, targetRevision: display, platformRevision: display.optional(), startedAtUtc: utc, endedAtUtc: utc, budget })
   .refine(shift => Date.parse(shift.startedAtUtc) <= Date.parse(shift.endedAtUtc))
   .refine(shift => shift.mode !== 'local' || (shift.budget.paidSpendUsdCents === 0 && shift.budget.verifiedFreeRequests === 0));
 
@@ -38,7 +40,9 @@ const review = z.strictObject({ missedBehavior: display.optional(), newTest: dis
   prUrl: display.optional(), issueUrl: display.optional(), replayUrl: display.optional(), sonarUrl: display.optional(),
   testCommit: display.optional(), repairCommit: display.optional() });
 export const outcomeSchema = identity.extend({ caseId: id, outcome: z.enum([...CASE_STATES, 'CARRYOVER']), reason: display,
-  eligible: z.boolean(), investigated: z.boolean(), issue: display.optional(), symbol: display.optional(),
+  eligible: z.boolean(), investigated: z.boolean(), issue: display.optional(), symbol: display.optional(), rule: display.optional(), filePath: display.optional(),
+  proofSummary: z.strictObject({ baselineRuns: count, additiveRuns: count, strengthenedRuns: count,
+    removalRestoredSurvivor: z.boolean() }).optional(),
   nextAction: display.optional(), mergeRevision: id.optional(), review: review.optional(), faults: z.array(fault).optional(),
   tirionSessions: z.array(z.strictObject({ sessionKey: display, role: z.enum(['Net Builder', 'Fixer']),
     reservedAtMs: count, requests: count, metadataRequests: count })).optional(),
@@ -64,7 +68,18 @@ export const eventSchema = identity.extend({ sequence: count, ts: utc, kind: z.s
   attempt: count.optional(), status: display.optional(), reasonCode: display.optional() });
 export const publicEventSchema = eventSchema.extend({ schemaVersion: z.literal(1), elapsedMs: count });
 export const confirmationSchema = identity.extend({ confirmationId: id, caseId: id, confirmedAtUtc: utc,
-  mergeRevision: id, summary: display });
+  mergeRevision: id, prUrl: display.optional(), mainAnalysisId: id.optional(), summary: display });
+
+export function assertFollowup(shift: ShiftEvidence, entry: PublicCase | undefined, confirmation: LateConfirmation) {
+  assertIdentity(shift, confirmation);
+  const prUrl = entry?.review?.prUrl;
+  const matches = entry?.outcome === 'MERGED_PENDING_MAIN'
+    ? entry.mergeRevision === confirmation.mergeRevision && (!prUrl || confirmation.prUrl === undefined || confirmation.prUrl === prUrl)
+    : (entry?.outcome === 'PR_PENDING' || entry?.outcome === 'READY_FOR_REVIEW') && !!prUrl && confirmation.prUrl === prUrl;
+  if (!matches || Date.parse(confirmation.confirmedAtUtc) <= Date.parse(shift.endedAtUtc)) {
+    throw new ShiftBundleError('INVALID_FOLLOWUP');
+  }
+}
 
 export type ShiftMode = z.infer<typeof identity>['mode'];
 export type ShiftEvidence = z.input<typeof shiftSchema>;
@@ -147,13 +162,13 @@ function countFaults(cases: readonly Outcome[]) {
     ambiguous: observed('AMBIGUOUS'), timeouts: observed('TIMEOUT'), invalid: observed('INVALID'), inconclusive: observed('INCONCLUSIVE') };
 }
 
-export function makeSummary(shift: ShiftEvidence, cases: readonly Outcome[]) {
+export function makeSummary(shift: ShiftEvidence, cases: readonly Outcome[], legacy = false) {
   const eligible = cases.filter(entry => entry.eligible).length;
   const countOutcome = (outcome: Outcome['outcome']) => cases.filter(entry => entry.outcome === outcome).length;
   return { schemaVersion: 1 as const, shiftId: shift.shiftId, mode: shift.mode, budget: shift.budget,
     eligibility: eligible === 0 ? 'no eligible cases' : 'eligible cases recorded',
     counts: { total: cases.length, eligible, investigated: cases.filter(entry => entry.investigated).length,
-      readyForReview: countOutcome('READY_FOR_REVIEW'), held: countOutcome('HELD'), withheld: cases.filter(isWithheld).length,
+      readyForReview: countOutcome('READY_FOR_REVIEW'), ...(legacy ? {} : { prPending: countOutcome('PR_PENDING') }), held: countOutcome('HELD'), withheld: cases.filter(isWithheld).length,
       carryover: countOutcome('CARRYOVER'), alreadyProtected: countOutcome('ALREADY_PROTECTED'),
       verifiedPrs: cases.filter(entry => verified.has(entry.outcome)).length, mergedPendingMain: countOutcome('MERGED_PENDING_MAIN'),
       confirmedFixed: countOutcome('CONFIRMED_FIXED'), byOutcome: Object.fromEntries([...new Set(cases.map(entry => entry.outcome))]

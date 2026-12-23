@@ -11,7 +11,7 @@ function paid(cents: number | null): string {
   return `$${exact / 100n}.${(exact % 100n).toString().padStart(2, '0')}`;
 }
 
-function firstDecision(cases: readonly PublicCase[]): { headline: string; review: string[] } {
+function firstDecision(cases: readonly PublicCase[], legacy: boolean): { headline: string; review: string[] } {
   const ready = cases.find(entry => entry.outcome === 'READY_FOR_REVIEW');
   const confirmed = cases.find(entry => entry.outcome === 'CONFIRMED_FIXED');
   if (ready) {
@@ -21,26 +21,31 @@ function firstDecision(cases: readonly PublicCase[]): { headline: string; review
         ...(ready.review?.newTest ? [`New test: ${ready.review.newTest}`] : []),
         ...(ready.review?.checks?.length ? [`Passed checks: ${ready.review.checks.join(', ')}`] : [])] };
   }
-  const next = cases.find(isWithheld) ?? cases.find(entry => entry.outcome === 'CARRYOVER') ?? cases[0];
+  const pending = legacy ? undefined : cases.find(entry => entry.outcome === 'PR_PENDING');
+  const next = pending ?? cases.find(isWithheld) ?? cases.find(entry => entry.outcome === 'CARRYOVER') ?? cases[0];
   return { headline: confirmed ? `Main fix confirmed for ${confirmed.caseId}.` : 'No case is ready for review.',
-    review: next ? [`${next.caseId}: ${next.reason}`, `Next action: ${next.nextAction ?? 'inspect the recorded case evidence'}.`] :
+    review: next ? [`${next.caseId}: ${next.reason}`, ...(pending ? caseDetails(pending) : []), `Next action: ${next.nextAction ?? 'inspect the recorded case evidence'}.`] :
       ['No case evidence was recorded. Next action: review target eligibility before another shift.'] };
 }
 
 export function reportOverview(manifest: Manifest, summary: Summary, cases: readonly PublicCase[]) {
   const { counts, budget } = summary;
-  const { headline, review } = firstDecision(cases);
+  const { headline, review } = firstDecision(cases, counts.prPending === undefined);
   const faults = counts.faults;
   const duration = Date.parse(manifest.endedAtUtc) - Date.parse(manifest.startedAtUtc);
   return { headline: `Good morning. ${headline}`, review,
     shift: [`${manifest.mode.toUpperCase()} shift ${manifest.shiftId} · isolated timeline`,
       `${manifest.targetRepo} at ${manifest.targetRevision}`, `${manifest.startedAtUtc} to ${manifest.endedAtUtc} UTC`,
+      ...(manifest.platformRevision ? [`Platform revision: ${manifest.platformRevision}`] : []),
       `Recorded wall-clock duration: ${duration} ms (not an unattended qualification claim).`,
       `${counts.investigated} investigated · ${counts.readyForReview} ready for review · ${counts.held} held`,
       counts.eligible ? `${counts.eligible} eligible findings out of ${counts.total} recorded cases.` : 'no eligible cases',
       `${counts.uniqueJobs} recorded unique jobs · ${counts.attempts} recorded attempts`],
     budget: [`Observed local calls: ${measured(budget.totalLocalRequests)}`, `Verified free calls: ${measured(budget.verifiedFreeRequests)}`,
       `Paid spend: ${paid(budget.paidSpendUsdCents)}`, `Failed calls: ${measured(budget.failedRequests)}`,
+      ...(budget.uncertainRequests === undefined ? [] : [`Uncertain inference calls: ${measured(budget.uncertainRequests)}`]),
+      ...(budget.failedMetadataRequests === undefined ? [] : [`Failed or uncertain metadata calls: ${budget.failedMetadataRequests}`]),
+      ...(budget.tokens ? Object.entries(budget.tokens).map(([kind, amount]) => `Tokens (${kind}): ${measured(amount)}`) : []),
       ...(budget.requestsByRole ? Object.entries(budget.requestsByRole).map(([role, requests]) => `${role} inference calls: ${requests}`) : []),
       ...(budget.tirionSessions === undefined ? [] : [`Tirion sessions: ${budget.tirionSessions}`]),
       ...(budget.tirionMetadataRequests === undefined ? [] : [`Tirion metadata calls: ${budget.tirionMetadataRequests}`])],
@@ -50,8 +55,33 @@ export function reportOverview(manifest: Manifest, summary: Summary, cases: read
     withheld: [`${counts.withheld} withheld, including ${counts.held} held · ${counts.carryover} carryover`,
       ...cases.filter(entry => isWithheld(entry) || entry.outcome === 'CARRYOVER')
         .map(entry => `${entry.caseId} (${entry.outcome}): ${entry.reason}${entry.nextAction ? ` — Next: ${entry.nextAction}` : ''}`)],
-    postMerge: [`${counts.verifiedPrs} verified PR cases · ${counts.mergedPendingMain} merged, awaiting main analysis · ` +
+    postMerge: [(counts.prPending === undefined ? '' : `${counts.prPending} PR pending checks · `) +
+      `${counts.verifiedPrs} verified PR cases · ${counts.mergedPendingMain} merged, awaiting main analysis · ` +
       `${counts.confirmedFixed} confirmed fixed on main`, followupNote] };
+}
+
+export function caseDetails(entry: PublicCase): string[] {
+  const { review, tirionSessions, proofSummary } = entry;
+  let pr: string | undefined;
+  if (review?.prUrl) {
+    try {
+      const url = new URL(review.prUrl);
+      if (url.protocol === 'https:' && !url.username && !url.password) pr = /\/pull\/([1-9]\d*)\/?$/u.exec(url.pathname)?.[1];
+    } catch { /* A non-URL receipt still has an outcome. */ }
+  }
+  return [
+    ...(entry.issue ? [`Issue: ${entry.issue}`] : []), ...(entry.rule ? [`Rule: ${entry.rule}`] : []),
+    ...(entry.symbol ? [`Symbol: ${entry.symbol}`] : []), ...(entry.filePath ? [`File: ${entry.filePath}`] : []),
+    ...(review?.testCommit ? [`Commit A: ${review.testCommit}`] : []),
+    ...(review?.repairCommit ? [`Commit B: ${review.repairCommit}`] : []),
+    ...(tirionSessions?.length ? [`Tirion sessions: ${tirionSessions.length} · ` +
+      `${tirionSessions.reduce((sum, session) => sum + session.requests, 0)} inference requests · ` +
+      `${tirionSessions.reduce((sum, session) => sum + session.metadataRequests, 0)} metadata requests`] : []),
+    ...(review?.checks?.length ? [`Passed checks: ${review.checks.join(', ')}`] : []),
+    ...(proofSummary ? [`Proof: ${proofSummary.baselineRuns} baseline runs · ${proofSummary.additiveRuns} additive runs · ` +
+      `${proofSummary.strengthenedRuns} strengthened runs · test-removal control restored survivor: ${proofSummary.removalRestoredSurvivor ? 'yes' : 'no'}`] : []),
+    `Review status: ${entry.outcome}${pr ? ` · PR #${pr}` : ''}`,
+  ];
 }
 
 export function regressionNotes(entry: PublicCase): string[] {
@@ -94,7 +124,9 @@ export function renderMarkdown(manifest: Manifest, summary: Summary, cases: read
         `[Challenge](${casePath(entry.caseId, 'challenge')})`, ...externalLink('Issue', entry.review?.issueUrl),
         ...externalLink('PR', entry.review?.prUrl), ...externalLink('Replay', entry.review?.replayUrl), ...externalLink('SonarQube', entry.review?.sonarUrl)];
       return `| ${mdText(entry.caseId)} | ${entry.outcome} | ${mdText(entry.reason)} | ${links.join(' · ')} |`;
-    }), '', ...section('Regression checks', [...overview.regression, ...cases.flatMap(entry => regressionNotes(entry)
+    }), '', ...(summary.counts.prPending === undefined ? [] : section('Case details', cases.flatMap(entry =>
+      caseDetails(entry).map(detail => `${entry.caseId}: ${detail}`)))),
+    ...section('Regression checks', [...overview.regression, ...cases.flatMap(entry => regressionNotes(entry)
       .map(note => `${entry.caseId}: ${note}`))]), ...section('Held and carryover', overview.withheld),
     ...section('Post-merge status', overview.postMerge), ...section('Overnight usage', overview.budget),
     '[Evidence log](events.jsonl) · [Shift manifest](manifest.json) · [Checksums](checksums.sha256)', ''].join('\n');

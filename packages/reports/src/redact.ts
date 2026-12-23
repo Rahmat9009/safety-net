@@ -1,7 +1,7 @@
 const replacement = 'REDACTED';
 const privateNames = ['privateInputs', 'reserveInputs', 'privateHashes', 'reserveHashes', 'seed', 'privatePlan'];
 const privateKeys = new Set(privateNames.map(name => name.toLowerCase()));
-const privateField = /\b(?:private[ _-]?(?:inputs|hashes|plan)|reserve[ _-]?(?:inputs|hashes)|seed)\b/iu;
+const privateField = /\b(?:private[ _-]?(?:inputs|hashes|plan)|reserve[ _-]?(?:inputs|hashes))\b|(?:^|[\s{,"'])\bseed\b["']?\s*[:=]/iu;
 
 const credentials = [
   /\b(?:github_pat_|ghp_|gho_|sk-|AIza)[\w-]+/giu,
@@ -12,7 +12,8 @@ const hostPaths = [
   /\bfile:\/\/[^\s"'<>`|]+/giu,
   /\b[A-Z]:[\\/]+[^\s"'<>`|,;()[\]{}]+/giu,
   /\\{2}[\w.-]+\\+[^\s"'<>`|,;()[\]{}]+/gu,
-  /(?:^|(?<=[\s"'`(=:[,]))\/(?!\/)[^\s"'<>`|,;()[\]{}]+/gu,
+  /(?:^|(?<=[\s"'`(=:[,]))\/(?:home|Users|tmp|var|etc|opt|usr|root|mnt|srv|workspace|private|proc|sys|dev|run|bin|lib|sbin|Volumes|Library|Applications)(?:\/[^\s"'<>`|,;()[\]{}]+)+/gu,
+  /(?:^|(?<=[\s"'`(=:[,]))\/(?:[A-Za-z0-9._~@:-]+\/[A-Za-z0-9._~@:-]+(?:\/[A-Za-z0-9._~@:-]+)+|[A-Za-z0-9._~@:-]+\/[A-Za-z0-9._~@:-]+\.[A-Za-z0-9_-]+)(?=$|[\s"'<>`,;)[\]{}])/gu,
 ];
 
 export type PublicValue = null | boolean | number | string | PublicValue[] | { [key: string]: PublicValue };
