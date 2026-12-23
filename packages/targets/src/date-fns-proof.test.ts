@@ -66,6 +66,28 @@ it('extracts the exact date failure, not a string failure, alternate renderings 
   expect(observed(dateMessage, { ...dateFault, expected: '2020-01-01' })).toBeUndefined();
 });
 
+it('couples a helper mutation to the Sonar subspan and not to an identical neighboring literal', () => {
+  const filePath = 'src/parse/_lib/constants.ts';
+  const originalRegex = '/^a|Z/';
+  const replacementRegex = '/a|Z/';
+  const source = `export const patterns = { selected: ${originalRegex}, neighbor: ${originalRegex} };`;
+  const start = source.indexOf(originalRegex);
+  const end = start + originalRegex.length;
+  const location = { start: { line: 1, column: start + 1 }, end: { line: 1, column: end + 1 } };
+  const report = parseStrykerReport({ schemaVersion: '1.0', files: { [filePath]: { language: 'typescript', source,
+    mutants: [{ id: '0', mutatorName: 'Regex', replacement: replacementRegex, location, status: 'Survived', static: true }] } } });
+  const reported = [...report.faults.values()][0]!;
+  const mapping = { ...fault, kind: 'regex-literal' as const, originalRegex, replacementRegex, originalFaultId: reported.fingerprint };
+  const scope: Candidate['scope'] = { entryPath: 'src/parse/index.ts', testPath: 'src/parse/test.ts', decisionId: 'patterns.selected',
+    contractId: 'parse offset', directPublicContract: true, clearDecisionLink: true, isolatedTest: true, fastRunner: true,
+    singleSmallEdit: true, baselineMs: 0, exclusions: [] };
+  const candidate = { filePath, symbol: 'parse', start: start + 1, end: end - 1, scope };
+  expect(coupledMutation(source, candidate, reported, mapping)).toBe(source.replace(originalRegex, replacementRegex));
+  expect(coupledMutation(source, { ...candidate, scope: { ...scope, decisionId: 'patterns.neighbor' } }, reported, mapping)).toBeUndefined();
+  expect(coupledMutation(source, { ...candidate, start: start - 1 }, reported, mapping)).toBeUndefined();
+  expect(coupledMutation(source, candidate, { ...reported, mutant: { ...reported.mutant, replacement: '/b/' } }, mapping)).toBeUndefined();
+});
+
 it('requires the reported mutation to cover the issue and agree exactly with the AST mapping', () => {
   const filePath = 'src/parse/index.ts';
   const originalRegex = '/P+/';

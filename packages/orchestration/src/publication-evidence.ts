@@ -31,7 +31,7 @@ export function historyProbesMatch(prover: ProverArtifact, probes: readonly Omit
 }
 
 export type ChallengeInputs = Pick<DifferentialOptions, 'revision' | 'environment' | 'requiredHistory' |
-  'comparatorVersion' | 'batchTimeoutMs' | 'shrinkVersion' | 'callStyle' | 'entryPath' | 'files'> & { publicProbes: DifferentialOptions['probes'] };
+  'comparatorVersion' | 'batchTimeoutMs' | 'shrinkVersion' | 'callStyle' | 'entryPath' | 'sourcePath' | 'files'> & { publicProbes: DifferentialOptions['probes'] };
 
 // Derive promoted and hidden probes from the sealed selection in both verification runs.
 export function challengeProbes(publicProbes: readonly Probe[], plan: ChallengePlan): Probe[] {

@@ -173,6 +173,45 @@ it.each([
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 60_000);
 
+it('Net Builder validates helper-case tests against the public entry, not the editable module', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'local-fixture-helper-test-writer-'));
+  try {
+    const { options } = await fixture(join(root, 'controller.db'));
+    const filePath = 'src/parse/_lib/patterns.ts';
+    const entryPath = 'src/parse/index.ts';
+    const testPath = 'src/parse/test.ts';
+    const symbol = 'parse';
+    const decisionId = 'patterns.offset';
+    const regex = '/^a|Z/';
+    const source = `export const patterns = { offset: ${regex} };`;
+    const entry = "import { patterns } from './_lib/patterns.js'; export function parse(text: string) { return patterns.offset.test(text) ? 'yes' : 'no'; }";
+    const tests = "import { expect, it } from 'vitest';\nimport { parse } from './index.js';\nit('valid', () => expect(parse('a')).toBe('yes'));\n";
+    const edited = `${tests}it('prefix', () => expect(parse('qa')).toBe('no'));\n`;
+    const start = source.indexOf(regex);
+    const end = start + regex.length;
+    const sourceTree = digestText(source);
+    const finding = { ...options.finding, filePath, symbol, start, end, sourceHash: sourceTree };
+    const fault = [...parseStrykerReport({ schemaVersion: '1.0', files: { [filePath]: { language: 'typescript', source,
+      mutants: [{ id: 'helper', status: 'Survived', mutatorName: 'Regex', replacement: '/a|Z/', static: true,
+        location: { start: { line: 1, column: start + 1 }, end: { line: 1, column: end + 1 } } }],
+    } } }).faults.values()][0]!;
+    const run = (runId: string): SuiteRun => ({ runId, sourceTree, environment, testTree: digestText(tests),
+      fullSuite: true, outcome: 'PASS', collected: ['valid'], executed: ['valid'] });
+    const survives = (id: string): MutatedRun => ({ ...run(id), faultFingerprint: fault.fingerprint, covered: false, status: 'Survived' });
+    const verify = vi.fn<NetBuildersOptions['verify']>().mockRejectedValue(new Error('BUDGET_EXHAUSTED'));
+    const output = await runNetBuilders({ ...options, finding, files: { [filePath]: source, [entryPath]: entry, [testPath]: tests },
+      scope: { ...options.scope!, entryPath, testPath, decisionId },
+      history: async candidate => ({ ...await options.history(candidate), sourcePath: filePath, testPath }),
+      freeze: async () => ({ baseline: [run('baseline 1'), run('baseline 2')], faults: [{ fault,
+        coupling: { issueKey: finding.issueKey, filePath, decisionId, contractId, evidenceId: 'helper witness', faultFingerprint: fault.fingerprint },
+        witness: { input: '["qa"]', original: 'no', mutated: 'yes' }, originalRuns: [survives('mutant 1'), survives('mutant 2')],
+      }] }),
+      worker: async ({ root }) => { await writeFile(join(root, testPath), edited); return success; }, verify });
+    expect(output).toMatchObject({ state: 'HELD', reason: 'BUDGET_EXHAUSTED' });
+    expect(verify).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ filePath, symbol }), expect.anything(), edited, ['prefix']);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 it('Net Builder requires a read then a tail-only patch and exposes only public fields', async () => {
   const root = await mkdtemp(join(tmpdir(), 'local-fixture-net-builder-prompt-'));
   try {

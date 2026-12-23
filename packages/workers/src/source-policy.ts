@@ -2,9 +2,15 @@ import ts from 'typescript';
 import { createHash } from 'node:crypto';
 import { executeScopedWorker, type WorkerDriver } from './worker.js';
 import { withSourceWorkspace } from './workspace.js';
-import { containsSpan, exportedFunction, matchingInitializer, referencedPrivateInitializer } from './source-bindings.js';
+import { containsSpan, exportedFunction, matchingInitializer, referencedPrivateInitializer, revisedExportedRegex } from './source-bindings.js';
 
-export interface SourceScope { symbol: string; span: { start: number; end: number }; privateHelper?: string }
+export interface SourceScope {
+  symbol: string;
+  span: { start: number; end: number };
+  privateHelper?: string;
+  /** The public symbol lives in a different module; only this exported regex slot is writable. */
+  helperRegexBinding?: string;
+}
 const deny = (reason: string): never => { throw new Error(reason); };
 const digest = (text: string) => createHash('sha256').update(text).digest('hex');
 const directive = /NOSONAR|@ts-(?:ignore|expect-error|nocheck)|eslint-disable|\b(?:v8|c8|istanbul)\s+ignore\b|\btslint\s*:\s*disable\b|\bbiome-ignore\b/gi;
@@ -24,7 +30,11 @@ export function validateSourceEdit(original: string, candidate: string, scope: S
   const priorBodies = new Map<string, ts.Block>();
   const initializer = target && !containsSpan(target.body, start, end)
     ? referencedPrivateInitializer(oldFile, target.body, start, end) : undefined;
-  if (initializer) {
+  if (scope.helperRegexBinding !== undefined) {
+    const match = !scope.privateHelper && revisedExportedRegex(oldFile, nextFile, scope.span, scope.helperRegexBinding);
+    if (!match) return deny('SOURCE_SCOPE_OR_API_CHANGED');
+    inspectEditable(match.after, nextFile, match.before);
+  } else if (initializer) {
     const revised = matchingInitializer(nextFile, initializer);
     if (!revised || original.slice(0, initializer.getStart()) !== candidate.slice(0, revised.getStart()) ||
         original.slice(initializer.end) !== candidate.slice(revised.end)) return deny('SOURCE_SCOPE_OR_API_CHANGED');

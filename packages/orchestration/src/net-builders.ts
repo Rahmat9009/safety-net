@@ -169,9 +169,10 @@ export async function runNetBuilders(options: NetBuildersOptions) {
     const { testPath } = candidate.scope;
     const gap = record.gap!;
     if (!record.planDigest || secure.readPlan(planKey)?.planDigest !== record.planDigest) throw new Error('PLAN_NOT_SEALED');
+    const entryPath = candidate.scope.entryPath ?? candidate.filePath;
     const testDir = testPath.split('/').slice(0, -1).join('/');
-    if (testDir !== candidate.filePath.split('/').slice(0, -1).join('/')) throw new Error('UNSUPPORTED_TEST_LOCATION');
-    const publicModule = `./${candidate.filePath.split('/').at(-1)!.replace(/\.tsx?$/, '.js')}`;
+    if (testDir !== entryPath.split('/').slice(0, -1).join('/')) throw new Error('UNSUPPORTED_TEST_LOCATION');
+    const publicModule = `./${entryPath.split('/').at(-1)!.replace(/\.tsx?$/, '.js')}`;
     const lines = sourceLines(options.files[testPath]!);
     const lineCount = lines.length;
     const tailSlice = { start_line: Math.max(1, lineCount - 20), end_line: lineCount };

@@ -61,7 +61,9 @@ async function verifyScope(directory: string, tree: PublicationTree, a: Accepted
     if (error instanceof EvidenceDenied) throw error;
     throw new EvidenceDenied('GIT_TREE_MISMATCH');
   }
+  const { entryPath, decisionId } = prover.candidate.scope;
   validateSourceEdit(original, a.scope.source, { symbol: p.approvedSymbol, span: p.approvedSpan,
+    ...(entryPath === undefined ? {} : { helperRegexBinding: decisionId }),
     ...(p.privateHelper ? { privateHelper: p.privateHelper } : {}) });
   await withSourceWorkspace(a.files, p.approvedFile, testPath, async workspace => {
     requireEvidence(workspace.acceptedDigest === p.testTreeDigest, 'LOCKED_TEST_MISMATCH');
@@ -99,6 +101,7 @@ export async function verifyPublication(input: { caseId: string; revision: strin
     accepted.mapped.every(({ fault, observation }) => {
       const mutation = mapCandidateFault(candidate, p.approvedSymbol, p.privateHelper, fault, {
         original: accepted.files[p.approvedFile]!, span: p.approvedSpan, decisionId: prover.candidate.scope.decisionId,
+        helperModule: prover.candidate.scope.entryPath !== undefined,
       });
       return mutation && tests.includes(fault.testId) && mappedFaultPassed(observation, fault, { environment: p.environmentDigest,
         testTree: p.testTreeDigest, tests, restored: candidateDigest, mutated: sourceDigest(mutation) });
@@ -108,8 +111,11 @@ export async function verifyPublication(input: { caseId: string; revision: strin
     plan.planDigest === p.challengePlanDigest && plan.selectionDigest === p.finalInputSelectionDigest &&
     plan.historyDigest === p.historyDigest && environmentDigest(accepted.challenge.environment) === p.environmentDigest, 'SEALED_PLAN_MISMATCH');
   const probes = challengeProbes(accepted.challenge.publicProbes, plan);
-  const { entryPath, files } = accepted.challenge;
-  requireEvidence(entryPath === undefined ? files === undefined : entryPath === p.approvedFile && files &&
+  const { entryPath, sourcePath, files } = accepted.challenge;
+  const publicEntry = prover.candidate.scope.entryPath;
+  requireEvidence(entryPath === undefined ? publicEntry === undefined && files === undefined && sourcePath === undefined :
+    entryPath === (publicEntry ?? p.approvedFile) && sourcePath === (publicEntry === undefined ? undefined : p.approvedFile) &&
+    (publicEntry === undefined || publicEntry !== p.approvedFile) && files &&
     Object.entries(files).every(([path, source]) => Object.hasOwn(accepted.files, path) && accepted.files[path] === source),
   'CHALLENGE_GRAPH_UNVERIFIED');
   const differential = { ...accepted.challenge, store: artifacts, planDigest: plan.planDigest,

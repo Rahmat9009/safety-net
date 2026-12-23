@@ -15,6 +15,8 @@ export interface DifferentialOptions {
   symbol: string;
   callStyle?: CallStyle;
   entryPath?: string;
+  /** When supplied, replace this module instead of the public entrypoint. */
+  sourcePath?: string;
   files?: Readonly<Record<string, string>>;
   environment: ExecutionEnvironment;
   probes: readonly Probe[];
@@ -51,7 +53,7 @@ function identity(options: DifferentialOptions) {
     ...(options.callStyle === undefined && options.entryPath === undefined && options.files === undefined ? [] : [
       [options.callStyle ?? 'single', options.entryPath, options.files && Object.entries(options.files)
         .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([path, source]) => [path, sourceDigest(source)])],
-    ])]);
+    ]), ...(options.sourcePath === undefined ? [] : [['edited-module', options.sourcePath]])]);
 }
 
 const equal = (a: unknown, b: unknown) => sealedDigest(a) === sealedDigest(b);
@@ -60,9 +62,9 @@ const failureShape = (row: Comparison) => [row.original, row.candidate].map(valu
   Array.isArray(value) && value[0] === 'throw' ? value.slice(0, 3) : Array.isArray(value) ? value[0] : undefined);
 
 function compareBatch(options: DifferentialOptions) {
-  const { entryPath, files, callStyle } = options;
+  const { entryPath, files, callStyle, sourcePath } = options;
   const compile = (source: string) => entryPath !== undefined && files !== undefined
-    ? compileModuleGraph(entryPath, files, source) : compileSubject(source);
+    ? compileModuleGraph(entryPath, files, source, sourcePath) : compileSubject(source);
   const original = compile(options.original);
   const candidate = compile(options.candidate);
   return async (probes: readonly Probe[], deadline: number): Promise<Comparison[]> => {
@@ -90,8 +92,9 @@ function valid(options: DifferentialOptions) {
     Number.isSafeInteger(max) && max >= 0 && max <= 100 &&
     (options.callStyle === undefined || options.callStyle === 'single' ||
       (options.callStyle === 'spread' && probes.every(probe => Array.isArray(probe.input)))) &&
-    ((options.entryPath === undefined && options.files === undefined) ||
+    ((options.entryPath === undefined && options.files === undefined && options.sourcePath === undefined) ||
       (typeof options.entryPath === 'string' && options.files && Object.hasOwn(options.files, options.entryPath) &&
+        (options.sourcePath === undefined || (Object.hasOwn(options.files, options.sourcePath) && options.files[options.sourcePath] === options.original)) &&
         Object.values(options.files).every(source => typeof source === 'string')));
 }
 

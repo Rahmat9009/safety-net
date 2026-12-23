@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { generateKeyPairSync, verify } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { pollSonar } from '@safety-net/integrations';
 import { GatekeeperStore, digestText } from '@safety-net/orchestration';
@@ -12,6 +13,7 @@ import { resolveTirionElf } from '@safety-net/workers';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { runCli } from './index.js';
 import { createDateFnsLivePorts } from './live-date-fns.js';
+import { readCalibration } from './live-date-fns-calibration.js';
 import { DATE_FNS_PROJECT, DATE_FNS_REPO } from './live-date-fns-publication.js';
 import { argumentsFor, loadSettings } from './options.js';
 
@@ -125,6 +127,64 @@ it('constructs pinned live cases, gates scope on calibration, and lets repeated 
   expect(selected.inventory.scopeFor(selected.inventory.issues[0]!)).toMatchObject({ testPath, decisionId: 'boundary' });
   await expect(prepare(await settings('resume', '--issue', 'not-mapped'))).rejects.toThrow('DATE_FNS_ISSUE_NOT_MAPPED');
   expect(fetch).not.toHaveBeenCalled();
+});
+
+it('loads helper calibration for the public parse entry and withholds a different regex binding', async () => {
+  const sourcePath = 'src/parse/_lib/constants.ts';
+  const entryPath = 'src/parse/index.ts';
+  const testPath = 'src/parse/test.ts';
+  const source = 'export const timezonePatterns = { basic: /^a|Z/, other: /^a|Z/ };\n';
+  const entry = "import { timezonePatterns } from './_lib/constants.js'; export function parse(value: string) { return timezonePatterns.basic.test(value); }\n";
+  await mkdir(join(repo, 'src/parse/_lib'), { recursive: true });
+  await writeFile(join(repo, sourcePath), source);
+  await writeFile(join(repo, entryPath), entry);
+  await writeFile(join(repo, testPath), "import { parse } from './index.js';\n");
+  git('add', '.');
+  revision = git('commit-tree', git('write-tree'), '-p', revision, '-m', 'fixture helper');
+  git('update-ref', 'HEAD', revision);
+  const key = 'helper-issue';
+  const startOffset = source.indexOf('^a');
+  await writeFile(join(root, 'inventory.json'), JSON.stringify({ schemaVersion: 1, revision, analysisId: 'pinned-scan', issues: [{
+    ...issue(key, `${DATE_FNS_PROJECT}:${sourcePath}`), rule: 'typescript:S5850',
+    textRange: { startLine: 1, endLine: 1, startOffset, endOffset: startOffset + 4 },
+  }] }));
+  const path = join(root, 'calibration.json');
+  options['calibration'] = 'calibration.json';
+  options['targetRevision'] = revision;
+  const calibrated = { issueKey: key, sourceHash: digestText(source), contractId: 'parse offset', decisionId: 'timezonePatterns.basic',
+    publicContract: 'Reject a prefixed offset.', baselineMs: 10, challengeAxes: [['qa', 'Z']],
+    faultControls: [{ args: ['qa'], mapping: { kind: 'regex-literal', originalFaultId: 'c'.repeat(64), testId: 'rejects prefix',
+      assertionId: 'anchored offset', originalRegex: '/^a|Z/', replacementRegex: '/a|Z/', expected: 'false', actual: 'true' } }] };
+  const save = (cases: unknown[]) => writeFile(path, JSON.stringify({ schemaVersion: 1, revision, cases }));
+  await save([calibrated]);
+  const live = createDateFnsLivePorts({ env, fetch: noNetwork() });
+  const loaded = await settings('run', '--issue', key);
+  const deadline = Date.now() + 30_000;
+  const prepare = () => live.prepare({ settings: loaded, dbPath: join(root, 'state.sqlite'), deadline });
+  const selected = (await prepare()).cases[0]!.options;
+  expect(selected.inventory.issues).toMatchObject([{ filePath: sourcePath, symbol: 'parse' }]);
+  expect(selected.inventory.scopeFor(selected.inventory.issues[0]!)).toMatchObject({ entryPath, testPath, decisionId: 'timezonePatterns.basic' });
+  expect(selected.netBuilders.files).toMatchObject({ [sourcePath]: source, [entryPath]: entry });
+  expect(selected.debtSurgeons).toMatchObject({ entryPath, mappedFaults: calibrated.faultControls.map(control => control.mapping) });
+  await save([{ ...calibrated, decisionId: 'timezonePatterns.other' }]);
+  const withheld = (await prepare()).cases[0]!.options.inventory;
+  expect(withheld.scopeFor(withheld.issues[0]!)).toBeUndefined();
+  await save([calibrated, calibrated]);
+  await expect(readCalibration(path, revision)).rejects.toThrow('DATE_FNS_CALIBRATION_INVALID');
+});
+
+it('loads the pinned date-fns calibration with distinct, divergent controls for all five timezone bindings', async () => {
+  const path = fileURLToPath(new URL('../../../.safetynet/date-fns-calibration.json', import.meta.url));
+  const cases = await readCalibration(path, '3cc2817672ffd40ab444be4aadeed05fa9555bf2');
+  expect(cases.size).toBeGreaterThanOrEqual(7);
+  expect(cases.size).toBeLessThanOrEqual(9);
+  const offsets = [...cases.values()].filter(item => item.decisionId.startsWith('timezonePatterns.'));
+  expect(new Set(offsets.map(item => item.decisionId))).toEqual(new Set(['timezonePatterns.basicOptionalMinutes', 'timezonePatterns.basic',
+    'timezonePatterns.basicOptionalSeconds', 'timezonePatterns.extended', 'timezonePatterns.extendedOptionalSeconds']));
+  const controls = offsets.flatMap(item => item.faultControls.map(control => control.mapping));
+  expect(controls).toHaveLength(5);
+  expect(new Set(controls.map(control => control.originalFaultId)).size).toBe(5);
+  expect(controls.every(control => control.resultKind === 'date' && control.expected !== control.actual)).toBe(true);
 });
 
 it('refuses a stale configured revision before calling any live port or registering a shift', async () => {

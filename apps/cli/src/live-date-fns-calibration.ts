@@ -38,9 +38,12 @@ export async function readCalibration(path: string | undefined, revision: string
 }
 
 export function approvedCase(finding: DateFnsFinding, calibration: Calibration | undefined) {
-  if (!calibration || finding.sourceHash !== calibration.sourceHash || calibration.readPaths.includes(finding.testPath)) return undefined;
+  if (!calibration || finding.sourceHash !== calibration.sourceHash || calibration.readPaths.includes(finding.testPath) ||
+      (finding.helper && (finding.helper.decisionId !== calibration.decisionId ||
+        calibration.faultControls.some(({ mapping }) => !('kind' in mapping) || mapping.kind !== 'regex-literal')))) return undefined;
   const { issueKey: key, contractId, decisionId, baselineMs, publicContract, readPaths, challengeAxes } = calibration;
-  const scope: TargetScope = { testPath: finding.testPath, contractId, decisionId, baselineMs,
+  const scope: TargetScope = { testPath: finding.testPath, ...(finding.helper ? { entryPath: finding.helper.entryPath } : {}),
+    contractId, decisionId, baselineMs,
     directPublicContract: true, clearDecisionLink: true, isolatedTest: true, fastRunner: false, singleSmallEdit: true, exclusions: [] };
   const faultControls: DateFnsFaultControl[] = calibration.faultControls.map(control => ({
     issueKey: key, args: control.args, mapping: control.mapping as DateFnsFaultControl['mapping'],
@@ -55,6 +58,6 @@ export function approvedCase(finding: DateFnsFinding, calibration: Calibration |
       if (selected.length !== 1 || selected[0] !== generator) return undefined;
       return buildChallengePlan({ caseId, revision: finding.baselineSha, historyDigest, generatorVersion: generator,
         comparatorVersion: OBSERVATION_COMPARATOR, seed: Number.parseInt(digestText(caseId).slice(0, 8), 16),
-        arbitrary, publicExclusions: inputs.map(canonicalSerialize) });
+        arbitrary, publicExclusions: inputs.map(input => canonicalSerialize(input)) });
     } };
 }

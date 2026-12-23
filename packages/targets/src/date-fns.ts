@@ -6,7 +6,7 @@ import type { Fault, MutatedRun } from '@safety-net/mutation';
 import { digestText, type Candidate, type CandidateSnapshot, type CaseCommitIntent, type DebtSurgeonsOptions,
   type EngineeringEvidence, type FaultMapping, type FrozenFault, type NetBuildersOptions } from '@safety-net/orchestration';
 import { z } from 'zod';
-import { dateFnsTestPath } from './date-fns-inventory.js';
+import { dateFnsLayout } from './date-fns-inventory.js';
 import { applyReportedFault, coupledMutation, exposedArguments, hasNamedControlTest, observeFailure, runTargetStryker,
   witnessMatcher } from './date-fns-proof.js';
 import { createTargetRunner, runVitest, type RunOptions, type TargetWorkspace } from './date-fns-runner.js';
@@ -38,9 +38,10 @@ export interface DateFnsAdapters {
 export function createDateFnsAdapters(options: DateFnsAdapterOptions): DateFnsAdapters {
   const { repoDir, targetRevision, sourcePath } = options;
   const baseSha = gitSha.parse(targetRevision);
-  const sibling = dateFnsTestPath(sourcePath);
-  if (!sibling) throw new Error('UNSUPPORTED_DATE_FNS_LAYOUT');
-  const testPath = sibling;
+  const route = dateFnsLayout({ repoDir, targetRevision }).route(sourcePath);
+  if (!route) throw new Error('UNSUPPORTED_DATE_FNS_LAYOUT');
+  const { entryPath, testPath, symbol: publicSymbol } = route;
+  const helperModule = entryPath !== sourcePath;
   const pinned = (path: string) => {
     const contents = readPinnedGitFile(repoDir, baseSha, path);
     if (contents === undefined) throw new Error('DATE_FNS_PINNED_FILE_MISSING');
@@ -48,7 +49,8 @@ export function createDateFnsAdapters(options: DateFnsAdapterOptions): DateFnsAd
   };
   const source = pinned(sourcePath);
   const oldTest = pinned(testPath);
-  const files = Object.freeze(Object.fromEntries([sourcePath, testPath, ...(options.readPaths ?? [])].map(path => [path, pinned(path)])));
+  const paths = new Set([sourcePath, entryPath, testPath, ...(route.dependencies ?? []), ...(options.readPaths ?? [])]);
+  const files = Object.freeze(Object.fromEntries([...paths].map(path => [path, pinned(path)])));
   const controls = structuredClone(options.faultControls ?? []).map(control => ({ ...control, args: z.array(z.json()).parse(control.args) }));
   const env = environmentDigest(options.environment);
   const withTarget = createTargetRunner(options);
@@ -58,6 +60,8 @@ export function createDateFnsAdapters(options: DateFnsAdapterOptions): DateFnsAd
 
   function assertCandidate(candidate: Candidate) {
     if (candidate.filePath !== sourcePath || candidate.scope.testPath !== testPath || candidate.baselineSha !== baseSha ||
+        candidate.scope.entryPath !== (helperModule ? entryPath : undefined) ||
+        (publicSymbol !== undefined && candidate.symbol !== publicSymbol) ||
         candidate.sourceHash !== digestText(source) || !/^[\w$]+$/u.test(candidate.symbol)) throw new Error('DATE_FNS_CANDIDATE_MISMATCH');
   }
 
@@ -196,7 +200,7 @@ test('controller public witness', () => expect(subject(...${JSON.stringify(args)
   } satisfies Pick<DebtSurgeonsOptions, 'engineering' | 'mapped'>;
 
   return { netBuilders: { ...netBuilders, files, pinnedSha: baseSha },
-    debtSurgeons: { ...debtSurgeons, callStyle: 'spread' as const, entryPath: sourcePath, mappedFaults: controls.map(item => item.mapping) },
+    debtSurgeons: { ...debtSurgeons, callStyle: 'spread' as const, entryPath, mappedFaults: controls.map(item => item.mapping) },
     publication: { buildCommits(intent: CaseCommitIntent) {
       if (intent.baseSha !== baseSha || intent.sourcePath !== sourcePath || intent.testPath !== testPath) throw new Error('DATE_FNS_COMMIT_SCOPE_MISMATCH');
       return buildTwoStageCommits({ ...intent, repoDir });

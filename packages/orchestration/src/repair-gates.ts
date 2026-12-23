@@ -1,6 +1,6 @@
 import ts from 'typescript';
 import { sourceDigest } from '../../challenger/src/index.js';
-import { exportedFunction, referencedPrivateInitializer, referencedPrivateInitializers } from '../../workers/src/source-bindings.js';
+import { exportedFunction, referencedPrivateInitializer, referencedPrivateInitializers, revisedExportedRegex } from '../../workers/src/source-bindings.js';
 import type { SuiteRun } from '../../mutation/src/prover.js';
 import type { PublicationTree } from './publication-tree.js';
 
@@ -91,14 +91,19 @@ function regexMatches(file: ts.SourceFile, symbol: string, fault: Extract<FaultM
   return matches;
 }
 
-type RegexScope = { original: string; span: { start: number; end: number }; decisionId?: string };
+type RegexScope = { original: string; span: { start: number; end: number }; decisionId?: string; helperModule?: boolean };
 type RegexFault = Extract<FaultMapping, { kind: 'regex-literal' }>;
 
 function scopedRegex(file: ts.SourceFile, symbol: string, fault: RegexFault, scope: RegexScope) {
   const original = ts.createSourceFile('original.ts', scope.original, ts.ScriptTarget.Latest, true);
+  if (!scope.decisionId) return;
+  if (scope.helperModule) {
+    const match = revisedExportedRegex(original, file, scope.span, scope.decisionId);
+    return match?.before.getText(original) === fault.originalRegex ? match.after : undefined;
+  }
   const entry = exportedFunction(original, symbol);
   const candidate = exportedFunction(file, symbol);
-  if (!entry || !candidate || !scope.decisionId) return;
+  if (!entry || !candidate) return;
   const initializer = referencedPrivateInitializer(original, entry.body, scope.span.start, scope.span.end);
   const named = (node: ts.Expression) => ts.isVariableDeclaration(node.parent) &&
     ts.isIdentifier(node.parent.name) && node.parent.name.text === scope.decisionId;
@@ -123,6 +128,13 @@ function rebaseRegex(candidate: string, { originalRegex, replacementRegex }: Reg
     // A flags-only mutation can move across a pattern repair, but not across a separate flags edit.
     const mutated = `/${repaired}/${mutatedFlags}`;
     return original === replacement && repairedFlags === flags && isRegexLiteral(mutated) ? mutated : undefined;
+  }
+  // Explicitly grouping the anchored timezone branch preserves its precedence and capture numbers.
+  // Only transport this anchor deletion when the complete grouped branch matches byte for byte.
+  if (repairedFlags === flags && original.startsWith('^') && original.endsWith('|Z') && replacement === original.slice(1) &&
+      repaired === `(?:${original.slice(0, -2)})|Z`) {
+    const mutated = `/(?:${replacement.slice(0, -2)})|Z/${flags}`;
+    return isRegexLiteral(mutated) ? mutated : undefined;
   }
   let start = 0;
   while (start < original.length && original[start] === replacement[start]) start++;
@@ -172,7 +184,7 @@ function comparisonMatches(file: ts.SourceFile, symbol: string, helper: string |
 
 /** Map a frozen logical fault, not a Stryker ID or stale source offset. Ambiguity is a hold. */
 export function mapCandidateFault(source: string, symbol: string, helper: string | undefined, fault: FaultMapping, scope?: RegexScope) {
-  if (fault.expected === fault.actual) return undefined;
+  if (fault.expected === fault.actual || (scope?.helperModule && (fault.kind !== 'regex-literal' || helper !== undefined))) return undefined;
   const file = ts.createSourceFile('candidate.ts', source, ts.ScriptTarget.Latest, true);
   if (fault.kind === 'regex-literal' && scope) {
     const node = scopedRegex(file, symbol, fault, scope);

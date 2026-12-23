@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import ts from 'typescript';
 import { z } from 'zod';
-import { containsSpan, exportedFunction, isTypeScriptTestPath, referencedPrivateInitializer } from '@safety-net/workers';
+import { containsSpan, exportedFunction, exportedRegexAt, isTypeScriptTestPath, referencedPrivateInitializer } from '@safety-net/workers';
 
 const sha = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 const text = z.string().trim().min(1);
@@ -34,6 +34,8 @@ export async function readInventory(fetchPage: (page: number) => Promise<unknown
 
 export interface TargetScope {
   testPath: string;
+  /** Present only when the public entrypoint is a different pinned module than the editable source. */
+  entryPath?: string;
   contractId: string;
   decisionId: string;
   directPublicContract: boolean;
@@ -61,11 +63,14 @@ export function rankInventory(issues: readonly Finding[], readPinned: (path: str
     const pinned = readPinned(issue.filePath);
     const { symbol, start, end } = issue;
     const located = symbol && start !== undefined && end !== undefined ? { ...issue, symbol, start, end } : undefined;
-    if (!pinned || pinned.sha !== issue.baselineSha || !located || !mapsToSymbol(located, pinned.source)) {
+    const scope = scopeFor(issue);
+    if (!pinned || pinned.sha !== issue.baselineSha || !located || !mapsToSymbol(located, pinned.source, scope)) {
       deny('STALE', 'SOURCE_OR_SYMBOL_MOVED'); continue;
     }
-    const scope = scopeFor(issue);
-    if (!scope || scope.exclusions.length || !scope.directPublicContract || !scope.clearDecisionLink ||
+    const entry = scope?.entryPath === undefined ? undefined : readPinned(scope.entryPath);
+    if (!scope || (scope.entryPath !== undefined && (entry?.sha !== issue.baselineSha ||
+        !exportedFunction(ts.createSourceFile(scope.entryPath, entry.source, ts.ScriptTarget.Latest, true), located.symbol))) ||
+        scope.exclusions.length || !scope.directPublicContract || !scope.clearDecisionLink ||
       !scope.contractId.trim() || !scope.decisionId.trim() || !repoPath(scope.testPath) ||
       !isTypeScriptTestPath(scope.testPath) || !Number.isFinite(scope.baselineMs) || scope.baselineMs < 0) {
       deny('OUT_OF_SCOPE', scope?.exclusions[0] ?? 'UNVERIFIED_SCOPE'); continue;
@@ -78,11 +83,13 @@ export function rankInventory(issues: readonly Finding[], readPinned: (path: str
   return { candidates, rejected };
 }
 
-function mapsToSymbol(issue: LocatedFinding, source: string): boolean {
+function mapsToSymbol(issue: LocatedFinding, source: string, scope?: TargetScope): boolean {
   if (issue.start >= issue.end || issue.end > source.length || digestText(source) !== issue.sourceHash) return false;
   const ast = ts.createSourceFile(issue.filePath, source, ts.ScriptTarget.Latest, true);
   if (ts.transpileModule(source, { fileName: issue.filePath, reportDiagnostics: true }).diagnostics?.some(
     diagnostic => diagnostic.category === ts.DiagnosticCategory.Error)) return false;
+  if (scope?.entryPath !== undefined) return repoPath(scope.entryPath) && scope.entryPath !== issue.filePath &&
+    exportedRegexAt(ast, issue.start, issue.end)?.decisionId === scope.decisionId;
   const target = exportedFunction(ast, issue.symbol);
   return !!target && (containsSpan(target.body, issue.start, issue.end) ||
     referencedPrivateInitializer(ast, target.body, issue.start, issue.end) !== undefined);

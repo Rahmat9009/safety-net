@@ -63,6 +63,47 @@ export function referencedPrivateInitializer(file: ts.SourceFile, body: ts.Block
   return [...referencedPrivateInitializers(file, body)].find(initializer => containsSpan(initializer.parent, start, end));
 }
 
+type RegexBinding = { decisionId: string; literal: ts.RegularExpressionLiteral };
+
+/** Only a named exported const or a unique, direct property of an exported const object. */
+export function exportedRegexAt(file: ts.SourceFile, start: number, end: number): RegexBinding | undefined {
+  const matches: RegexBinding[] = [];
+  for (const statement of file.statements) {
+    if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const) ||
+        !statement.modifiers?.some(mod => mod.kind === ts.SyntaxKind.ExportKeyword)) continue;
+    for (const { name, initializer } of statement.declarationList.declarations) {
+      if (!ts.isIdentifier(name) || !initializer) continue;
+      if (ts.isRegularExpressionLiteral(initializer) && containsSpan(initializer, start, end)) {
+        matches.push({ decisionId: name.text, literal: initializer });
+      } else if (ts.isObjectLiteralExpression(initializer) && initializer.properties.every(property =>
+        ts.isPropertyAssignment(property) && ts.isIdentifier(property.name))) {
+        const names = new Set(initializer.properties.map(property => property.name!.getText(file)));
+        if (names.size !== initializer.properties.length) continue;
+        for (const property of initializer.properties) {
+          if (ts.isPropertyAssignment(property) && ts.isRegularExpressionLiteral(property.initializer) &&
+              containsSpan(property.initializer, start, end)) {
+            matches.push({ decisionId: `${name.text}.${property.name.getText(file)}`, literal: property.initializer });
+          }
+        }
+      }
+    }
+  }
+  const [match] = matches;
+  return matches.length === 1 ? match : undefined;
+}
+
+/** Resolve the same slot after an edit, proving all bytes outside its literal are unchanged. */
+export function revisedExportedRegex(original: ts.SourceFile, revised: ts.SourceFile, span: { start: number; end: number }, decisionId: string) {
+  const before = exportedRegexAt(original, span.start, span.end);
+  if (!before || before.decisionId !== decisionId) return undefined;
+  const start = before.literal.getStart(original);
+  const after = exportedRegexAt(revised, start, start + 1);
+  if (!after || after.decisionId !== decisionId || after.literal.getStart(revised) !== start ||
+      original.text.slice(0, start) !== revised.text.slice(0, start) ||
+      original.text.slice(before.literal.end) !== revised.text.slice(after.literal.end)) return undefined;
+  return { before: before.literal, after: after.literal };
+}
+
 export function matchingInitializer(file: ts.SourceFile, original: ts.Expression) {
   const previous = original.parent;
   if (!ts.isVariableDeclaration(previous) || !ts.isIdentifier(previous.name)) return undefined;

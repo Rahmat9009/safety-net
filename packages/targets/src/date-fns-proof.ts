@@ -30,7 +30,7 @@ export function coupledMutation(source: string, candidate: Pick<Candidate, 'file
   if (!range || start >= end || range.from > start || range.to < end) return undefined;
   const reported = source.slice(0, range.from) + fault.mutant.replacement + source.slice(range.to);
   const mapped = mapCandidateFault(source, candidate.symbol, undefined, mapping, {
-    original: source, span: { start, end }, decisionId: candidate.scope.decisionId,
+    original: source, span: { start, end }, decisionId: candidate.scope.decisionId, helperModule: candidate.scope.entryPath !== undefined,
   });
   return reported !== source && mapped === reported ? reported : undefined;
 }
@@ -128,7 +128,7 @@ export function exposedArguments(original: string, edited: string, symbol: strin
   const inputs: unknown[][] = [];
   function visit(node: ts.Node) {
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && names.has(node.expression.text)) {
-      const values = node.arguments.map(literalValue);
+      const values = node.arguments.map(arg => literalValue(arg));
       inputs.push(values);
       const epochArgs = node.arguments.map((arg, index) => epochAlias(arg, values[index]));
       // Keep both representations for Challenger exclusions; do not normalize date strings, nested values or clipped times.
@@ -164,18 +164,18 @@ function literalValue(expr: ts.Expression): unknown {
   if (expr.kind === ts.SyntaxKind.NullKeyword) return null;
   if (ts.isIdentifier(expr) && expr.text === 'undefined') return undefined;
   if (ts.isIdentifier(expr) && expr.text === 'NaN') return Number.NaN;
-  if (ts.isArrayLiteralExpression(expr)) return expr.elements.map(literalValue);
+  if (ts.isArrayLiteralExpression(expr)) return expr.elements.map(element => literalValue(element));
   if (ts.isObjectLiteralExpression(expr)) return Object.fromEntries(expr.properties.map(property => {
     if (!ts.isPropertyAssignment(property) || (!ts.isIdentifier(property.name) && !ts.isStringLiteralLike(property.name) &&
       !ts.isNumericLiteral(property.name))) throw new Error('DATE_FNS_UNSUPPORTED_PUBLIC_INPUT');
     return [ts.isNumericLiteral(property.name) ? String(Number(property.name.text)) : property.name.text, literalValue(property.initializer)];
   }));
   if (ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression) && expr.expression.name.text === 'UTC') {
-    const args = expr.arguments.map(literalValue);
+    const args = expr.arguments.map(arg => literalValue(arg));
     if (args.every((value): value is number => typeof value === 'number')) return Date.UTC(...args as [number, number, ...number[]]);
   }
   if (ts.isNewExpression(expr) && expr.arguments) {
-    const args = expr.arguments.map(literalValue);
+    const args = expr.arguments.map(arg => literalValue(arg));
     if (args.length === 1 && (typeof args[0] === 'number' || (typeof args[0] === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/u.test(args[0])))) {
       return new Date(args[0]);
     }

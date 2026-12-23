@@ -44,14 +44,23 @@ function dependencies(code: string, path: string, indexes: ReadonlyMap<string, n
 }
 
 /** Generate a closed CommonJS loader. Factories, cache and require functions are all VM-local. */
-export function compileModuleGraph(entryPath: string, files: Readonly<Record<string, string>>, source: string): string {
+export function compileModuleGraph(entryPath: string, files: Readonly<Record<string, string>>, source: string, sourcePath = entryPath): string {
   const paths = Object.keys(files).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
   const indexes = new Map(paths.map((path, index) => [path, index]));
   const entry = indexes.get(entryPath);
-  if (entry === undefined || paths.some(path => !extension.test(path) || path.split('/').some(part =>
+  const edited = indexes.get(sourcePath);
+  if (entry === undefined || edited === undefined || paths.some(path => !extension.test(path) || path.split('/').some(part =>
     !safeSegment(part) || part === '.' || part === '..'))) throw unsafeGraph();
-  const codes = paths.map(path => compileSubject(path === entryPath ? source : files[path]!, path));
+  const codes = paths.map(path => compileSubject(path === sourcePath ? source : files[path]!, path));
   const imports = codes.map((code, index) => dependencies(code, paths[index]!, indexes));
+  const reached = new Set<number>();
+  function visit(index: number) {
+    if (reached.has(index)) return;
+    reached.add(index);
+    for (const [, dependency] of imports[index]!) visit(dependency);
+  }
+  visit(entry);
+  if (!reached.has(edited)) throw unsafeGraph();
   const factories = codes.map(code => `function (exports, module, require) {\n${code}\n}`);
   return `const [exports, __deniedM55] = ((factories, imports) => {
     const cache = new Map();
