@@ -3,3 +3,6 @@ export { readVerifiedShiftBundle, verifyFollowupAddendum, verifyShiftBundle } fr
 export { redactPublicText, redactPublicValue, scanForLeaks, type PublicLeak, type PublicValue } from './redact.js';
 export { assertPublic, ShiftBundleError, type BundleErrorCode, type ShiftEvidence, type ShiftMode, type CaseEvidence, type ShiftEvent,
   type LateConfirmation } from './model.js';
+export * from './recovery-timeline.js';
+export * from './mutation-proof-projection.js';
+export type * from './dashboard-contracts.js';
