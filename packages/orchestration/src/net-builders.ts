@@ -242,9 +242,9 @@ export async function runNetBuilders(options: NetBuildersOptions) {
       const gap = { baseline: observed.baseline, faults: observed.faults.map(({ fault, coupling, originalRuns, witness, publicTest }) =>
         ({ fault, originalRuns, ...(coupling ? { coupling } : {}), ...(witness ? { witness } : {}), ...(publicTest ? { publicTest } : {}) })) };
       const verdict = preflight(options, candidate, gap);
+      record.gap = gap;
       if (verdict !== 'GAP') { advance(record, verdict, 'NO_VERIFIED_GAP'); return; }
       handoff(record, phase, index, [gap]);
-      record.gap = gap;
       advance(record, 'GAP_CONFIRMED');
     } else if (phase[0] === 'challenge') {
       let plan = secure.readPlan(planKey);

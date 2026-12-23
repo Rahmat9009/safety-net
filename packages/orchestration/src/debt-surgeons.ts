@@ -49,6 +49,7 @@ interface AttemptRecord {
   repairDiffDigest: string;
   candidateDigest: string;
   mappedFaultsDetected: number;
+  engineeringChecks?: string[];
   challenger?: PublicChallengeResult;
   reviewer?: 'pass' | 'veto' | 'insufficient';
   reason?: string;
@@ -244,6 +245,10 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
     const gate = engineeringGate(engineering, { candidateDigest: snapshot.digest,
       environment: permit.environmentDigest, testTree: permit.testTreeDigest, tests, sourcePath: permit.approvedFile,
       afterMs: snapshot.acceptedAtMs, now: now() });
+    entry.engineeringChecks = ([['types', 'Types'], ['lint', 'Lint'], ['build', 'Build'], ['coverage', 'LCOV']] as const)
+      .map(([key, label]) => `${label}: ${!engineering[key] ? 'not observed' :
+        engineering[key].passed && gate !== `GATE_${key.toUpperCase()}` ? 'passed' : 'failed'}`);
+    entry.engineeringChecks.push(`Full test suites: ${engineering.suites.filter(run => run.fullSuite && run.outcome === 'PASS').length}/${engineering.suites.length} passed`);
     if (gate) { stop(record, gate, permit.permissionId); return; }
     if (options.mappedFaults.length !== permit.requiredFaultIds.length) {
       stop(record, 'MAPPED_FAULT_MISSING', permit.permissionId); return;

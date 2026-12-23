@@ -225,7 +225,11 @@ describe('durable model and writer budgets', () => {
     store.reserveModelRequest(model('outstanding'));
     store.reserveTirionSession(session('writer'));
     store.reserveTirionRequest(writerRequest('writer', 'writer-failed'));
-    store.settleReservation('writer-failed', 'failed');
+    store.settleReservation('writer-failed', { status: 'failed', inputTokens: 2, outputTokens: 0 });
+    for (const status of ['failed', 'uncertain'] as const) {
+      store.reserveTirionMetadataRequest(writerRequest('writer', `metadata-${status}`));
+      store.settleReservation(`metadata-${status}`, status);
+    }
     stores.delete(store);
     store.close();
 
@@ -234,7 +238,8 @@ describe('durable model and writer budgets', () => {
     expect(observedSettlement(reopened, 'failed')).toEqual({ status: 'failed' });
     expect(observedSettlement(reopened, 'outstanding')).toBeNull();
     expect(reopened.getSnapshot('shift')).toMatchObject({ byRole: { Scout: 3 }, requestsByRole: { Scout: 3, Fixer: 1 },
-      failedRequests: 2, omegaRequests: 3, tirionRequests: 1,
+      failedRequests: 2, uncertainRequests: 1, failedMetadataRequests: 2, omegaRequests: 3, tirionRequests: 1,
+      tokens: { input: 15, output: 0, reasoning: null, total: null },
       tirionSessions: 1, totalLocalRequests: 4, remaining: { byRole: { Scout: 1 }, tirionRequestsBySession: { writer: 7 } } });
     expect(reopened.reserveModelRequest(model('uncertain'))).toBe(false);
     expect(reopened.reserveModelRequest(model('last'))).toBe(true);

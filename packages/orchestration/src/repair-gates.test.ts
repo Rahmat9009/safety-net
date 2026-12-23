@@ -1,4 +1,5 @@
 import { expect, it, vi } from 'vitest';
+import { sourceDigest } from '../../challenger/src/index.js';
 import { engineeringGate, mapCandidateFault, mappedFaultPassed, runMappedFaultCheck, type EngineeringEvidence, type FaultMapping } from './repair-gates.js';
 
 const context = { candidateDigest: 'B', environment: 'env', testTree: 'A', tests: ['one'], sourcePath: 'source.ts', afterMs: 10, now: 20 };
@@ -73,7 +74,7 @@ const format = `const longFormattingTokensRegExp = ${formatRegex};
 export function format(pattern: string) { return pattern.match(longFormattingTokensRegExp); }`;
 const timezoneRegex = '/([Z+-].*)$/';
 const timezoneReplacement = '/([Z+-].*)/';
-const parseISO = `const patterns = { timezone: ${timezoneRegex} };
+const parseISO = `const patterns = { dateTimeDelimiter: /[T ]/, timeZoneDelimiter: /[Z ]/i, timezone: ${timezoneRegex} };
 function splitDateString(input: string) { return input.match(patterns.timezone); }
 export function parseISO(input: string) { return splitDateString(input); }`;
 
@@ -128,6 +129,50 @@ it('maps an inlined regex in the export, but still rejects two reachable matches
     .toBe(inlined.replace(`pattern.match(${formatRegex})`, `pattern.match(${formatReplacement})`));
   expect(mapCandidateFault(inlined.replace('); }', ') ?? pattern.match(longFormattingTokensRegExp); }'),
     'format', undefined, fault)).toBeUndefined();
+});
+
+const timezoneFault = regexFault(timezoneRegex, timezoneReplacement);
+const timezoneScope = { original: parseISO, decisionId: 'patterns', span: {
+  start: parseISO.indexOf(timezoneRegex), end: parseISO.indexOf(timezoneRegex) + timezoneRegex.length,
+} };
+const repairedTimezone = '/([Z+-][^Z+-]*)$/';
+const repairedParseISO = parseISO.replace(timezoneRegex, repairedTimezone);
+const timezoneCheck = { symbol: 'parseISO', helper: 'splitDateString', fault: timezoneFault,
+  environment: context.environment, testTree: context.testTree, tests: [timezoneFault.testId] };
+
+it.each(['patterns', 'patterns.timezone'])('A-01: maps unchanged and repaired timezone faults under %s', async decisionId => {
+  for (const [literal, replacement] of [[timezoneRegex, timezoneReplacement], [repairedTimezone, '/([Z+-][^Z+-]*)/']] as const) {
+    const source = parseISO.replace(timezoneRegex, literal);
+    const run = { ...suite, collected: timezoneCheck.tests, executed: timezoneCheck.tests };
+    const observation = {
+      restored: { ...run, sourceTree: sourceDigest(source) },
+      mutated: ['first', 'second'].map(runId => ({ ...run, runId, outcome: 'FAIL' as const,
+        sourceTree: sourceDigest(source.replace(literal, replacement)), failure: timezoneFault })),
+    };
+    const execute = vi.fn(() => Promise.resolve(observation));
+    const result = await runMappedFaultCheck({ ...timezoneCheck, source, execute, scope: { ...timezoneScope, decisionId } });
+    expect(execute).toHaveBeenCalledExactlyOnceWith(source.replace(literal, replacement), timezoneFault);
+    expect(result).toEqual({ observation });
+  }
+});
+
+it.each([
+  ['wrong dotted key', parseISO, { ...timezoneScope, decisionId: 'patterns.timeZoneDelimiter' }],
+  ['sibling instead of the target', parseISO.replace(timezoneRegex, 'null').replace('/[T ]/', timezoneRegex), timezoneScope],
+  ['duplicate candidate key', parseISO.replace('timezone:', `timezone: ${timezoneRegex}, 'timezone':`), timezoneScope],
+  ['duplicate original key', parseISO, { ...timezoneScope, original: parseISO.replace(`${timezoneRegex} }`, `${timezoneRegex}, 'timezone': ${timezoneRegex} }`) }],
+  ['candidate spread', parseISO.replace('timezone:', '...other, timezone:'), timezoneScope],
+  ['candidate computed key', parseISO.replace('timezone:', '[key]: /x/, timezone:'), timezoneScope],
+  ['original spread', parseISO, { ...timezoneScope, original: parseISO.replace(' };', ', ...other };') }],
+  ['original computed key', parseISO, { ...timezoneScope, original: parseISO.replace(' };', ', [key]: /x/ };') }],
+  ['renamed declaration', parseISO.replaceAll('patterns', 'otherPatterns'), timezoneScope],
+  ['non-regex initializer', parseISO.replace(timezoneRegex, 'new RegExp("x")'), timezoneScope],
+  ['missing end anchor', repairedParseISO.replace(repairedTimezone, '/([Z+-][^Z+-]*)/'), timezoneScope],
+  ['top-level alternation', repairedParseISO.replace(repairedTimezone, '/a|b$/'), timezoneScope],
+])('A-01: denies %s without executing the fault', async (_label, source, scope) => {
+  const execute = vi.fn();
+  expect(await runMappedFaultCheck({ ...timezoneCheck, source, scope, execute })).toEqual({ reason: 'MAPPED_FAULT_DENIED' });
+  expect(execute).not.toHaveBeenCalled();
 });
 
 it('M5.5: maps a regex literal in a private const object referenced through a module-local helper', () => {

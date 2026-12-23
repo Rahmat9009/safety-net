@@ -77,7 +77,7 @@ export class Gatekeeper {
     });
   }
 
-  reconcile(caseId: string, { once = false }: { once?: boolean } = {}) {
+  reconcile(caseId: string, { once = false, deadline }: { once?: boolean; deadline?: number } = {}) {
     caseKey.parse(caseId);
     return this.guard(caseId, async () => {
       const prior = this.ctx.store.current(caseId);
@@ -88,7 +88,7 @@ export class Gatekeeper {
       if (value.state === 'CLOSED_UNMERGED' || value.state === 'CONFIRMED_FIXED') return this.outcome(caseId, 'UNCHANGED', value.state);
       return withdrawOnFailure(this.ctx, prior, async () => {
         const pr = await this.readPull(prior);
-        if (pr.state === 'open') return this.gatePull(prior, once);
+        if (pr.state === 'open') return this.gatePull(prior, once, deadline);
         if (pr.merged) return this.confirmMain(prior, pr);
         closed(this.ctx, prior, pr);
         await drainWithdrawals(this.ctx, caseId);
@@ -173,7 +173,7 @@ export class Gatekeeper {
     return { run, scanner: scanner[0] };
   }
 
-  private async gatePull(initial: StoredReview, once: boolean): Promise<GatekeeperResult> {
+  private async gatePull(initial: StoredReview, once: boolean, shiftDeadline?: number): Promise<GatekeeperResult> {
     await this.assertOpenRevision(initial);
     const { candidate: verified } = initial.value;
     await this.assertTrustedWorkflow(verified);
@@ -184,7 +184,8 @@ export class Gatekeeper {
     const caseId = candidate.caseId;
     let gate = prior.value.gate;
     if (!gate) {
-      const result = await pollSonar(this.sonar, scan.scanner, { deadline: scan.deadline, clock: this.clock, once });
+      const result = await pollSonar(this.sonar, scan.scanner, { deadline: scan.deadline, clock: this.clock, once, probeOnExpiry: true,
+        ...(shiftDeadline === undefined ? {} : { shiftDeadline }) });
       await this.assertOpenRevision(prior);
       if (result.status !== 'COMPUTED') throw new GatekeeperStop(`SONAR_${result.status}`, result.status === 'PENDING' ? 'WAIT' : 'HOLD');
       gate = { analysisId: result.analysisId, ...result.gate };
@@ -260,7 +261,7 @@ export class Gatekeeper {
     this.ctx.authorize(candidate);
     const claim = store.claim(prior, id, 'PUBLISH_CHECK', [scan, analysisId], this.clock.now());
     if (!verification) {
-      if (claim.retryAfterMs !== undefined) throw new RemoteError('RATE_LIMITED', claim.retryAfterMs);
+      if (claim.retryAfterMs !== undefined) throw new RemoteError(claim.retryReason ?? 'TRANSIENT', claim.retryAfterMs);
       if (!claim.created) throw new GatekeeperStop('CHECK_PUBLICATION_OUTCOME_UNKNOWN');
       const published = await store.dispatch(id, this.clock.now, () => github.publishVerification(candidate.headSha, id));
       if (published.external_id !== id || !checkPassed(checkFor([published], candidate.headSha, provider))) {

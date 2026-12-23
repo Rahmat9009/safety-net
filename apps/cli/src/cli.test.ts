@@ -1,4 +1,5 @@
-import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { execFile, spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -112,8 +113,33 @@ it('returns a conflict instead of dispatching while another owner holds the same
   try { state.db.prepare('INSERT INTO cli_shift_owners VALUES (?, ?, ?)').run('busy-shift', 'existing-owner', process.pid); }
   finally { state.close(); }
   expect(await cli('run', '--shift-id', 'busy-shift')).toMatchObject({ code: 4, data: { error: 'SHIFT_BUSY' } });
+  expect(await cli('run', '--shift-id', 'another-shift')).toMatchObject({ code: 4, data: { error: 'SHIFT_BUSY' } });
   expect(await cli('status', '--run', 'missing')).toMatchObject({ code: 4, data: { error: 'UNKNOWN_SHIFT' } });
 });
+
+it('resumes immediately after SIGKILL with a durable coordinator lease still active', async () => {
+  const initial = await cli('run', '--shift-id', 'recovery-seed');
+  expect(initial.code).toBe(0);
+  const original = (await findRun(root, 'recovery-seed', 'local'))!.row;
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
+  await once(child, 'spawn');
+  const exited = once(child, 'exit');
+  const state = await openState(root, 'local');
+  try {
+    const queueId = original.queue_id;
+    // Restore the state immediately before sealing while preserving the original plan identity.
+    state.db.prepare('UPDATE cli_shifts SET bundle_json = NULL WHERE shift_id = ?').run(original.shift_id);
+    await rm(bundlePath(root, 'local', original.shift_id), { recursive: true });
+    state.db.prepare('INSERT INTO cli_shift_owners VALUES (?, ?, ?)').run(original.shift_id, 'previous', child.pid!);
+    expect(state.queue.acquireShiftLease({ shiftId: queueId, workerId: 'previous', nowMs: Date.now() })).toBeDefined();
+    expect(await cli('resume', '--run', original.shift_id)).toMatchObject({ code: 4, data: { error: 'SHIFT_BUSY' } });
+    child.kill('SIGKILL');
+    await exited;
+    expect(state.queue.remainingShiftLeaseMs(queueId, Date.now())).toBeGreaterThan(100_000);
+    expect(await cli('resume', '--run', original.shift_id)).toMatchObject({ code: 0, data: { status: 'sealed' } });
+    expect(state.queue.remainingShiftLeaseMs(queueId, Date.now())).toBeUndefined();
+  } finally { child.kill('SIGKILL'); await exited; state.close(); }
+}, 20_000);
 
 it('cannot seal a local bundle into a different mode through a directory alias', async () => {
   await mkdir(join(root, 'local'));

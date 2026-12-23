@@ -13,7 +13,7 @@ import { runNetBuilders, type NetBuildersHandoff } from './net-builders.js';
 import { NetBuildersStore, type ScopedPermission } from './net-builders-store.js';
 import { runOmegaChallengerPlan, runOmegaChallengerReview, runOmegaScout, type OmegaChallengerPlanResult, type OmegaScoutResult } from './omega-model-roles.js';
 import { PublicationController, publicationTreeSchema, type PublicationResult } from './publication-controller.js';
-import { proverKey, repairKey, type AcceptedRepair, type ProverArtifact } from './publication-evidence.js';
+import { challengeProbes, proverKey, repairKey, type AcceptedRepair, type ProverArtifact } from './publication-evidence.js';
 import { getRoleDigest, ROLE_INSTRUCTION_DIGESTS, ROLE_POLICY_VERSION } from './role-instructions.js';
 import { digestText, rankInventory, type Candidate } from './scout.js';
 import { createControllerTirionDriver } from './tirion-controller-adapter.js';
@@ -137,7 +137,7 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
       ? { sha: netBuilders.pinnedSha, source: netBuilders.files[path]! } : undefined, options.inventory.scopeFor);
     const inventory = register('Scout', 'ranked-inventory', sealedDigest([netBuilders.pinnedSha, ranking]));
     const only = options.inventory.issues.length === 1 ? options.inventory.issues[0] : undefined;
-    if (only) progress.publicEvidence = { issue: only.issueKey, symbol: only.symbol };
+    if (only) progress.publicEvidence = { issue: only.issueKey, symbol: only.symbol, rule: only.rule, filePath: only.filePath };
     if (!ranking.candidates.length) {
       const stale = ranking.rejected.find(issue => issue.state === 'STALE');
       const denied = stale ?? ranking.rejected[0];
@@ -150,7 +150,7 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
       { status: 'HOLD', reason: 'INVALID_AGENT_OUTPUT', roleDigest: getRoleDigest('Scout'), attempts: 0 });
     if (result.status === 'HOLD') { progress.scoutDecision = result; setState(progress, 'HELD', result.reason); return; }
     const { selected, ...decision } = result;
-    progress.publicEvidence = { issue: selected.issueKey, symbol: selected.symbol };
+    progress.publicEvidence = { issue: selected.issueKey, symbol: selected.symbol, rule: selected.rule, filePath: selected.filePath };
     progress.scoutDecision = decision;
     const candidate = register('Scout', 'selected-candidate', digestText(canonicalSerialize(selected)));
     try { handoff('DISCOVERED', 'Scout', 'Historian', 'REVIEW_HISTORY', [inventory, candidate]); }
@@ -268,8 +268,22 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
       },
     });
     progress.debtSurgeons = debt;
-    const differential = debt.attempts.at(-1)?.challenger;
-    if (differential) progress.publicEvidence = { ...progress.publicEvidence, challenge: publicChallenge(differential) };
+    const attempt = debt.attempts.at(-1);
+    if (attempt?.engineeringChecks) {
+      progress.publicEvidence = { ...progress.publicEvidence, review: { ...progress.publicEvidence?.review,
+        checks: [...attempt.engineeringChecks, `Mapped fault replay: ${attempt.mappedFaultsDetected} passed`] } };
+    }
+    const differential = attempt?.challenger;
+    if (differential) {
+      const evidence = new NetBuildersStore(dbPath);
+      try {
+        const plan = permission.selectionRef && evidence.readPlan(permission.selectionRef);
+        const probes = [...debtSurgeons.historyProbes.map(probe => ({ ...probe, lane: 'historical' as const })),
+          ...debtSurgeons.publicProbes.map(probe => ({ ...probe, lane: 'public' as const }))];
+        const plannedDistinct = plan && plan.status === 'READY' ? challengeProbes(probes, plan).length : undefined;
+        progress.publicEvidence = { ...progress.publicEvidence, challenge: publicChallenge(differential, plannedDistinct) };
+      } finally { evidence.close(); }
+    }
     const review = debt.attempts.at(-1)?.reviewer;
     if (review) progress.challengerReview = review;
     setState(progress, debt.state, debt.reason);
@@ -281,8 +295,7 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
         setState(progress, 'HELD', 'REPAIR_NOT_ACCEPTED'); return;
       }
       register('Challenger', 'accepted-repair', sealedDigest(accepted));
-      progress.publicEvidence = { ...progress.publicEvidence, review: { ...progress.publicEvidence?.review,
-        checks: ['Types', 'Lint', 'Build', 'LCOV', 'Two full test suites', 'Mapped fault replay'] } };
+
     } finally { artifacts.close(); }
   }
 
@@ -352,8 +365,10 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
 
   function reporter(progress: CaseProgress) {
     const { state, reason, scoutDecision, challengerPlan, challengerReview, netBuilders, debtSurgeons, publication } = progress;
-    const outcome = register('Reporter', 'case-outcome', sealedDigest([identity, generation, state, reason]));
-    handoff(state, reportSender(progress), 'Reporter', 'RECORD_OUTCOME', [outcome], `report:${generation}`, true);
+    if (publication?.disposition !== 'BACKOFF') {
+      const outcome = register('Reporter', 'case-outcome', sealedDigest([identity, generation, state, reason]));
+      handoff(state, reportSender(progress), 'Reporter', 'RECORD_OUTCOME', [outcome], `report:${generation}`, true);
+    }
     const report: CaseOutcomeReport = { schemaVersion: 1, ...identity, executionMode, finalState: state, reason,
       rolePolicyVersion: ROLE_POLICY_VERSION, roleDigests: ROLE_INSTRUCTION_DIGESTS, handoffs: receipts(), budgetSnapshot: snapshot(),
       publicEvidence: { ...progress.publicEvidence, tirionSessions: budget.caseSessions(shiftId, caseId) },

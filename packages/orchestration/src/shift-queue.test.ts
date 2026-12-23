@@ -196,6 +196,58 @@ describe('SQLite shift queue', () => {
     expect(store.getJobStatus('network')).toBe('dead_letter');
   });
 
+  it('fences other shifts on the same repository, including legacy job-only leases', async () => {
+    const store = open();
+    const first = store.createOrGetShift(scheduled);
+    const second = store.createOrGetShift({ ...scheduled, targetRepo: 'FIXTURE/REPO', policyVersion: 'second' });
+    store.enqueueJob(job(first, 'leased-job'));
+    const owner = store.acquireShiftLease({ shiftId: first, workerId: 'first', nowMs: 0, leaseTtlMs: 10 })!;
+    expect(claimJob(store, owner, 0)).toBeDefined();
+    const attempt = () => dispatchShiftQueue({ store: open(), shiftId: second, workerId: 'second', now: () => 1,
+      execute: () => { throw new Error('UNEXPECTED_DISPATCH'); } });
+    await expect(attempt()).resolves.toBe('busy');
+    withRawDb(db => db.prepare('UPDATE m6_queue_shifts SET shift_lease_expires_at_ms = NULL WHERE shift_id = ?').run(first));
+    await expect(attempt()).resolves.toBe('busy');
+    expect(store.acquireShiftLease({ shiftId: second, workerId: 'second', nowMs: 10 })).toBeDefined();
+  });
+
+  it('reclaims a confirmed dead coordinator and fences the abandoned job token', () => {
+    const store = open();
+    const shiftId = store.createOrGetShift(scheduled);
+    store.enqueueJob(job(shiftId, 'abandoned'));
+    const dead = store.acquireShiftLease({ shiftId, workerId: 'dead', nowMs: 0 })!;
+    const abandoned = claimJob(store, dead, 0)!;
+    expect(store.reclaimDeadCoordinatorLease(shiftId, 1)).toBe(true);
+    const owner = store.acquireShiftLease({ shiftId, workerId: 'replacement', nowMs: 1 })!;
+    expect(claimJob(store, owner, 1)).toMatchObject({ attempt: 2, checkpoint: checkpoint('{"reason":"RECOVER_ABANDONED_ATTEMPT"}') });
+    expect(() => store.commitJobResult({ ...success(abandoned.jobKey), jobKey: abandoned.jobKey,
+      leaseToken: abandoned.leaseToken, expectedAttempt: abandoned.attempt, nowMs: 1 })).toThrow('STALE_LEASE_TOKEN');
+  });
+
+  it.each([false, true])('caps Retry-After and bounds renewal over a long wait (lease lost: %s)', async loseLease => {
+    const store = open();
+    const observer = open();
+    const shiftId = store.createOrGetShift(scheduled);
+    store.enqueueJob(job(shiftId, 'remote'));
+    const renewals = vi.spyOn(store, 'renewShiftLease');
+    const attempts: number[] = [];
+    let clock = 0;
+    const status = await dispatchShiftQueue({ store, shiftId, workerId: 'worker', stopBeforeMs: 7_200_000, now: () => clock,
+      sleep: async ms => {
+        clock += ms;
+        expect(observer.remainingShiftLeaseMs(shiftId, clock)).toBeGreaterThan(0);
+        if (loseLease && clock === 120_000) {
+          withRawDb(db => db.prepare('UPDATE m6_queue_shifts SET shift_lease_token = ? WHERE shift_id = ?').run('replacement', shiftId));
+        }
+      }, execute: () => {
+        attempts.push(clock);
+        return { ...checkpoint('{"reason":"RATE_LIMITED"}'), status: 'backoff', reason: 'RATE_LIMITED', retryAfterMs: 86_400_000 };
+      } });
+    expect(status).toBe(loseLease ? 'lease_lost' : 'cutoff');
+    expect(attempts).toEqual(loseLease ? [0] : [0, 1_800_000, 3_600_000, 5_400_000]);
+    expect(renewals).toHaveBeenCalledTimes(loseLease ? 3 : 120);
+  });
+
   it.each([false, true])('keeps the coordinator leased through network retries and cutoff (recovers: %s)', async recovers => {
     const store = open();
     const observer = open();
@@ -208,7 +260,7 @@ describe('SQLite shift queue', () => {
     const status = await dispatchShiftQueue({ store, shiftId, workerId: 'worker', stopBeforeMs: 900_000, now,
       sleep: async ms => {
         expect(ms).toBeGreaterThan(0);
-        expect(ms).toBeLessThanOrEqual(30_000);
+        expect(ms).toBeLessThanOrEqual(60_000);
         clock += ms;
         expect(observer.acquireShiftLease({ shiftId, workerId: 'intruder', nowMs: clock })).toBeUndefined();
       }, execute: lease => {

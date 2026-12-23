@@ -1,5 +1,28 @@
 import { expect, it, vi } from 'vitest';
-import { branchForCase, GitHubClient, renderReview, verificationCheckName } from './github.js';
+import { branchForCase, branchForPublication, GitHubClient, hasIssueMarker, renderReview, verificationCheckName } from './github.js';
+
+import { JsonApi, RemoteError } from './http.js';
+import { z } from 'zod';
+
+it.each(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'ECONNRESET', 'ETIMEDOUT'])(
+  'classifies a write transport failure caused by %s', async code => {
+    const transport = vi.fn<typeof fetch>().mockRejectedValue(new Error('private URL', { cause: { code } }));
+    const api = new JsonApi('https://example.invalid', 'fixture', transport);
+    await expect(api.write(z.object({}), '/write', 'POST', {})).rejects.toMatchObject({ message: 'TRANSIENT',
+      writeRejected: !['ECONNRESET', 'ETIMEDOUT'].includes(code) });
+  });
+
+it('does not start writes when installation token acquisition or branch preflight fails', async () => {
+  const transport = vi.fn<typeof fetch>();
+  const api = new JsonApi('https://example.invalid', async () => { throw new RemoteError('RATE_LIMITED', 5000); }, transport);
+  await expect(api.write(z.object({}), '/write', 'POST', {})).rejects.toMatchObject({
+    reason: 'RATE_LIMITED', retryAfterMs: 5000, writeRejected: true });
+  expect(transport).not.toHaveBeenCalled();
+  const { github, call } = setup(new Response(null, { status: 502 }), new Response(null, { status: 502 }));
+  await expect(github.publishBranch({ branch, head: headSha })).rejects.toMatchObject({ reason: 'TRANSIENT', writeRejected: true });
+  await expect(github.createPullRequest(input)).rejects.toMatchObject({ reason: 'TRANSIENT', writeRejected: true });
+  expect([call(0).method, call(1).method]).toEqual(['GET', 'GET']);
+});
 
 const repo = 'Rahmat9009/safety-net-date-fns';
 const caseId = 'case-http';
@@ -37,6 +60,20 @@ it('canonicalizes GitHub slugs, creates an exact-head PR and lists and reuses th
     body: { title: 'Review', head: branch, base: 'main', body: pr.body } });
   await expect(github.listCasePulls(branch)).resolves.toMatchObject([{ number: 4 }]);
   expect(call(4).url.searchParams.get('head')).toBe(`rahmat9009:${branch}`);
+});
+
+it('publishes the issue marker on the stable issue branch and lists all main PRs', async () => {
+  const issueKey = 'sonar-issue';
+  const stable = branchForPublication(repo, issueKey);
+  const pr = row(headSha, renderReview(caseId, headSha, review, { repo, issueKey }));
+  pr.head.ref = stable;
+  const { github, call } = setup(Response.json(ref(stable, headSha)), Response.json(ref('main', baseSha)), Response.json(pr),
+    Response.json(pr), Response.json([pr]));
+  const published = await github.createPullRequest({ ...input, branch: stable, issueKey });
+  expect(hasIssueMarker(published, repo, issueKey)).toBe(true);
+  expect(call(2).body).toMatchObject({ head: stable, body: pr.body });
+  await expect(github.listRepoPulls()).resolves.toMatchObject([{ number: 4 }]);
+  expect(Object.fromEntries(call(4).url.searchParams)).toEqual({ state: 'all', base: 'main', per_page: '100', page: '1' });
 });
 
 it('rejects PR creation if the deterministic branch, head, base or returned identity does not match', async () => {

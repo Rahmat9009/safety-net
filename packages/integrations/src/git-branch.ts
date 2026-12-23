@@ -4,6 +4,28 @@ import { assertApprovedTarget, caseBranch, type BranchPublisher } from './github
 import { gitSha, RemoteError } from './http.js';
 
 type GitRunner = (args: readonly string[], options: { cwd: string; env: NodeJS.ProcessEnv; timeout: number }) => Promise<void>;
+function pushError(error: unknown, stderr: string, stdout: string, injected: boolean): RemoteError {
+  if (error instanceof RemoteError) return error;
+  const details = error as { killed?: boolean; signal?: string; code?: string; message?: string } | null;
+  const output = `${stderr}\n${stdout}\n${details?.code ?? ''}\n${injected ? details?.message ?? '' : ''}`;
+  if (details?.killed || details?.signal) return new RemoteError('TRANSIENT');
+  if (/\b429\b|rate limit|abuse detection/i.test(output)) return new RemoteError('RATE_LIMITED', undefined, true);
+  if (/authentication failed|\b401\b|invalid username or token|could not read username|terminal prompts disabled/i.test(output)) {
+    return new RemoteError('AUTHENTICATION', undefined, true);
+  }
+  if (/permission to |\b403\b|write access to repository not granted/i.test(output)) return new RemoteError('PERMISSION_DENIED', undefined, true);
+  if (/timed out|ETIMEDOUT|connection reset|ECONNRESET|ECONNABORTED|broken pipe|EPIPE|unexpected disconnect|early EOF|remote end hung up|RPC failed|(?:HTTP\s+|returned error:\s*)5\d\d|internal server error|bad gateway|service unavailable|gateway timeout|SSL|TLS/i.test(output)) {
+    return new RemoteError('TRANSIENT');
+  }
+  if (/could not resolve (?:host|proxy)|name or service not known|temporary failure in name resolution|failed to connect|connection refused|network is unreachable|no route to host|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH/i.test(output)) {
+    return new RemoteError('TRANSIENT', undefined, true);
+  }
+  if (injected || /\[rejected\]|non-fast-forward|stale info|fetch first|hook declined|repository not found|cannot lock ref|failed to push some refs/i.test(output)) {
+    return new RemoteError('REJECTED', undefined, true);
+  }
+  return new RemoteError('TRANSIENT');
+}
+
 /** Use only a trusted, controller-owned Git object database (never a writer's checkout or its .git config). */
 export function createGitBranchPublisher(config: { directory: string; repo: string; allowlist: readonly string[];
   upstream: readonly string[]; token: string; gitExecutable?: string; run?: GitRunner }): BranchPublisher {
@@ -12,7 +34,10 @@ export function createGitBranchPublisher(config: { directory: string; repo: stri
   const executable = config.gitExecutable ?? '/usr/bin/git';
   if (executable !== '/usr/bin/git' && executable !== '/bin/git') throw new RemoteError('UNAPPROVED_TARGET');
   const run: GitRunner = config.run ?? ((args, options) => new Promise((resolve, reject) => {
-    execFile(executable, args, options, error => { if (error) reject(new RemoteError('REJECTED')); else resolve(); });
+    execFile(executable, args, options, (error, stdout, stderr) => {
+      if (!error) resolve();
+      else reject(args.includes('push') ? pushError(error, stderr, stdout, false) : new RemoteError('REJECTED', undefined, true));
+    });
   }));
   // Git may launch helper programs. Their search path must not come from the caller's environment.
   const options = { cwd: config.directory, timeout: 60_000,
@@ -30,8 +55,13 @@ export function createGitBranchPublisher(config: { directory: string; repo: stri
     try {
       await run(['cat-file', '-e', `${head}^{commit}`], options);
       if (previous) await run(['merge-base', '--is-ancestor', previous, head], options);
+    } catch (error) {
+      if (error instanceof RemoteError) throw error;
+      throw new RemoteError('REJECTED', undefined, true);
+    }
+    try {
       await run(['-c', 'http.followRedirects=false', '-c', 'credential.helper=', 'push', '--porcelain', '--no-recurse-submodules',
         `--force-with-lease=${ref}:${previous}`, `https://github.com/${repo}.git`, `${head}:${ref}`], pushOptions);
-    } catch { throw new RemoteError('REJECTED'); }
+    } catch (error) { throw pushError(error, '', '', true); }
   };
 }

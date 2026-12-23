@@ -13,7 +13,8 @@ import { EvidenceDenied, verifyPublication } from './verify-publication.js';
 export const publicationTreeSchema = z.strictObject({ testCommit: gitSha, head: gitSha, testedTree: gitSha });
 const requestSchema = z.strictObject({ caseId: caseKey, revision: z.string().min(1).max(160),
   tree: publicationTreeSchema, treeBinding: z.literal('deferred-commits').optional() });
-const intentSchema = z.strictObject({ schemaVersion: z.literal(1), request: requestSchema, manifest: z.string().regex(/^[a-f0-9]{64}$/) });
+const intentSchema = z.strictObject({ schemaVersion: z.literal(1), request: requestSchema, manifest: z.string().regex(/^[a-f0-9]{64}$/),
+  verifiedProofDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() });
 export type PublicationRequest = z.infer<typeof requestSchema>;
 export type PublicationResult = GatekeeperResult & { prUrl?: string; reviewReceipt?: ReviewRecord; reworkHandoffs?: Handoff[] };
 export type PublicationControllerOptions = Omit<GatekeeperOptions, 'store' | 'authorize'> & {
@@ -40,8 +41,8 @@ export class PublicationController {
     return parsed.success ? this.run(parsed.data.caseId, parsed.data) : Promise.resolve(this.hold('INVALID_PUBLICATION_REQUEST'));
   }
 
-  resume(caseId: string): Promise<PublicationResult> {
-    return caseKey.safeParse(caseId).success ? this.run(caseId) : Promise.resolve(this.hold('INVALID_PUBLICATION_REQUEST'));
+  resume(caseId: string, options?: { allowPostCutoffReconciliation?: boolean }): Promise<PublicationResult> {
+    return caseKey.safeParse(caseId).success ? this.run(caseId, undefined, options?.allowPostCutoffReconciliation) : Promise.resolve(this.hold('INVALID_PUBLICATION_REQUEST'));
   }
 
   /** Validate a delivered C10 envelope against current scan identity and the stored sanitized route, not caller digests. */
@@ -69,7 +70,7 @@ export class PublicationController {
 
   private hold(reason: string): PublicationResult { return { state: 'PR_PENDING', disposition: 'HOLD', reason }; }
 
-  private async run(caseId: string, requested?: PublicationRequest): Promise<PublicationResult> {
+  private async run(caseId: string, requested?: PublicationRequest, allowPostCutoffReconciliation = false): Promise<PublicationResult> {
     const { dbPath, directory, clock } = this.options;
     const now = clock?.now ?? systemClock.now;
     const permissions = new NetBuildersStore(dbPath);
@@ -85,16 +86,19 @@ export class PublicationController {
         const check = async (checkout: string) => {
           entered = true;
           const { treeBinding, ...input } = request;
-          const proof = await verifyPublication({ ...input, directory: checkout, permissions, artifacts, now,
+          const policy = gatekeeperPolicy.parse(this.options.policy);
+          const proof = await verifyPublication({ ...input, directory: checkout, permissions, artifacts, now, policy,
+            ...(saved?.verifiedProofDigest ? { bound: { digest: saved.verifiedProofDigest } } : {}),
             ...(treeBinding ? { treeBinding } : {}) }).catch(async (error: unknown) => {
             if (!saved) throw error;
             return this.invalidate(request, error instanceof EvidenceDenied ? error.message : 'PUBLICATION_EVIDENCE_INVALID');
           });
           if ('disposition' in proof) return proof;
-          return this.publish(request, proof, permissions, artifacts, now, checkout, saved?.manifest);
+          return this.publish(request, proof, permissions, artifacts, now, checkout, saved?.manifest, allowPostCutoffReconciliation && saved !== undefined,
+            !!saved?.verifiedProofDigest && treeBinding === 'deferred-commits');
         };
         try {
-          return await (request.treeBinding ? withPublicationCheckout(directory, request.tree.head, check) : check(directory));
+          return await (request.treeBinding && !saved?.verifiedProofDigest ? withPublicationCheckout(directory, request.tree.head, check) : check(directory));
         } catch (error) {
           if (!saved || entered) throw error;
           return await this.invalidate(request, 'PUBLICATION_EVIDENCE_INVALID');
@@ -121,7 +125,8 @@ export class PublicationController {
   }
 
   private async publish(request: PublicationRequest, proof: Awaited<ReturnType<typeof verifyPublication>>, permissions: NetBuildersStore,
-    artifacts: PrivateChallengeStore, now: () => number, directory: string, priorManifest?: string): Promise<PublicationResult> {
+    artifacts: PrivateChallengeStore, now: () => number, directory: string, priorManifest?: string, allowPostCutoffReconciliation = false,
+    objectsOnly = false): Promise<PublicationResult> {
     const { dbPath, github, sonar, clock } = this.options;
     const policy = gatekeeperPolicy.parse(this.options.policy);
     const { caseId, revision, tree } = request;
@@ -134,7 +139,8 @@ export class PublicationController {
     const handoff = envelope(context, 'Debt Surgeons', 'Gatekeeper', 'PUBLISH_VERIFIED_REPAIR');
     const manifest = sealedDigest([request, policy, handoff]);
     if ((priorManifest !== undefined && priorManifest !== manifest) || !permissions.bindPublication(caseId, permit.permissionId,
-      { schemaVersion: 1, request, manifest })) return this.hold('PUBLICATION_CONFLICT');
+      { schemaVersion: 1, request, manifest, verifiedProofDigest: proof.verifiedProofDigest },
+      priorManifest === undefined ? undefined : { schemaVersion: 1, request, manifest })) return this.hold('PUBLICATION_CONFLICT');
     const { candidate: finding } = prover;
     const candidate = verifiedCandidate.parse({ caseId, repo: policy.repo, project: policy.project, baseSha: permit.baselineSha,
       headSha: tree.head, testedTree: tree.testedTree, prover: permit.certificateDigest, challenger, permissionId: permit.permissionId,
@@ -151,18 +157,18 @@ export class PublicationController {
     try {
       const authorize: GatekeeperOptions['authorize'] = current => {
         try {
-          if (sealedDigest(current) !== sealedDigest(candidate) || (!store.current(caseId)?.value.pr && now() >= accepted.deadline)) {
+          if (sealedDigest(current) !== sealedDigest(candidate) || (!allowPostCutoffReconciliation && !store.current(caseId)?.value.pr && now() >= accepted.deadline)) {
             throw new EvidenceDenied('PUBLICATION_BINDING_CHANGED');
           }
           proof.assertCurrent();
-          readPublicationTree(directory, tree, candidate.baseSha, candidate.sourcePath, candidate.testPath!);
+          readPublicationTree(directory, tree, candidate.baseSha, candidate.sourcePath, candidate.testPath!, { objectsOnly });
         } catch { throw new GatekeeperStop('PUBLICATION_AUTHORITY_LOST'); }
         return true;
       };
       const gatekeeper = new Gatekeeper({ store, github, sonar, policy, authorize, ...(clock ? { clock } : {}) });
       const bound = store.current(caseId)?.value;
       if (bound && sealedDigest(bound.candidate) !== sealedDigest(candidate)) return this.hold('PUBLICATION_CONFLICT');
-      if (!bound?.pr && now() >= accepted.deadline) return this.hold('PUBLICATION_DEADLINE_EXPIRED');
+      if (!allowPostCutoffReconciliation && !bound?.pr && now() >= accepted.deadline) return this.hold('PUBLICATION_DEADLINE_EXPIRED');
       let result = bound?.pr ? undefined : await gatekeeper.publish(candidate, 'Safety Net: verified repair', review);
       if (result === undefined || result.reason === 'PR_BOUND') result = await gatekeeper.reconcile(caseId, { once: true });
       const receipt = store.current(caseId)?.value;

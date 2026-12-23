@@ -38,6 +38,14 @@ Mutation testing measures test suite robustness by introducing small artificial 
 - **Why Surviving Mutants Block Repairs:** A surviving mutant shows the current test suite would miss a behavioral change in the code being refactored, so Safety Net blocks production edits until an additive test reliably kills that fault.
 - **Mutation Evidence Limits:** Mutation evidence demonstrates that a named assertion caught a specific fault, but it cannot prove full behavioral equivalence across all possible inputs.
 
+## Offline Target Build Scope
+
+Offline `date-fns` engineering verification runs inside `bwrap --unshare-all` with `npm_config_offline=true`. It runs `npm run types`, `npm run lint`, `bash scripts/build/package.sh`, and two full-project Vitest runs with LCOV coverage.
+
+The offline runner sets `PACKAGE_SKIP_BEAUTIFY=1` and `PACKAGE_SKIP_CDN=1` only for `package.sh`. This skips Prettier formatting of generated artifacts and the Bun CDN browser bundle; `npm run lint` still checks source and test formatting. Packaging still runs both ESM and CJS Babel passes, compiles TypeScript library declarations using `tsconfig.lib.json`, flattens the package, and emits `.d.cts` files.
+
+The target's GitHub CI runs `npm run types`, `npm run lint`, Vitest coverage, and SonarQube scanning. It does not run `package.sh`.
+
 ## About Night Shift
 
 Night Shift is a hackathon focused on advanced software automation and rigorous quality engineering. Learn more at https://www.wemakedevs.org/hackathons/nightshift.

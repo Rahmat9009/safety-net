@@ -2,9 +2,11 @@ import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access, lstat, mkdir, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { searchHistory } from '@safety-net/history';
-import { createLocalOllamaProvider, ollamaOrigin } from '@safety-net/orchestration';
+import { RemoteError } from '@safety-net/integrations';
+import { createLocalOllamaProvider, explicitlyFixed, ollamaOrigin } from '@safety-net/orchestration';
 import { createDateFnsAdapters, mapSonarIssuesToFindings, readDateFnsFindings } from '@safety-net/targets';
 import { resolveTirionElf } from '@safety-net/workers';
 import { z } from 'zod';
@@ -58,9 +60,29 @@ async function checkBwrap() {
 }
 
 /** Dependencies can only be supplied by the host; JSON settings never load executable adapters. */
-export function createDateFnsLivePorts({ env = process.env, fetch: transport = fetch, bwrap = checkBwrap }:
-  { env?: NodeJS.ProcessEnv; fetch?: typeof fetch; bwrap?: () => Promise<void> } = {}): LivePorts {
+export function createDateFnsLivePorts({ env = process.env, fetch: transport = fetch, bwrap = checkBwrap, sleep = delay }:
+  { env?: NodeJS.ProcessEnv; fetch?: typeof fetch; bwrap?: () => Promise<void>; sleep?: (ms: number) => Promise<void> } = {}): LivePorts {
   const remotes = createDateFnsRemotes(env, transport);
+  const unreachable = (error: unknown): error is RemoteError =>
+    error instanceof RemoteError && (error.reason === 'TRANSIENT' || error.reason === 'RATE_LIMITED');
+  async function bestEffort<T>(read: () => Promise<T>) {
+    try { return await read(); }
+    catch (error) { if (!unreachable(error)) throw error; return undefined; }
+  }
+  async function checkRemoteMain(settings: Settings, target: Target) {
+    const head = await bestEffort(() => remotes.github(settings).branchHead('main'));
+    if (head !== undefined && head !== target.targetRevision) throw new CliError(3, 'DATE_FNS_REMOTE_MAIN_STALE');
+  }
+  async function discover(repoDir: string, targetRevision: string) {
+    const sonar = remotes.sonar();
+    for (let retries = 0; ; retries++) {
+      try { return await readDateFnsFindings(sonar, { repoDir, targetRevision }); }
+      catch (error) {
+        if (!unreachable(error) || retries === 3) throw error;
+        await sleep(Math.min(5_000, Math.max(250 * 2 ** retries, error.retryAfterMs ?? 0)));
+      }
+    }
+  }
   const originFor = (target: Target) => ollamaOrigin(target.ollamaBaseUrl ?? env['OLLAMA_BASE_URL']);
   async function doctor(settings: Settings) {
     if (!settings.dateFns || settings.mode !== 'live' || settings.target !== 'date-fns') {
@@ -81,7 +103,8 @@ export function createDateFnsLivePorts({ env = process.env, fetch: transport = f
       check('date-fns-checkout', 'Clean checkout at the pinned revision', () => checkCheckout(target)),
       ...(!target.snapshot || target.publication?.enabled ? [check('sonarcloud', 'SONAR_TOKEN is configured', async () => remotes.sonar())] : []),
       ...(target.publication?.enabled ? [check('github-app', 'GitHub App credentials and target workflow ID are configured',
-        () => remotes.checkPublication(settings))] : []),
+        () => remotes.checkPublication(settings)), check('date-fns-remote-main', 'Remote main matches the pinned revision when reachable',
+        () => checkRemoteMain(settings, target))] : []),
     ]);
     return { ready: checks.every(check => check.ready), checks };
   }
@@ -94,7 +117,7 @@ export function createDateFnsLivePorts({ env = process.env, fetch: transport = f
     if (stored && stored.issues.some(issue => issue.project !== DATE_FNS_PROJECT)) throw new CliError(5, 'INVENTORY_BINDING_MISMATCH');
     const selected = stored ? stored.issues.filter(issue => includes(issue.key)) : undefined;
     const findings = selected ? mapSonarIssuesToFindings({ repoDir, targetRevision, issues: selected }) :
-      (await readDateFnsFindings(remotes.sonar(), { repoDir, targetRevision })).filter(issue => includes(issue.issueKey));
+      (await discover(repoDir, targetRevision)).filter(issue => includes(issue.issueKey));
     const calibration = await readCalibration(target.calibration, targetRevision);
     const cases = findings.map(finding => ({ finding, approval: approvedCase(finding, calibration.get(finding.issueKey)) }))
       .sort((a, b) => Number(!!b.approval) - Number(!!a.approval) || compareIssues(a.finding.issueKey, b.finding.issueKey));
@@ -117,12 +140,26 @@ export function createDateFnsLivePorts({ env = process.env, fetch: transport = f
     },
     async prepare({ settings, dbPath, deadline, isExcluded }) {
       const source = requireTarget(settings);
+      if (source.publication?.enabled) await checkRemoteMain(settings, source);
       const [repoDir, executable] = await Promise.all([checkCheckout(source), resolveTirionElf(source.tirionBin)]);
       const { targetRevision, harnessDir } = source;
       const baseUrl = originFor(source).origin;
       const { cases } = await inventoryFor(settings);
       if (settings.issueKeys.some(key => !cases.some(({ finding }) => finding.issueKey === key) && !isExcluded?.(DATE_FNS_REPO, key))) {
         throw new CliError(5, 'DATE_FNS_ISSUE_NOT_MAPPED');
+      }
+      if (source.snapshot && env['SONAR_TOKEN']?.trim()) {
+        const sonar = remotes.sonar();
+        const planned = cases.filter(({ finding }) => !settings.excludeIssueKeys.includes(finding.issueKey) &&
+          !isExcluded?.(DATE_FNS_REPO, finding.issueKey)).slice(0, settings.maxCases);
+        await bestEffort(async () => {
+          for (const { finding } of planned) {
+            const issues = await sonar.searchIssues({ issueKey: finding.issueKey, active: false });
+            if (issues.some(issue => issue.key === finding.issueKey && issue.project === DATE_FNS_PROJECT && explicitlyFixed(issue))) {
+              throw new CliError(3, 'DATE_FNS_ISSUE_ALREADY_RESOLVED');
+            }
+          }
+        });
       }
       const root = await realpath(dirname(dbPath));
       const workRoot = join(root, 'date-fns-work');

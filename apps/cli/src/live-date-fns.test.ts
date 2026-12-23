@@ -1,13 +1,14 @@
 import { execFileSync } from 'node:child_process';
 import { generateKeyPairSync, verify } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import * as os from 'node:os';
 import { join } from 'node:path';
 import { pollSonar } from '@safety-net/integrations';
 import { GatekeeperStore, digestText } from '@safety-net/orchestration';
 import { branchForCase } from '@safety-net/integrations';
-import { findRun, openState } from './state.js';
+import { findRun, openState, statePath } from './state.js';
+import { planExclusions } from './run.js';
 import { h1Candidate, policy } from '../../../tests/fixtures/gatekeeper-platform.js';
 import { resolveTirionElf } from '@safety-net/workers';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -237,7 +238,9 @@ it('refuses a stale configured revision before calling any live port or register
   await expect(findRun(join(root, 'state'), 'stale', 'live')).resolves.toBeUndefined();
 });
 
-it.each(['PR_PENDING', 'MERGED_PENDING_MAIN'] as const)('skips a previously published %s issue and an explicit exclusion in a new shift', async prior => {
+it.each([
+  ['PR_PENDING', 'ISSUE_ALREADY_PUBLISHED'], ['MERGED_PENDING_MAIN', 'ISSUE_ALREADY_MERGED'], ['CLOSED_UNMERGED', 'ISSUE_CLOSED_UNMERGED'],
+] as const)('excludes a %s issue and a configured issue from planning and dispatch', async (prior, reason) => {
   options['issueKeys'] = [formatIssue, 'z-second'];
   if (prior === 'MERGED_PENDING_MAIN') {
     // Merged findings may no longer appear in the new scan at all.
@@ -256,6 +259,11 @@ it.each(['PR_PENDING', 'MERGED_PENDING_MAIN'] as const)('skips a previously publ
   const fetch = noNetwork();
   const live = { ...createDateFnsLivePorts({ env, fetch }), doctor: async () => ({ ready: true }) };
   const output = vi.fn<(text: string) => void>();
+  await expect(runCli(['plan', '--config', configPath, '--json'], { cwd: root, env, live, write: output })).resolves.toBe(0);
+  expect(JSON.parse(output.mock.calls[0]![0])).toMatchObject({ plannedIssueKeys: [], exclusions: [
+    { issueKey: formatIssue, reason }, { issueKey: 'z-second', reason: 'ISSUE_EXCLUDED_BY_CONFIG' },
+  ] });
+  output.mockClear();
   await expect(runCli(['run', '--config', configPath, '--shift-id', 'next', '--json'], { cwd: root, env, live, write: output }))
     .resolves.toBe(0);
   expect(JSON.parse(output.mock.calls[0]![0])).toMatchObject({ status: 'sealed', summary: { counts: { total: 2, uniqueJobs: 0 } } });
@@ -263,10 +271,19 @@ it.each(['PR_PENDING', 'MERGED_PENDING_MAIN'] as const)('skips a previously publ
   expect(stored?.jobs).toEqual([]);
   expect(JSON.parse(stored!.row.bundle_json!).cases).toEqual(expect.arrayContaining([
     expect.objectContaining({ issue: formatIssue, outcome: 'OUT_OF_SCOPE',
-      reason: prior === 'PR_PENDING' ? 'ISSUE_ALREADY_PUBLISHED' : 'ISSUE_ALREADY_MERGED' }),
+      reason }),
     expect.objectContaining({ issue: 'z-second', outcome: 'OUT_OF_SCOPE', reason: 'ISSUE_EXCLUDED_BY_CONFIG' }),
   ]));
   expect(fetch).not.toHaveBeenCalled();
+});
+
+it('reads configuration exclusions before a state database exists without creating it', async () => {
+  options['excludeIssueKeys'] = [formatIssue];
+  const loaded = await settings('plan');
+  await expect(planExclusions(loaded, DATE_FNS_REPO, new Map([[formatIssue, 'format']]))).resolves.toMatchObject([
+    { issue: formatIssue, symbol: 'format', reason: 'ISSUE_EXCLUDED_BY_CONFIG' },
+  ]);
+  await expect(stat(statePath(loaded.stateDir, 'live'))).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
 it('routes live plan and discovery only through injected ports and preserves the shift ceiling', async () => {
@@ -308,6 +325,7 @@ it('discovers live issues bracketed on the exact main revision through the Sonar
 
 it('requires owner-only App credentials only when publishing and wires revision-specific GitHub and Sonar reads', async () => {
   const fixedTime = '2099-01-01T00:00:00Z';
+  let main = () => revision;
   const keyPath = join(root, 'app.pem');
   const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async (input, init) => {
@@ -325,7 +343,7 @@ it('requires owner-only App credentials only when publishing and wires revision-
     if (url.pathname === '/repos/rahmat9009/safety-net-date-fns/git/ref/heads/main') {
       expect(url.origin).toBe('https://api.github.com');
       expect(auth).toBe('Bearer fixture_installation');
-      return Response.json({ ref: 'refs/heads/main', object: { sha: revision, type: 'commit' } });
+      return Response.json({ ref: 'refs/heads/main', object: { sha: main(), type: 'commit' } });
     }
     expect(url.origin).toBe('https://sonarcloud.io');
     expect(auth).toBe('Bearer fixture_sonar');
@@ -350,14 +368,63 @@ it('requires owner-only App credentials only when publishing and wires revision-
     SAFETY_NET_GITHUB_PRIVATE_KEY_PATH: keyPath });
   await writeFile(keyPath, privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
   await expect(live.doctor(loaded)).resolves.toMatchObject({ ready: true });
-  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(fetch).toHaveBeenCalledTimes(4);
   const controller = live.publication!({ settings: loaded, caseId: 'case-1', dbPath });
   expect(controller).toMatchObject({ directory: repo, dbPath, policy: { repo: DATE_FNS_REPO.toLowerCase(), project: DATE_FNS_PROJECT,
     workflowId: 42, workflowPath: '.github/workflows/ci.yml', verificationApp: { appId: 123 } } });
-  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(fetch).toHaveBeenCalledTimes(4);
   await expect(controller.github.branchHead('main')).resolves.toBe(revision);
   await expect(controller.github.branchHead('main')).resolves.toBe(revision);
-  expect(fetch.mock.calls.filter(([url]) => String(url).endsWith('/access_tokens'))).toHaveLength(1);
+  expect(fetch.mock.calls.filter(([url]) => String(url).endsWith('/access_tokens'))).toHaveLength(2);
   await expect(pollSonar(controller.sonar, { projectKey: DATE_FNS_PROJECT, ceTaskId: 'scanner-task', serverUrl: 'https://sonarcloud.io' },
     { once: true, deadline: Date.now() + 5_000 })).resolves.toMatchObject({ status: 'COMPUTED', analysisId: 'pr-analysis', gate: { status: 'OK' } });
+
+  let now = Date.now();
+  const time = vi.spyOn(Date, 'now').mockImplementation(() => now);
+  try {
+    fetch.mockResolvedValueOnce(Response.json({ token: 'fixture_installation', expires_at: new Date(now + 120_001).toISOString() }))
+      .mockImplementationOnce(async () => { now += 2; return new Response(null, { status: 404 }); })
+      .mockResolvedValueOnce(new Response(null, { status: 502 }));
+    const fresh = live.publication!({ settings: loaded, caseId: 'case-1', dbPath });
+    await expect(fresh.github.publishBranch({ branch: branchForCase('case-1'), head: revision })).rejects.toMatchObject({
+      message: 'TRANSIENT', reason: 'TRANSIENT', writeRejected: true,
+    });
+  } finally { time.mockRestore(); }
+
+  const prepare = () => live.prepare({ settings: loaded, dbPath, deadline: Date.now() + 30_000 });
+  main = () => 'f'.repeat(40);
+  await expect(live.doctor(loaded)).resolves.toMatchObject({ ready: false, checks: expect.arrayContaining([
+    expect.objectContaining({ name: 'date-fns-remote-main', ready: false }),
+  ]) });
+  await expect(prepare()).rejects.toThrow('DATE_FNS_REMOTE_MAIN_STALE');
+  main = () => { throw new TypeError('offline'); };
+  await expect(live.doctor(loaded)).resolves.toMatchObject({ ready: true });
+  await expect(prepare()).resolves.toMatchObject({ targetRevision: revision });
+});
+
+it('stops before creating work directories when a pinned issue is explicitly fixed on main', async () => {
+  env['SONAR_TOKEN'] = 'fixture_sonar';
+  const fetch = vi.fn<typeof globalThis.fetch>(async input => {
+    const url = new URL(String(input));
+    const paging = { pageIndex: 1, pageSize: 100, total: 1 };
+    if (url.pathname === '/api/project_analyses/search') return Response.json({ paging, analyses: [{ key: 'scan', revision }] });
+    expect(url.searchParams.get('branch')).toBe('main');
+    expect(url.searchParams.get('issues')).toBe(formatIssue);
+    return Response.json({ paging, issues: [{ ...issue(formatIssue), status: 'CLOSED', resolution: 'FIXED' }] });
+  });
+  const live = createDateFnsLivePorts({ env, fetch });
+  await expect(live.prepare({ settings: await settings('run', '--issue', formatIssue), dbPath: join(root, 'state.sqlite'),
+    deadline: Date.now() + 30_000 })).rejects.toThrow('DATE_FNS_ISSUE_ALREADY_RESOLVED');
+  await expect(stat(join(root, 'date-fns-work'))).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it.each([[503, 4], [401, 1]] as const)('bounds retries for Sonar HTTP %s to %s calls', async (status, calls) => {
+  delete options['snapshot'];
+  env['SONAR_TOKEN'] = 'fixture_sonar';
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(null, { status }));
+  const sleep = vi.fn<(ms: number) => Promise<void>>().mockResolvedValue(undefined);
+  const live = createDateFnsLivePorts({ env, fetch, sleep });
+  await expect(live.inventory!(await settings('discover'))).rejects.toMatchObject({ reason: status === 503 ? 'TRANSIENT' : 'AUTHENTICATION' });
+  expect(fetch).toHaveBeenCalledTimes(calls);
+  expect(sleep.mock.calls.flat()).toEqual(status === 503 ? [250, 500, 1000] : []);
 });

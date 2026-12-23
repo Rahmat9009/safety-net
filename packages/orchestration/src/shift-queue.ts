@@ -169,10 +169,42 @@ export class ShiftQueueStore {
       // Also respect unexpired job leases from before the shift-lease migration.
       const updated = this.db.prepare(`UPDATE m6_queue_shifts SET coordinator_id = ?, shift_lease_token = ?, shift_lease_expires_at_ms = ?
         WHERE shift_id = ? AND (shift_lease_expires_at_ms IS NULL OR shift_lease_expires_at_ms <= ?)
-        AND NOT EXISTS (SELECT 1 FROM m6_queue_jobs WHERE shift_id = ? AND status = 'leased' AND lease_expires_at_ms > ?)`)
-        .run(workerId, shiftLeaseToken, shiftLeaseExpiresAtMs, shiftId, nowMs, shiftId, nowMs);
+        AND NOT EXISTS (SELECT 1 FROM m6_queue_shifts other
+          WHERE other.target_repo = m6_queue_shifts.target_repo COLLATE NOCASE AND (
+            (other.shift_id <> m6_queue_shifts.shift_id AND other.shift_lease_expires_at_ms > ?) OR
+            EXISTS (SELECT 1 FROM m6_queue_jobs j WHERE j.shift_id = other.shift_id AND j.status = 'leased' AND j.lease_expires_at_ms > ?)))`)
+        .run(workerId, shiftLeaseToken, shiftLeaseExpiresAtMs, shiftId, nowMs, nowMs, nowMs);
       return updated.changes ? { shiftId, workerId, shiftLeaseToken, shiftLeaseExpiresAtMs } : undefined;
     });
+  }
+
+  /** Only call with exclusive OS ownership and proof that this shift's prior PID died. */
+  reclaimDeadCoordinatorLease(shiftId: string, nowMs: number): boolean {
+    key.parse(shiftId);
+    time.parse(nowMs);
+    const marker = createShiftCheckpoint({ reason: 'RECOVER_ABANDONED_ATTEMPT' });
+    return this.transaction(() => {
+      const shift = this.db.prepare(`UPDATE m6_queue_shifts SET coordinator_id = NULL, shift_lease_token = NULL,
+        shift_lease_expires_at_ms = NULL WHERE shift_id = ? AND shift_lease_expires_at_ms IS NOT NULL`).run(shiftId);
+      const jobs = this.db.prepare(`UPDATE m6_queue_jobs SET ${clearLease}, retry_at_ms = NULL,
+        status = CASE WHEN attempt >= max_attempts THEN 'dead_letter' ELSE 'queued' END,
+        outcome_reason = CASE WHEN attempt >= max_attempts THEN 'ATTEMPTS_EXHAUSTED' ELSE NULL END,
+        checkpoint_json = CASE WHEN checkpoint_sha256 IS NULL THEN COALESCE(checkpoint_json, ?) ELSE checkpoint_json END,
+        checkpoint_sha256 = CASE WHEN checkpoint_json IS NULL THEN COALESCE(checkpoint_sha256, ?) ELSE checkpoint_sha256 END
+        WHERE shift_id = ? AND status = 'leased'`).run(marker.checkpointJson, marker.checkpointSha256, shiftId);
+      return Boolean(shift.changes || jobs.changes);
+    });
+  }
+
+  remainingShiftLeaseMs(shiftId: string, nowMs: number): number | undefined {
+    const expires = this.db.prepare('SELECT shift_lease_expires_at_ms AS expires FROM m6_queue_shifts WHERE shift_id = ?')
+      .get(key.parse(shiftId))?.['expires'];
+    return typeof expires === 'number' && expires > nowMs ? expires - nowMs : undefined;
+  }
+
+  holdsShiftLease(input: z.input<typeof coordinator>): boolean {
+    const { shiftId, workerId, shiftLeaseToken, nowMs } = coordinator.parse(input);
+    return this.shiftExpiration(shiftId, workerId, shiftLeaseToken) > nowMs;
   }
 
   releaseShiftLease(input: z.input<typeof coordinator>): boolean {
@@ -212,7 +244,7 @@ export class ShiftQueueStore {
         if (!row) return undefined;
         const payload = work(row);
         let checkpoint: ShiftCheckpoint | undefined;
-        try { checkpoint = this.checkpoint(row); }
+        try { checkpoint = ShiftQueueStore.checkpoint(row); }
         catch (error) {
           if (!(error instanceof ShiftQueueError) || error.code !== 'CORRUPT_CHECKPOINT') throw error;
           // Preserve the bad evidence for diagnosis; never run another attempt from it.
@@ -251,9 +283,9 @@ export class ShiftQueueStore {
       const { checkpointJson, checkpointSha256 } = verifyCheckpoint(receipt.checkpointJson, receipt.checkpointSha256);
       const remoteOutage = receipt.reason === 'TRANSIENT' || receipt.reason === 'RATE_LIMITED';
       const defer = receipt.status === 'backoff' && !receipt.terminal && (remoteOutage || transientRetries < maxTransientRetries);
-      // Cap our own backoff, not a server's Retry-After. The dispatcher caps the wait at shift cutoff.
       const retryAt = defer ? Math.min(Number.MAX_SAFE_INTEGER,
-        nowMs + Math.max(Math.min(300_000, 5_000 * 2 ** Math.min(6, transientRetries)), receipt.retryAfterMs ?? 0)) : null;
+        nowMs + Math.max(Math.min(300_000, 5_000 * 2 ** Math.min(6, transientRetries)),
+          Math.min(MAX_RETRY_AFTER_MS, receipt.retryAfterMs ?? 0))) : null;
       const status = receipt.status === 'succeeded' || receipt.status === 'held' ? 'succeeded' :
         defer || (receipt.status === 'failed' && !receipt.terminal && attempt < maxAttempts) ? 'queued' : 'dead_letter';
       // Deferrals do not consume an ordinary attempt; the externally visible attempt still advances.
@@ -282,11 +314,16 @@ export class ShiftQueueStore {
   }
 
   readVerifiedCheckpoint(jobKey: string): ShiftCheckpoint | undefined {
-    const row = this.db.prepare('SELECT checkpoint_json, checkpoint_sha256 FROM m6_queue_jobs WHERE job_key = ?').get(key.parse(jobKey));
-    return row && this.checkpoint(row);
+    return ShiftQueueStore.readVerifiedCheckpoint(this.db, jobKey);
   }
 
-  private checkpoint(row: Record<string, SQLOutputValue>): ShiftCheckpoint | undefined {
+  static readVerifiedCheckpoint(db: DatabaseSync, jobKey: string): ShiftCheckpoint | undefined {
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='m6_queue_jobs'").get()) return undefined;
+    const row = db.prepare('SELECT checkpoint_json, checkpoint_sha256 FROM m6_queue_jobs WHERE job_key = ?').get(key.parse(jobKey));
+    return row && ShiftQueueStore.checkpoint(row);
+  }
+
+  private static checkpoint(row: Record<string, SQLOutputValue>): ShiftCheckpoint | undefined {
     if (row['checkpoint_json'] === null && row['checkpoint_sha256'] === null) return undefined;
     return verifyCheckpoint(row['checkpoint_json'], row['checkpoint_sha256']);
   }
@@ -372,6 +409,8 @@ function failureCheckpoint(reason: 'EXECUTION_THROWN' | 'CORRUPT_CHECKPOINT'): S
   return { status: 'failed', reason, ...(reason === 'CORRUPT_CHECKPOINT' ? { terminal: true } : {}), ...createShiftCheckpoint({ reason }) };
 }
 
+const MAX_RETRY_AFTER_MS = 1_800_000;
+
 export type ShiftDispatchStatus = 'drained' | 'cutoff' | 'deferred' | 'busy' | 'lease_lost';
 export class ShiftDispatchCutoff extends Error {}
 
@@ -387,17 +426,18 @@ export async function dispatchShiftQueue({ store, shiftId, workerId, now, stopBe
 }): Promise<ShiftDispatchStatus> {
   if (stopBeforeMs !== undefined) time.parse(stopBeforeMs);
   const cutoff = () => stopBeforeMs !== undefined && now() >= stopBeforeMs;
-  if (cutoff()) return 'cutoff';
-  const owned = store.acquireShiftLease({ shiftId, workerId, nowMs: now() });
+  let lastLeaseRenewMs = now();
+  const owned = store.acquireShiftLease({ shiftId, workerId, nowMs: lastLeaseRenewMs });
   if (!owned) return 'busy';
   try {
     for (;;) {
       const claimTime = now();
+      if (!store.holdsShiftLease({ ...owned, nowMs: claimTime })) return 'lease_lost';
       if (cutoff()) return 'cutoff';
       const lease = store.claimNextJob({ ...owned, nowMs: claimTime, stopBeforeMs }, now);
       if (!lease) {
         const at = now();
-        if (!store.renewShiftLease({ ...owned, nowMs: at })) return 'lease_lost';
+        if (!store.holdsShiftLease({ ...owned, nowMs: at })) return 'lease_lost';
         if (cutoff()) return 'cutoff';
         const jobs = store.listJobs(shiftId, at);
         if (jobs.some(entry => entry.status === 'leased')) return 'lease_lost';
@@ -405,14 +445,20 @@ export async function dispatchShiftQueue({ store, shiftId, workerId, now, stopBe
         if (!queued.length) return 'drained';
         if (stopBeforeMs === undefined) return 'deferred';
         const next = Math.min(...queued.map(entry => entry.retryAfterMs ?? 0));
-        // Renew during long waits and never let an expired coordinator seal the shift.
-        const wait = Math.min(next, stopBeforeMs - at, leaseTtl / 4);
-        if (wait > 0) await sleep(wait);
-        if (!store.renewShiftLease({ ...owned, nowMs: now() })) return 'lease_lost';
+        const retryAt = at + next;
+        for (let tick = at; tick < retryAt && tick < stopBeforeMs; tick = now()) {
+          if (tick - lastLeaseRenewMs >= leaseTtl / 2) {
+            if (!store.renewShiftLease({ ...owned, nowMs: tick })) return 'lease_lost';
+            lastLeaseRenewMs = tick;
+          }
+          await sleep(Math.min(retryAt - tick, stopBeforeMs - tick, Math.max(1, lastLeaseRenewMs + leaseTtl / 2 - tick)));
+        }
         continue;
       }
       const status = await executeLeasedJob(store, lease, now, execute, cutoff);
       if (status) return status;
+      lastLeaseRenewMs = now();
+      if (!store.renewShiftLease({ ...owned, nowMs: lastLeaseRenewMs })) return 'lease_lost';
     }
   } finally { store.releaseShiftLease({ ...owned, nowMs: now() }); }
 }

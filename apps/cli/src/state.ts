@@ -10,7 +10,7 @@ import { CliError } from './options.js';
 
 export const schemaVersion = 3;
 const exclusions = z.array(z.strictObject({ issue: z.string(), caseId: z.string(), symbol: z.string().optional(),
-  reason: z.enum(['ISSUE_EXCLUDED_BY_CONFIG', 'ISSUE_ALREADY_PUBLISHED', 'ISSUE_ALREADY_MERGED', 'ISSUE_PUBLICATION_RECONCILIATION_REQUIRED']) }));
+  reason: z.enum(['ISSUE_EXCLUDED_BY_CONFIG', 'ISSUE_ALREADY_PUBLISHED', 'ISSUE_ALREADY_MERGED', 'ISSUE_CLOSED_UNMERGED', 'ISSUE_PUBLICATION_RECONCILIATION_REQUIRED']) }));
 export type ShiftExclusion = z.infer<typeof exclusions>[number];
 const schema = z.object({ shift_id: z.string(), queue_id: z.string(), mode: z.enum(shiftModes), target: z.enum(['boundary', 'date-fns']),
   repo: z.string(), revision: z.string(), started_ms: z.int(), deadline_ms: z.int(), max_cases: z.int(),
@@ -71,16 +71,27 @@ export async function openState(root: string, mode: ShiftMode) {
 }
 export type State = Awaited<ReturnType<typeof openState>>;
 
-export function withOwner<T>(state: State, id: string, execute: () => Promise<T>): Promise<T> {
+export async function withOwner<T>(state: State, id: string,
+  execute: (recovery: { reclaimedDeadOwner: boolean }) => Promise<T>): Promise<T> {
   const { db } = state;
   const owner = randomUUID();
-  transaction(db, () => {
-    const row = db.prepare('SELECT pid FROM cli_shift_owners WHERE shift_id=?').get(id);
-    if (typeof row?.['pid'] === 'number' && processExists(row['pid'])) throw busy();
-    db.prepare(`INSERT INTO cli_shift_owners VALUES (?, ?, ?) ON CONFLICT(shift_id)
-      DO UPDATE SET owner=excluded.owner, pid=excluded.pid`).run(id, owner, process.pid);
+  let reclaimedDeadOwner = false;
+  const acquired = transaction(db, () => {
+    let occupied = false;
+    for (const row of db.prepare('SELECT shift_id, pid FROM cli_shift_owners').all()) {
+      const { shift_id: shiftId, pid } = row;
+      if (typeof pid !== 'number' || pid <= 0 || processExists(pid)) { occupied = true; continue; }
+      if (typeof shiftId !== 'string') throw busy();
+      db.prepare('DELETE FROM cli_shift_owners WHERE shift_id=?').run(shiftId);
+      if (shiftId === id) reclaimedDeadOwner = true;
+    }
+    if (occupied) return false;
+    db.prepare('INSERT INTO cli_shift_owners VALUES (?, ?, ?)').run(id, owner, process.pid);
+    return true;
   });
-  return execute().finally(() => { db.prepare('DELETE FROM cli_shift_owners WHERE shift_id=? AND owner=?').run(id, owner); });
+  if (!acquired) throw busy();
+  try { return await execute({ reclaimedDeadOwner }); }
+  finally { db.prepare('DELETE FROM cli_shift_owners WHERE shift_id=? AND owner=?').run(id, owner); }
 }
 
 const select = 'SELECT * FROM cli_shifts';
@@ -88,8 +99,9 @@ export function readRow(db: DatabaseSync, id: string): RunRow | undefined {
   const raw = db.prepare(`${select} WHERE shift_id=?`).get(id);
   return raw && schema.parse(raw);
 }
-export function priorLiveShifts(state: State, repo: string, id: string): RunRow[] {
-  return state.db.prepare(`${select} WHERE mode = 'live' AND repo = ? COLLATE NOCASE AND shift_id <> ? ORDER BY started_ms DESC, shift_id`)
+export function priorLiveShifts(db: DatabaseSync, repo: string, id: string): RunRow[] {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='cli_shifts'").get()) return [];
+  return db.prepare(`${select} WHERE mode = 'live' AND repo = ? COLLATE NOCASE AND shift_id <> ? ORDER BY started_ms DESC, shift_id`)
     .all(repo, id).map(value => schema.parse(value));
 }
 
