@@ -1,6 +1,7 @@
 import { evaluateProof } from '@safety-net/mutation';
 import { z } from 'zod';
 import { permissionDecisionSnapshotSchema } from '../../domain/src/permission-decision-evidence.js';
+import { InvestigatorDiagnosisSchema } from '../../domain/src/investigator-diagnosis.js';
 import type { PublicChallengeResult } from '../../challenger/src/index.js';
 import type { HistoryRecord } from '../../history/src/historian.js';
 import type { ReviewRecord } from './gatekeeper-types.js';
@@ -29,7 +30,7 @@ export const publicCaseReceiptSchema = z.strictObject({
     category: z.enum(['NONE', 'BEHAVIOR_DIFFERENCE', 'EVIDENCE_INSUFFICIENT']),
     plannedDistinct: count.optional(), comparisons: z.strictObject({ historical: count, public: count, hidden: count }) }).optional(),
   faults: z.array(fault).optional(), review: review.optional(), tirionSessions: z.array(tirionSessionReceipt).optional(),
-  permissionDecisionSnapshot: permissionDecisionSnapshotSchema.optional(),
+  permissionDecisionSnapshot: permissionDecisionSnapshotSchema.optional(), diagnosis: InvestigatorDiagnosisSchema.optional(),
 });
 export type PublicCaseReceipt = z.infer<typeof publicCaseReceiptSchema>;
 export type TirionSessionReceipt = z.infer<typeof tirionSessionReceipt>;

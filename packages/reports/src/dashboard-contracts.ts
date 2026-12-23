@@ -1,4 +1,5 @@
 import type { AgentRole } from '@safety-net/domain';
+import type { InvestigatorDiagnosis } from '../../domain/src/investigator-diagnosis.js';
 import type { PermissionDecisionSnapshot, RecordedPermissionDecision } from '../../domain/src/permission-decision-evidence.js';
 import type { CaseEvidence, ShiftMode, Summary } from './model.js';
 import type { MutationProofProjection } from './mutation-proof-projection.js';
@@ -67,7 +68,7 @@ export interface WhatUnlockedTheFixProjection {
 export type MutationProofLabProjection = MutationProofProjection;
 
 export type InvestigatorDiagnosisSlot = Readonly<{ status: 'PENDING' | 'UNAVAILABLE'; detail: string }> |
-  Readonly<{ status: 'READY'; caseId: string; summary: string; evidence: readonly DashboardEvidenceLink[] }>;
+  Readonly<{ status: 'READY'; caseId: string; summary: string; evidence: readonly DashboardEvidenceLink[]; diagnosis?: InvestigatorDiagnosis }>;
 
 export interface ReviewQueueProjection {
   readonly items: readonly (DashboardCaseSummary & { readonly nextAction?: string; readonly prUrl?: string })[];

@@ -3,6 +3,11 @@ import { type AgentRole } from '@safety-net/domain';
 import { getRoleInstruction, ROLE_INSTRUCTIONS, ROLE_INSTRUCTION_DIGESTS, ROLE_POLICY_VERSION, SHARED_ROLE_POLICY }
   from './role-instructions.js';
 
+import { createInvestigatorAgent } from './investigator-role.js';
+
+const localProviders = new WeakSet<object>();
+export const isLocalInvestigatorProvider = (provider: object): boolean => localProviders.has(provider);
+
 const defaultModel = 'qwen3:4b-instruct-2507-q4_K_M';
 const defaultBaseUrl = 'http://127.0.0.1:11434';
 const deterministicModel = 'safety-net-deterministic-only'; // Never registered as a model provider.
@@ -35,8 +40,10 @@ export function createLocalOllamaProvider(options: LocalOllamaOptions = {}) {
   if (!Number.isSafeInteger(numCtx) || numCtx <= 0) throw new Error('INVALID_OLLAMA_CONTEXT');
   const origin = loopbackOrigin(baseUrl);
   const fetchLocal = globalThis.fetch;
-  return createOllamaChatProvider({ model, baseUrl: origin, numCtx, ...(id === undefined ? {} : { id }),
+  const provider = createOllamaChatProvider({ model, baseUrl: origin, numCtx, ...(id === undefined ? {} : { id }),
     billing: 'free', totalTimeoutMs: 300_000, fetch: (input, init) => fetchLocal(input, { ...init, redirect: 'error' }) });
+  localProviders.add(provider);
+  return provider;
 }
 
 export interface SafetyNetAgentOptions {
@@ -44,6 +51,8 @@ export interface SafetyNetAgentOptions {
   readonly modelId?: string;
   /** Disable all model tools for a standalone decision over already collected evidence. */
   readonly evidenceOnly?: boolean;
+  /** Opt into the ninth agent without changing any existing eight-role workflow or binding. */
+  readonly includeInvestigator?: boolean;
 }
 
 export function createSafetyNetAgents(options: SafetyNetAgentOptions = {}) {
@@ -64,5 +73,6 @@ export function createSafetyNetAgents(options: SafetyNetAgentOptions = {}) {
       metadata: { crew, modelBacked, deterministicOnly, roleDigest: ROLE_INSTRUCTION_DIGESTS[role], allowedTools: [...allowedTools] },
     });
   });
+  if (options.includeInvestigator) agents.push(createInvestigatorAgent(modelId));
   return { agents, policyVersion: ROLE_POLICY_VERSION, roleDigests: ROLE_INSTRUCTION_DIGESTS };
 }

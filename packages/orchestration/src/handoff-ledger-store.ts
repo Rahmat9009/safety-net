@@ -4,6 +4,8 @@ import { z } from 'zod';
 import { canonicalSerialize, sha256Hex } from '../../challenger/src/plan.js';
 import { artifactDigestSchema, HandoffSchema, resolveAllowedArtifacts, validateHandoff, type HandoffContext } from './handoff.js';
 import { secureJournalFile } from './journal-sqlite-file.js';
+import { InvestigatorReceiptStore } from './investigator-receipts.js';
+import { INVESTIGATOR_ARTIFACT } from './investigator-role.js';
 
 const id = z.string().min(1).max(160);
 const artifact = z.strictObject({ caseId: id, revision: id, kind: id, digest: artifactDigestSchema, producerRole: AgentRoleSchema });
@@ -73,6 +75,8 @@ export class HandoffLedgerStore {
 
   close(): void { this.db.close(); }
 
+  investigatorReceipts(): InvestigatorReceiptStore { return new InvestigatorReceiptStore(this.db); }
+
   /** Called by an evidence producer, not during envelope intake. Multiple producers may record the same bytes. */
   recordArtifact(input: RecordedArtifact): void {
     const { caseId, revision, digest, kind, producerRole } = artifact.parse(input);
@@ -138,8 +142,13 @@ export class HandoffLedgerStore {
       const { envelope, state, recordedAtMs } = parsed.data;
       const { shiftId, caseId, revision, deadline, remainingBudget } = envelope;
       const allowedArtifacts = this.listAllowedArtifacts(context?.caseId ?? caseId, context?.revision ?? revision);
-      validateHandoff(envelope, { shiftId, caseId, revision, jobKey, deadline, remainingBudget, ...context,
-        state, now: recordedAtMs, allowedArtifacts });
+      const requested = context?.investigatorEvidenceDigest;
+      const publicArtifact = envelope.receiver === 'Investigator' && requested && this.db.prepare(`SELECT 1 FROM m55_handoff_artifacts
+        WHERE case_id = ? AND revision = ? AND digest = ? AND kind = ? AND producer_role = 'Reporter'`)
+        .get(caseId, revision, requested, INVESTIGATOR_ARTIFACT);
+      const { investigatorEvidenceDigest: _requested, ...legacyContext } = context ?? {};
+      validateHandoff(envelope, { shiftId, caseId, revision, jobKey, deadline, remainingBudget, ...legacyContext,
+        state, now: recordedAtMs, allowedArtifacts, ...(publicArtifact ? { investigatorEvidenceDigest: requested! } : {}) });
       this.db.prepare('INSERT INTO m55_handoff_receipts (job_key, case_id, revision, payload) VALUES (?, ?, ?, ?)')
         .run(jobKey, caseId, revision, canonicalSerialize(parsed.data));
       return parsed.data;
