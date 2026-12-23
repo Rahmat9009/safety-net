@@ -9,6 +9,7 @@ import { RemoteError } from '@safety-net/integrations';
 import { fixture as gatekeeperFixture, newState, policy } from '../../../tests/fixtures/gatekeeper-platform.js';
 import { buildChallengePlan, environmentDigest, PrivateChallengeStore } from '../../challenger/src/index.js';
 import { parseStrykerReport, type MutatedRun, type SuiteRun } from '../../mutation/src/index.js';
+import { validateTestEdit } from '../../workers/src/index.js';
 import { digestText, GatekeeperStore, NetBuildersStore, PublicationController, runDebtSurgeons, runNetBuilders,
   type NetBuildersOptions, type PublicationRequest } from './index.js';
 import { proverKey, repairKey, type AcceptedRepair } from './publication-evidence.js';
@@ -248,10 +249,23 @@ it('Net Builder requires a read then a tail-only patch and exposes only public f
     expect(JSON.parse(prompt)).toMatchObject({
       file: testPath, lineCount: count, tailSlice: { start_line: count - 20, end_line: count },
       tailAnchor: Array.from({ length: 15 }, (_, i) => ({ line: count - 14 + i, text: `// tail filler ${i + 26}` })),
-      action: expect.stringMatching(/apply_patch.*strictly after.*exact testId.*exact calibrated args.*\.toBe\(/u),
+      action: expect.stringMatching(/apply_patch.*strictly after.*exact testId.*exact calibrated args.*individual positional arguments.*never use JavaScript spread syntax \(\.\.\.\).*\.toBe\(/u),
       examples: [{ input: '[5]', expected: 'long', test: { testId: edge, callStyle: 'spread' } }],
       contract: contractId, decision: decisionId, symbol: 'distanceLabel', sourceHash: options.finding.sourceHash,
     });
+    expect(JSON.parse(prompt).action).not.toContain('spread the JSON array');
+    expect(() => validateTestEdit(
+      original,
+      `${original}test('${edge}', () => expect(distanceLabel(...[5])).toBe('long'));\n`,
+      './boundary.js',
+      'distanceLabel',
+    )).toThrow('UNSUPPORTED_ASSERTION');
+    expect(validateTestEdit(
+      original,
+      `${original}test('${edge}', () => expect(distanceLabel(5)).toBe('long'));\n`,
+      './boundary.js',
+      'distanceLabel',
+    )).toEqual([edge]);
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 60_000);
 

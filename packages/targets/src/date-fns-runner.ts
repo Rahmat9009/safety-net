@@ -17,7 +17,34 @@ const manifest = z.object({ version: string.optional(), scripts: z.record(string
 const report = z.object({ success: z.boolean(), testResults: z.array(z.object({ name: string, assertionResults: z.array(z.object({
   title: string, fullName: string, status: string, failureMessages: z.array(string),
 })) })) });
-type Assertion = z.infer<typeof report>['testResults'][number]['assertionResults'][number] & { id: string };
+type RawAssertion = z.infer<typeof report>['testResults'][number]['assertionResults'][number];
+type Assertion = RawAssertion & { id: string };
+
+function nameAssertions(assertions: readonly RawAssertion[]): Assertion[] {
+  const titleCounts = new Map<string, number>();
+  for (const assertion of assertions) {
+    titleCounts.set(assertion.title, (titleCounts.get(assertion.title) ?? 0) + 1);
+  }
+  const baseId = (item: RawAssertion) => titleCounts.get(item.title) === 1 ? item.title : item.fullName;
+  const baseCounts = new Map<string, number>();
+  for (const assertion of assertions) {
+    const base = baseId(assertion);
+    baseCounts.set(base, (baseCounts.get(base) ?? 0) + 1);
+  }
+  const occurrences = new Map<string, number>();
+  const named: Assertion[] = assertions.map(item => {
+    const base = baseId(item);
+    if (!base.trim() || baseCounts.get(base) === 1) return { ...item, id: base };
+    const occurrence = (occurrences.get(base) ?? 0) + 1;
+    occurrences.set(base, occurrence);
+    return { ...item, id: `${base} [#${occurrence}]` };
+  });
+  const ids = named.map(item => item.id);
+  if (!ids.every(id => id.trim()) || new Set(ids).size !== ids.length) {
+    throw new Error('DATE_FNS_SUITE_UNVERIFIED');
+  }
+  return named;
+}
 
 const inside = (root: string, path: string) => {
   const rel = relative(root, path);
@@ -158,10 +185,7 @@ export async function runVitest(target: TargetRun, input: Pick<SuiteRun, 'enviro
   const scoped = observed.testResults.filter(suite => suite.name === join(target.root, input.testPath));
   if (observed.success !== passed || scoped.length !== 1 || (!input.fullProject && observed.testResults.length !== 1) ||
       !scoped[0]?.assertionResults.length) throw new Error('DATE_FNS_SUITE_UNVERIFIED');
-  const assertions = scoped[0].assertionResults;
-  const counts = new Map<string, number>();
-  for (const assertion of assertions) counts.set(assertion.title, (counts.get(assertion.title) ?? 0) + 1);
-  const named: Assertion[] = assertions.map(item => ({ ...item, id: counts.get(item.title) === 1 ? item.title : item.fullName }));
+  const named = nameAssertions(scoped[0].assertionResults);
   const run: SuiteRun & { startedAtMs: number } = { runId, startedAtMs, environment: input.environment, sourceTree: input.sourceTree,
     testTree: input.testTree, collected: named.map(item => item.id), executed: named.filter(item => ['passed', 'failed'].includes(item.status))
       .map(item => item.id), fullSuite: true, outcome: passed ? 'PASS' : 'FAIL' };
