@@ -1,4 +1,6 @@
+import { generateKeyPairSync } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
+import { githubAppToken } from './github-app.js';
 import { branchForCase, branchForPublication, GitHubClient, hasIssueMarker, renderReview, verificationCheckName } from './github.js';
 
 import { JsonApi, RemoteError } from './http.js';
@@ -231,4 +233,20 @@ it('ignores comments and other users, but rejects newer owner vetoes and missing
   await expect(github.ownerApprovalAt(4, headSha, 2, cutoff)).resolves.toMatchObject({ id: 1 });
   for (let i = 0; i < 3; i++) await expect(github.ownerApprovalAt(4, headSha, 2, cutoff)).resolves.toBeUndefined();
   await expect(github.ownerApprovalAt(4, headSha, 2, 'invalid')).resolves.toBeUndefined();
+});
+
+it('accepts 390-char dotted GitHub App installation tokens while rejecting unsafe characters', async () => {
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const dotted = `ghs_${'a'.repeat(180)}.${'b'.repeat(180)}-${'c'.repeat(24)}`;
+  expect(dotted).toHaveLength(390);
+  const expiresAt = '2099-01-01T00:00:00Z';
+  const mintWith = (token: string) => githubAppToken({
+    repo, allowlist: [repo.toLowerCase()], upstream: ['date-fns/date-fns'], appId: 123, installationId: 456,
+    privateKey: async () => privateKey, now: () => 1_000,
+    fetch: vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ token, expires_at: expiresAt })),
+  });
+  await expect(mintWith(dotted)()).resolves.toBe(dotted);
+  for (const invalid of ['ghs_bad token', 'ghs_bad@token', 'ghs_bad/token']) {
+    await expect(mintWith(invalid)()).rejects.toThrow('INVALID_RESPONSE');
+  }
 });

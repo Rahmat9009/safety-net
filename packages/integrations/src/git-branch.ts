@@ -29,7 +29,7 @@ function pushError(error: unknown, stderr: string, stdout: string, injected: boo
 /** Use only a trusted, controller-owned Git object database (never a writer's checkout or its .git config). */
 export function createGitBranchPublisher(config: { directory: string; repo: string; allowlist: readonly string[];
   upstream: readonly string[]; token: string; gitExecutable?: string; run?: GitRunner }): BranchPublisher {
-  if (!isAbsolute(config.directory) || !/^[a-zA-Z0-9_]{1,500}$/.test(config.token)) throw new RemoteError('UNAPPROVED_TARGET');
+  if (!isAbsolute(config.directory) || !/^[a-zA-Z0-9_.-]{1,1000}$/u.test(config.token)) throw new RemoteError('UNAPPROVED_TARGET');
   const repo = assertApprovedTarget(config.repo, config.allowlist, config.upstream);
   const executable = config.gitExecutable ?? '/usr/bin/git';
   if (executable !== '/usr/bin/git' && executable !== '/bin/git') throw new RemoteError('UNAPPROVED_TARGET');

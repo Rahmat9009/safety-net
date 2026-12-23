@@ -77,6 +77,20 @@ it.each(['git', './git', join(tmpdir(), 'git-override', 'git'), '/usr/local/bin/
   expect(execFile).not.toHaveBeenCalled();
 });
 
+it('accepts a 390-char dotted installation token while rejecting whitespace, @, and /', async () => {
+  const dotted = `ghs_${'a'.repeat(180)}.${'b'.repeat(180)}-${'c'.repeat(24)}`;
+  expect(dotted).toHaveLength(390);
+  const run = vi.fn<NonNullable<Parameters<typeof createGitBranchPublisher>[0]['run']>>().mockResolvedValue(undefined);
+  const publish = createGitBranchPublisher({ ...config, directory: '/fixture/controller', token: dotted, run });
+  await expect(publish(repo, { branch, head: 'a'.repeat(40) })).resolves.toBeUndefined();
+  expect(run.mock.calls.at(-1)?.[1]?.env?.['GIT_CONFIG_VALUE_0'])
+    .toBe(`Authorization: Basic ${Buffer.from(`x-access-token:${dotted}`).toString('base64')}`);
+  for (const invalid of ['ghs_bad token', 'ghs_bad@token', 'ghs_bad/token']) {
+    expect(() => createGitBranchPublisher({ ...config, directory: '/fixture/controller', token: invalid, run }))
+      .toThrow('UNAPPROVED_TARGET');
+  }
+});
+
 it.each([undefined, '/usr/bin/git', '/bin/git'])('uses only the fixed Git executable (%s) and a minimal environment', async gitExecutable => {
   const { directory } = fixture();
   vi.stubEnv('PATH', join(tmpdir(), 'writable-fixture'));

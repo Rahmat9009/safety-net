@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { JsonApi, positiveInt, RemoteError } from './http.js';
 import { assertApprovedTarget } from './github-contract.js';
 
-const tokenResponse = z.object({ token: z.string().regex(/^[a-zA-Z0-9_]{1,500}$/u), expires_at: z.iso.datetime() });
+const tokenResponse = z.object({ token: z.string().regex(/^[a-zA-Z0-9_.-]{1,1000}$/u), expires_at: z.iso.datetime() });
 const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
 
 /** Acquire a repository-scoped installation token only when a controller operation needs it. */
