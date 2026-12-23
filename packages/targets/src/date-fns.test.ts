@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -8,9 +8,10 @@ import { SonarClient, type SonarIssue } from '@safety-net/integrations';
 import { evaluateProof } from '@safety-net/mutation';
 import { digestText, engineeringGate, mapCandidateFault, mappedFaultPassed, rankInventory, runMappedFaultCheck,
   type CandidateSnapshot, type FaultMapping } from '@safety-net/orchestration';
+import { validateCollectedTests } from '@safety-net/workers';
 import { createDateFnsAdapters, mapSonarIssuesToFindings, readDateFnsFindings } from './date-fns.js';
 import { exposedArguments, runTargetStryker } from './date-fns-proof.js';
-import { createTargetRunner } from './date-fns-runner.js';
+import { createTargetRunner, runVitest } from './date-fns-runner.js';
 
 const sourcePath = 'src/format/index.ts';
 const testPath = 'src/format/test.ts';
@@ -328,4 +329,196 @@ it('extracts every added public call, including Date inputs, without executing w
   expect(exposedArguments(baseTests, appended, 'format')).toEqual([[5], [new Date('2025-01-01T00:00:00.000Z'), 'PP']]);
   expect(() => exposedArguments(baseTests, `${tests}test('invalid', () => expect(format(process.env.SECRET)).toBe('no'));`, 'format'))
     .toThrow('UNSUPPORTED_ASSERTION');
+});
+
+type VitestAssertionFixture = { title: string; fullName: string; status: string; failureMessages: string[] };
+
+async function observeSyntheticVitest(
+  baseDir: string,
+  suitePath: string,
+  sourceFile: string,
+  assertionResults: readonly VitestAssertionFixture[],
+  trees: { sourceTree?: string; testTree?: string } = {},
+) {
+  const realRoot = await realpath(baseDir);
+  const projectRoot = join(realRoot, 'synthetic-project');
+  const outputDir = join(realRoot, 'synthetic-output');
+  await mkdir(projectRoot, { recursive: true });
+  await mkdir(outputDir, { recursive: true });
+  return runVitest({
+    root: projectRoot,
+    output: outputDir,
+    scripts: {},
+    vitestMajor: 1,
+    now: () => 1234,
+    execute: async (_file, args) => {
+      const outputArg = args.find(arg => arg.startsWith('--outputFile='));
+      if (!outputArg) throw new Error('MISSING_OUTPUT_FILE');
+      const passed = assertionResults.every(item => item.status !== 'failed');
+      await writeFile(outputArg.slice('--outputFile='.length), JSON.stringify({
+        success: passed,
+        testResults: [{ name: join(projectRoot, suitePath), assertionResults }],
+      }));
+      return { passed, stdout: '', stderr: '' };
+    },
+  }, {
+    testPath: suitePath,
+    sourcePath: sourceFile,
+    environment: 'fixture-env',
+    sourceTree: trees.sourceTree ?? 'src-hash',
+    testTree: trees.testTree ?? 'test-hash',
+  });
+}
+
+function parseLikeSuite(): VitestAssertionFixture[] {
+  const uniqueEntries: VitestAssertionFixture[] = Array.from({ length: 527 }, (_, index) => ({
+    title: `parse case ${index}`,
+    fullName: ` parse suite parse case ${index}`,
+    status: 'passed',
+    failureMessages: [],
+  }));
+  const duplicatePairs = [
+    'short date + short time',
+    'medium date + short time',
+    'long date + short time',
+    'full date + short time',
+  ];
+  const duplicateBlock = duplicatePairs.map(title => ({
+    title,
+    fullName: ` parse long format ${title}`,
+    status: 'passed',
+    failureMessages: [],
+  }));
+  const tailDistinctDuplicateTitles: VitestAssertionFixture[] = [
+    { title: 'works as expected', fullName: ' parse year works as expected', status: 'passed', failureMessages: [] },
+    { title: 'works as expected', fullName: ' parse month works as expected', status: 'passed', failureMessages: [] },
+    { title: 'tail case 1', fullName: ' parse tail case 1', status: 'passed', failureMessages: [] },
+    { title: 'tail case 2', fullName: ' parse tail case 2', status: 'passed', failureMessages: [] },
+  ];
+  return [...uniqueEntries, ...duplicateBlock, ...duplicateBlock, ...tailDistinctDuplicateTitles];
+}
+
+it('qualifies identical fullNames while keeping distinct fullNames and 539 parse identities stable across replay and additive edits', async () => {
+  const baselineAssertions = parseLikeSuite();
+  expect(baselineAssertions).toHaveLength(539);
+
+  const baseline = await observeSyntheticVitest(root, parseTests, parseEntry, baselineAssertions, {
+    sourceTree: 'src-original',
+    testTree: 'test-old',
+  });
+  expect(baseline.run.collected).toHaveLength(539);
+  expect(new Set(baseline.run.collected).size).toBe(539);
+  expect(baseline.run.executed).toEqual(baseline.run.collected);
+  expect(baseline.run.collected.slice(527, 535)).toEqual([
+    ' parse long format short date + short time [#1]',
+    ' parse long format medium date + short time [#1]',
+    ' parse long format long date + short time [#1]',
+    ' parse long format full date + short time [#1]',
+    ' parse long format short date + short time [#2]',
+    ' parse long format medium date + short time [#2]',
+    ' parse long format long date + short time [#2]',
+    ' parse long format full date + short time [#2]',
+  ]);
+  expect(baseline.run.collected.slice(535, 537)).toEqual([
+    ' parse year works as expected',
+    ' parse month works as expected',
+  ]);
+
+  const mutantReplay = await observeSyntheticVitest(root, parseTests, parseEntry, baselineAssertions, {
+    sourceTree: 'src-mutant',
+    testTree: 'test-old',
+  });
+  expect(mutantReplay.run.collected).toEqual(baseline.run.collected);
+  expect(mutantReplay.run.executed).toEqual(baseline.run.executed);
+
+  const addedTitle = 'rejects a prefixed numeric offset with X';
+  const additiveAssertions: VitestAssertionFixture[] = [
+    ...baselineAssertions,
+    { title: addedTitle, fullName: ` ${addedTitle}`, status: 'passed', failureMessages: [] },
+  ];
+  const additive = await observeSyntheticVitest(root, parseTests, parseEntry, additiveAssertions, {
+    sourceTree: 'src-original',
+    testTree: 'test-new',
+  });
+  expect(additive.run.collected).toHaveLength(540);
+  expect(additive.run.collected.at(-1)).toBe(addedTitle);
+  expect(additive.run.collected.slice(0, 539)).toEqual(baseline.run.collected);
+  expect(() => validateCollectedTests(baseline.run.collected, additive.run.collected, [addedTitle])).not.toThrow();
+
+  const mutantKilled = await observeSyntheticVitest(
+    root,
+    parseTests,
+    parseEntry,
+    [
+      ...baselineAssertions,
+      { title: addedTitle, fullName: ` ${addedTitle}`, status: 'failed', failureMessages: ['expected 1969 to deeply equal Invalid Date'] },
+    ],
+    { sourceTree: 'src-mutant', testTree: 'test-new' },
+  );
+  expect(mutantKilled.run.collected).toEqual(additive.run.collected);
+  expect(mutantKilled.failed.map(item => item.id)).toEqual([addedTitle]);
+});
+
+it('rejects missing assertions, skipped assertions, blank IDs, and literal occurrence-suffix collisions', async () => {
+  const baselineAssertions = parseLikeSuite();
+  const baseline = await observeSyntheticVitest(root, parseTests, parseEntry, baselineAssertions);
+  const addedTitle = 'rejects a prefixed numeric offset with X';
+
+  const droppedOneDuplicate = [
+    ...baselineAssertions.slice(0, 531),
+    ...baselineAssertions.slice(532),
+    { title: addedTitle, fullName: ` ${addedTitle}`, status: 'passed', failureMessages: [] },
+  ];
+  const missing = await observeSyntheticVitest(root, parseTests, parseEntry, droppedOneDuplicate);
+  expect(() => validateCollectedTests(baseline.run.collected, missing.run.collected, [addedTitle])).toThrow('COLLECTION_CHANGED');
+
+  const withSkipped = baselineAssertions.map((item, index) =>
+    index === 531 ? { ...item, status: 'skipped' } : item,
+  );
+  const skipped = await observeSyntheticVitest(root, parseTests, parseEntry, withSkipped);
+  expect(skipped.run.collected).toHaveLength(539);
+  expect(skipped.run.executed).toHaveLength(538);
+  expect(skipped.run.executed).not.toContain(' parse long format short date + short time [#2]');
+  expect(baseline.run.collected.every(id => skipped.run.executed.includes(id))).toBe(false);
+
+  await expect(observeSyntheticVitest(root, parseTests, parseEntry, [
+    { title: '', fullName: ' parse ', status: 'passed', failureMessages: [] },
+  ])).rejects.toThrow('DATE_FNS_SUITE_UNVERIFIED');
+
+  await expect(observeSyntheticVitest(root, parseTests, parseEntry, [
+    { title: '   ', fullName: '   ', status: 'passed', failureMessages: [] },
+    { title: '   ', fullName: '   ', status: 'passed', failureMessages: [] },
+  ])).rejects.toThrow('DATE_FNS_SUITE_UNVERIFIED');
+
+  await expect(observeSyntheticVitest(root, parseTests, parseEntry, [
+    { title: 'short date + short time', fullName: ' parse long format short date + short time', status: 'passed', failureMessages: [] },
+    { title: 'short date + short time', fullName: ' parse long format short date + short time', status: 'passed', failureMessages: [] },
+    { title: ' parse long format short date + short time [#1]', fullName: ' parse long format short date + short time [#1]', status: 'passed', failureMessages: [] },
+  ])).rejects.toThrow('DATE_FNS_SUITE_UNVERIFIED');
+});
+
+it('preserves all 108 existing format test identities unchanged', async () => {
+  const uniqueFormat: VitestAssertionFixture[] = Array.from({ length: 73 }, (_, index) => ({
+    title: `format unique ${index}`,
+    fullName: ` format format unique ${index}`,
+    status: 'passed',
+    failureMessages: [],
+  }));
+  const duplicateTitleDistinctFullName: VitestAssertionFixture[] = Array.from({ length: 35 }, (_, index) => ({
+    title: index < 20 ? 'works as expected' : '1 BC formats as 1',
+    fullName: ` format section ${index} ${index < 20 ? 'works as expected' : '1 BC formats as 1'}`,
+    status: 'passed',
+    failureMessages: [],
+  }));
+  const formatAssertions = [...uniqueFormat, ...duplicateTitleDistinctFullName];
+  expect(formatAssertions).toHaveLength(108);
+
+  const observed = await observeSyntheticVitest(root, testPath, sourcePath, formatAssertions);
+  const expectedIds = [
+    ...uniqueFormat.map(item => item.title),
+    ...duplicateTitleDistinctFullName.map(item => item.fullName),
+  ];
+  expect(observed.run.collected).toEqual(expectedIds);
+  expect(observed.run.executed).toEqual(expectedIds);
+  expect(observed.run.collected.some(id => /\[#\d+\]$/u.test(id))).toBe(false);
 });

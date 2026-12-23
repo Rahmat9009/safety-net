@@ -136,6 +136,33 @@ it('B08/B10: local-fixture safe refactor reaches PR_PENDING with independent com
   } finally { await rm(folder, { recursive: true, force: true }); }
 }, 50_000);
 
+it('includes the Sonar rule ID and sanitized finding message in the Fixer prompt', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'local-fixture-debt-finding-prompt-'));
+  try {
+    const { options, prompts } = await fixture(join(folder, 'm4.db'), 'distanceLabel');
+    const rawMessage = `\u001B[31m<b>Group parts</b>\u202E of \`the regex\`\n\tfor explicit precedence. ${'a'.repeat(300)}`;
+    const result = await runDebtSurgeons({
+      ...options,
+      findingRule: ' typescript:S5850 ',
+      findingMessage: rawMessage,
+      worker: async ({ prompt }) => {
+        prompts.push(prompt);
+        return { ...ok, code: 1 };
+      },
+    });
+    expect(result).toMatchObject({ state: 'HELD', reason: 'SOURCE_EDIT_REJECTED' });
+    expect(prompts).toHaveLength(1);
+    const parsed = JSON.parse(prompts[0]!) as { rule?: string; findingMessage?: string };
+    expect(parsed.rule).toBe('typescript:S5850');
+    expect(parsed.findingMessage).toBeDefined();
+    expect(parsed.findingMessage!.startsWith('Group parts of the regex for explicit precedence.')).toBe(true);
+    expect(parsed.findingMessage!.length).toBeLessThanOrEqual(240);
+    expect(parsed.findingMessage).not.toMatch(/[<`>\n\t]/u);
+    expect(parsed.findingMessage).not.toContain('\u001B');
+    expect(parsed.findingMessage).not.toContain('\u202E');
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
+
 function expectRevoked({ dbPath, permissionId }: DebtSurgeonsOptions) {
   const store = new NetBuildersStore(dbPath);
   try { expect(store.get(permissionId)).toMatchObject({ consumedAtMs: expect.any(Number), revokedAtMs: expect.any(Number) }); }

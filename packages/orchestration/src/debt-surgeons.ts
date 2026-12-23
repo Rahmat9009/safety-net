@@ -19,6 +19,8 @@ export interface DebtSurgeonsOptions {
   current: Omit<PermissionCheckContext, 'currentTimeMs'> & { approvedSpan: { start: number; end: number } };
   files: Readonly<Record<string, string>>;
   publicContract: string;
+  findingRule?: string;
+  findingMessage?: string;
   callStyle?: DifferentialOptions['callStyle'];
   /** Opt into the module graph rooted at the pinned public entrypoint. */
   entryPath?: string;
@@ -64,6 +66,37 @@ export interface RepairResult {
   reason?: string;
 }
 
+const MAX_FIXER_RULE_LENGTH = 120;
+const MAX_FIXER_MESSAGE_LENGTH = 240;
+
+function stripControlAndMarkup(input: string): string {
+  let out = '';
+  for (let index = 0; index < input.length; index++) {
+    const ch = input[index] ?? '';
+    const code = ch.codePointAt(0) ?? 0;
+    if (code === 0x1b && input[index + 1] === '[') {
+      index += 2;
+      while (index < input.length && !/[A-Za-z]/u.test(input[index] ?? '')) index++;
+      out += ' ';
+      continue;
+    }
+    const isControl = code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f);
+    const isBidi = (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069) || code === 0x200e || code === 0x200f;
+    if (isControl || isBidi) {
+      out += ' ';
+      continue;
+    }
+    out += ch;
+  }
+  return out.replaceAll(/<[^>]*>/gu, ' ').replaceAll(/[`<>]/gu, '').replaceAll(/\s+/gu, ' ').trim();
+}
+
+function sanitizeFindingField(value: string | undefined, maxLength: number): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = stripControlAndMarkup(value);
+  return cleaned ? cleaned.slice(0, maxLength).trimEnd() : undefined;
+}
+
 function transition(record: RepairResult, state: CaseState) {
   assertTransition(record.state, state);
   record.state = state;
@@ -83,6 +116,7 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
     environmentDigest(options.environment), options.publicContract, options.historyProbes, options.publicProbes,
     options.requiredHistory, options.mappedFaults, options.shrinkVersion, options.batchTimeoutMs, options.deadline,
     ...(options.callStyle === undefined && options.entryPath === undefined ? [] : [[options.callStyle, options.entryPath]]),
+    ...(options.findingRule === undefined && options.findingMessage === undefined ? [] : [[options.findingRule, options.findingMessage]]),
     ...(options.coordination ? [options.coordination.key] : []),
     ...(options.workerTimeoutMs === undefined ? [] : [options.workerTimeoutMs])]);
   const ctrl = new NetBuildersStore(options.dbPath);
@@ -153,6 +187,8 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
       if (!ctrl.consume(permit.permissionId, { ...options.current, currentTimeMs: now() })) {
         ctrl.revoke(permit.permissionId, now()); return null;
       }
+      const rule = sanitizeFindingField(options.findingRule ?? prover?.candidate.rule, MAX_FIXER_RULE_LENGTH);
+      const findingMessage = sanitizeFindingField(options.findingMessage ?? prover?.candidate.message, MAX_FIXER_MESSAGE_LENGTH);
       const prompt = JSON.stringify({ action: 'You MUST edit the target source file before replying. ' +
         'Inspect the numbered sourceContext around targetSpan; if needed, call read_slice on file with sourceSlice. Then call apply_patch with ' +
         '{"operations":[{"kind":"search_replace","path":"<file>",' +
@@ -162,6 +198,8 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
           'Change only the authorized region (a function body or private initializer, plus authorizedPrivateHelper if listed); preserve locked tests and public API. ') +
         'Step 3: only after apply_patch succeeds, reply "Done."',
         file: permit.approvedFile, symbol: permit.approvedSymbol, contract: options.publicContract,
+        ...(rule ? { rule } : {}),
+        ...(findingMessage ? { findingMessage } : {}),
         ...sourceSpanContext(options.files[permit.approvedFile]!, permit.approvedSpan),
         ...(permit.privateHelper ? { authorizedPrivateHelper: permit.privateHelper } : {}),
         ...(helperRegexBinding === undefined ? {} : { helperRegexBinding, publicEntry }),

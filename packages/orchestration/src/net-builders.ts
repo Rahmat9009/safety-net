@@ -184,8 +184,9 @@ export async function runNetBuilders(options: NetBuildersOptions) {
       'if you need to confirm the exact bytes, call read_slice on file with tailSlice. Use apply_patch search_replace on the exact ' +
       'last lines (omit line numbers), preserving those lines and every existing byte. Append a new it(...) or describe(...) block ' +
       'strictly after the entire original file, including its final }); when present. Do not use write_file, touch any other file, or call shell tools. ' +
-      'For each calibrated example, use the exact testId when specified and the exact calibrated args from input ' +
-      '(spread the JSON array as positional arguments if specified). Use expect(...).toBe(expected) for strings. ' +
+      'For each calibrated example, use the exact testId when specified and pass the exact calibrated args from input ' +
+      'as individual positional arguments (for example, symbol(arg1, arg2)); never use JavaScript spread syntax (...). ' +
+      'Use expect(...).toBe(expected) for strings. ' +
       'For a test with resultKind "date", use expect(...).toEqual(new Date(expected)) with the exact expected string. ' +
       'Reply "Done." only after apply_patch succeeds.',
       file: testPath, lineCount, tailSlice, tailAnchor: numberedLines(lines, Math.max(1, lineCount - 14), lineCount),

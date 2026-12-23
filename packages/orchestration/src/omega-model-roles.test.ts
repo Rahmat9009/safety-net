@@ -143,19 +143,47 @@ describe('model-backed Scout via Omega', () => {
   });
 
   it.each([
-    ['persistent malformed JSON', 'not JSON'],
-    ['hallucinated issue key', JSON.stringify({ ...scoutReply, selectedIssueKey: 'not-a-candidate' })],
-    ['unknown artifact reference', JSON.stringify({ ...scoutReply, artifactRefs: [unobserved] })],
-    ['attempted allowlist override', JSON.stringify({ ...scoutReply, allowedArtifacts: [unobserved] })],
-    ['empty reply', ''],
-  ])('holds on %s after one correction', async (_label, content) => {
+    ['persistent malformed JSON', 'not JSON', ['response: invalid_json']],
+    ['hallucinated issue key', JSON.stringify({ ...scoutReply, selectedIssueKey: 'not-a-candidate' }), ['selectedIssueKey: not_in_candidates']],
+    ['unknown artifact reference', JSON.stringify({ ...scoutReply, artifactRefs: [unobserved] }),
+      ['artifactRefs.0: invalid_format (copy an exact alias from allowedArtifacts)', 'artifactRefs.0: too_big (max 32 chars)']],
+    ['attempted allowlist override', JSON.stringify({ ...scoutReply, allowedArtifacts: [unobserved] }), ['response: unrecognized_keys']],
+    ['empty reply', '', ['response: invalid_final_response']],
+  ])('holds on %s after one correction with sanitized validation reasons', async (_label, content, validationReasons) => {
     const { input, generate, budgetStore } = setup();
     generate.mockResolvedValue({ content });
     await expect(runOmegaScout({ ...input, candidates: [candidate] })).resolves.toEqual({
-      status: 'HOLD', reason: 'INVALID_AGENT_OUTPUT', roleDigest: getRoleDigest('Scout'), attempts: 2,
+      status: 'HOLD', reason: 'INVALID_AGENT_OUTPUT', roleDigest: getRoleDigest('Scout'), attempts: 2, validationReasons,
     });
     expect(generate).toHaveBeenCalledTimes(2);
     expect(kinds(budgetStore)).toEqual(['omega', 'schema_retry']);
+  });
+
+  it('bounds and sanitizes persisted validation reasons without exposing raw model responses', async () => {
+    const { input, generate } = setup();
+    const secretSentinel = 'RAW_MODEL_SECRET_SENTINEL';
+    generate.mockResolvedValue(reply({
+      selectedIssueKey: '',
+      decisionLinkReason: `${secretSentinel} ${'x'.repeat(300)}`,
+      riskAssessment: secretSentinel,
+      artifactRefs: Array.from({ length: 12 }, (_, index) => `${secretSentinel}-${index}`),
+      extraSecretKey: secretSentinel,
+    }));
+    const hold = await runOmegaScout({ ...input, candidates: [candidate] });
+    expect(hold).toMatchObject({ status: 'HOLD', reason: 'INVALID_AGENT_OUTPUT', attempts: 2 });
+    if (hold.status !== 'HOLD') throw new Error('expected hold');
+    expect(hold.validationReasons).toBeDefined();
+    expect(hold.validationReasons!.length).toBeGreaterThan(0);
+    expect(hold.validationReasons!.length).toBeLessThanOrEqual(8);
+    expect(JSON.stringify(hold.validationReasons)).not.toContain(secretSentinel);
+    expect(JSON.stringify(hold.validationReasons)).not.toContain('extraSecretKey');
+
+    const unavailable = setup();
+    unavailable.generate.mockRejectedValue(new Error(`ECONNREFUSED ${secretSentinel}`));
+    await expect(runOmegaScout({ ...unavailable.input, candidates: [candidate] })).resolves.toEqual({
+      status: 'HOLD', reason: 'INVALID_AGENT_OUTPUT', roleDigest: getRoleDigest('Scout'), attempts: 1,
+      validationReasons: ['provider: unavailable'],
+    });
   });
 
   it.each([
@@ -273,7 +301,8 @@ describe('isolated model-backed Challenger via Omega', () => {
     const { input, generate, budgetStore } = setup({ roleCaps: { Challenger: slots } });
     generate.mockResolvedValue(reply({ ...planReply, focusAreas: Array.from({ length: 9 }, () => 'extra') }));
     await expect(runOmegaChallengerPlan({ ...input, ...planInputs })).resolves.toEqual({ status: 'HOLD',
-      reason: slots === 1 ? 'BUDGET_EXHAUSTED' : 'INVALID_AGENT_OUTPUT', roleDigest: getRoleDigest('Challenger'), attempts: slots });
+      reason: slots === 1 ? 'BUDGET_EXHAUSTED' : 'INVALID_AGENT_OUTPUT', roleDigest: getRoleDigest('Challenger'), attempts: slots,
+      ...(slots === 2 ? { validationReasons: ['focusAreas: too_big'] } : {}) });
     expect(generate).toHaveBeenCalledTimes(slots);
     expect(budgetStore.getSnapshot('shift').byRole.Challenger).toBe(slots);
   });

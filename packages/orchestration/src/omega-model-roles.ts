@@ -53,7 +53,15 @@ export interface OmegaChallengerReviewInput extends DecisionInput {
   readonly challenge: PublicChallengeResult;
 }
 
-type AgentHold = { status: 'HOLD'; reason: 'INVALID_AGENT_OUTPUT' | 'BUDGET_EXHAUSTED'; roleDigest: string; attempts: number };
+const MAX_VALIDATION_REASONS = 8;
+
+type AgentHold = {
+  status: 'HOLD';
+  reason: 'INVALID_AGENT_OUTPUT' | 'BUDGET_EXHAUSTED';
+  roleDigest: string;
+  attempts: number;
+  validationReasons?: readonly string[];
+};
 type Decision<T> = { decision: T; roleDigest: string; attempts: number; modelId: string };
 export type OmegaScoutResult = AgentHold | ({ status: 'SELECTED'; selected: Candidate } & Decision<z.infer<typeof scoutSchema>>);
 export type OmegaChallengerPlanResult = AgentHold | ({ status: 'PLANNED' } & Decision<z.infer<typeof planSchema>>);
@@ -69,8 +77,22 @@ type DecisionTask<T> = {
   evidenceViolations: (decision: T) => readonly string[];
 };
 
-function invalid(role: Role, attempts = 0): AgentHold {
-  return { status: 'HOLD', reason: 'INVALID_AGENT_OUTPUT', roleDigest: getRoleDigest(role), attempts };
+function sanitizeValidationReasons(reasons: readonly string[]): readonly string[] | undefined {
+  const unique = [...new Set(reasons.filter(value => value.trim().length > 0))]
+    .sort((a, b) => a.localeCompare(b))
+    .slice(0, MAX_VALIDATION_REASONS);
+  return unique.length > 0 ? unique : undefined;
+}
+
+function invalid(role: Role, attempts = 0, reasons: readonly string[] = []): AgentHold {
+  const validationReasons = sanitizeValidationReasons(reasons);
+  return {
+    status: 'HOLD',
+    reason: 'INVALID_AGENT_OUTPUT',
+    roleDigest: getRoleDigest(role),
+    attempts,
+    ...(validationReasons ? { validationReasons } : {}),
+  };
 }
 
 function parseJson(text: string): unknown {
@@ -168,7 +190,7 @@ async function runAttempt(input: DecisionInput, role: Role, definition: OmegaAge
 
 async function runDecision<T extends { artifactRefs: string[] }>(input: DecisionInput, role: Role,
   task: DecisionTask<T>): Promise<Decision<T> | AgentHold> {
-  if (input.provider.billing === 'paid') return invalid(role);
+  if (input.provider.billing === 'paid') return invalid(role, 0, ['provider: paid_forbidden']);
   const roleDigest = getRoleDigest(role);
   const modelId = input.modelId ?? input.provider.id;
   let allowed: ReadonlySet<string>;
@@ -176,14 +198,14 @@ async function runDecision<T extends { artifactRefs: string[] }>(input: Decision
   try {
     allowed = resolveAllowedArtifacts(input.allowedArtifacts);
     definition = createSafetyNetAgents({ modelId, evidenceOnly: true }).agents.find(value => value.spec.name === role);
-  } catch { return invalid(role); }
-  if (!definition) return invalid(role);
+  } catch { return invalid(role, 0, ['input: invalid_allowlist']); }
+  if (!definition) return invalid(role, 0, ['role: unavailable']);
   const scope = decisionArtifactScope(input, task.stage, task.subjectDigest);
   const previous = input.artifactLedger.listArtifactAliases(scope);
   const persisted = previous.length > 0 ? previous : input.artifactLedger.bindArtifactAliases(scope, allowed);
   // Reload the original map on recovery; never renumber it as case evidence accumulates.
   const available = persisted.filter(({ digest }) => allowed.has(digest));
-  if (available.length === 0) return invalid(role);
+  if (available.length === 0) return invalid(role, 0, ['input: empty_allowlist']);
   let attempts = 0;
   let violations: readonly string[] = [];
 
@@ -191,7 +213,7 @@ async function runDecision<T extends { artifactRefs: string[] }>(input: Decision
     const result = await runAttempt(input, role, definition, decisionPrompt(task, available, violations), kind);
     if (result.dispatched) attempts++;
     if (result.status === 'EXHAUSTED') return { status: 'HOLD', reason: 'BUDGET_EXHAUSTED', roleDigest, attempts };
-    if (result.status === 'UNAVAILABLE') break;
+    if (result.status === 'UNAVAILABLE') { violations = ['provider: unavailable']; break; }
     if (result.status === 'INVALID') { violations = [result.violation]; continue; }
     if (result.status !== 'ANSWER') continue;
     const json = parseJson(result.content);
@@ -204,7 +226,7 @@ async function runDecision<T extends { artifactRefs: string[] }>(input: Decision
     violations = task.evidenceViolations(decision);
     if (violations.length === 0) return { decision, roleDigest, attempts, modelId };
   }
-  return invalid(role, attempts);
+  return invalid(role, attempts, violations);
 }
 
 const scoutEvidence = z.strictObject({ observedAtMs: z.int().nonnegative().optional(), candidates: z.array(z.strictObject({
@@ -219,7 +241,7 @@ export async function runOmegaScout(input: OmegaScoutInput): Promise<OmegaScoutR
     issueKey, filePath: candidate.filePath, symbol: candidate.symbol, rule: candidate.rule, score: candidate.score,
     contractId: candidate.scope.contractId, decisionId: candidate.scope.decisionId, baselineMs: candidate.scope.baselineMs,
   })) });
-  if (!evidence.success) return invalid('Scout');
+  if (!evidence.success) return invalid('Scout', 0, ['input: invalid_evidence']);
   const result = await runDecision(input, 'Scout', {
     stage: 'scout',
     instruction: 'Select one of the supplied issue keys and explain how the issue relates to its contract and decision.',
@@ -230,7 +252,9 @@ export async function runOmegaScout(input: OmegaScoutInput): Promise<OmegaScoutR
   });
   if ('status' in result) return result;
   const selected = matches(result.decision.selectedIssueKey)[0]?.candidate;
-  if (!selected || selected.issueKey !== result.decision.selectedIssueKey) return invalid('Scout', result.attempts);
+  if (!selected || selected.issueKey !== result.decision.selectedIssueKey) {
+    return invalid('Scout', result.attempts, ['selectedIssueKey: not_in_candidates']);
+  }
   return { status: 'SELECTED', selected, ...result };
 }
 
@@ -240,7 +264,7 @@ const publicPlanEvidence = z.strictObject({ symbol: shortText, rule: key, public
 export async function runOmegaChallengerPlan(input: OmegaChallengerPlanInput): Promise<OmegaChallengerPlanResult> {
   const evidence = publicPlanEvidence.safeParse({ symbol: input.symbol, rule: input.rule, publicContract: input.publicContract,
     historySummary: input.historySummary, allowedGenerators: input.allowedGenerators });
-  if (!evidence.success) return invalid('Challenger');
+  if (!evidence.success) return invalid('Challenger', 0, ['input: invalid_evidence']);
   const generators = new Set(evidence.data.allowedGenerators);
   const result = await runDecision(input, 'Challenger', {
     stage: 'challenger-plan',

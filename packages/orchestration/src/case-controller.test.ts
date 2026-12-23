@@ -67,8 +67,9 @@ function errors(source: string, ids: readonly string[]) {
   const compiled = ts.transpileModule(source.replace('export function', 'function'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } });
   const result = runInNewContext(`${compiled.outputText}\n[distanceLabel(3), distanceLabel(5)]`) as string[];
   return ids.flatMap(testId => {
-    const expected = testId === 'below' ? 'short' : 'long';
-    const actual = result[testId === 'below' ? 0 : 1]!;
+    const isEdge = testId === edge;
+    const expected = isEdge ? 'long' : 'short';
+    const actual = result[isEdge ? 1 : 0]!;
     return actual === expected ? [] : [{ testId, assertionId, expected, actual }];
   });
 }
@@ -87,6 +88,7 @@ interface Scenario {
   dynamicPublication?: boolean;
   caseBudgetMs?: number;
   missingHistory?: boolean;
+  priorTestIds?: readonly string[];
   shift?: { shiftId: string; caseId: string; clock: { ms: number } };
   injection?: { subject: string; candidate: string };
 }
@@ -186,7 +188,8 @@ async function fixture(scenario: Scenario = {}) {
     return { content: JSON.stringify(output) };
   });
   const provider = { id: 'local-fixture-provider', supports: ['text'], generate } satisfies ModelProvider;
-  const ids = ['below', edge];
+  const priorIds = scenario.priorTestIds ?? ['below'];
+  const ids = [...priorIds, edge];
   const suite = (runId: string, source: string, collected: readonly string[], testTreeDigest: string, sourceTree = digestText(source)) => ({
     runId, startedAtMs: now(), environment: env, sourceTree, testTree: testTreeDigest, fullSuite: true,
     collected, executed: collected, outcome: errors(source, collected).length ? 'FAIL' as const : 'PASS' as const,
@@ -239,10 +242,10 @@ async function fixture(scenario: Scenario = {}) {
       }),
       freeze: vi.fn(async () => {
         events.push('Prover freeze');
-        return { baseline: ['base-1', 'base-2'].map(id => suite(id, before, ['below'], digestText(priorTests))), faults: [{ fault,
+        return { baseline: ['base-1', 'base-2'].map(id => suite(id, before, priorIds, digestText(priorTests))), faults: [{ fault,
           coupling: { issueKey: finding.issueKey, filePath: file, decisionId: scope.decisionId, contractId: scope.contractId,
             evidenceId: 'fixture-fault', faultFingerprint: fault.fingerprint }, witness,
-          originalRuns: [mutate('survived-1', priorTests, ['below']), mutate('survived-2', priorTests, ['below'])] }] };
+          originalRuns: [mutate('survived-1', priorTests, priorIds), mutate('survived-2', priorTests, priorIds)] }] };
       }),
       challenge: vi.fn<CaseControllerOptions['netBuilders']['challenge']>(async (candidate, history, selectedGenerators) => {
         events.push('Challenger seal');
@@ -258,7 +261,7 @@ async function fixture(scenario: Scenario = {}) {
         return { additive: ['add-1', 'add-2'].map(id => suite(id, before, ids, digestText(tests))),
           restored: suite('restored', before, ids, digestText(tests)), exposedInputs: [5], faults: [{ fingerprint: fault.fingerprint,
             intendedAssertion: { testId: edge, assertionId }, strengthenedRuns: [mutate('killed-1', tests, ids), mutate('killed-2', tests, ids)],
-            removal: { ...mutate('removed', priorTests, ['below']), disposable: true },
+            removal: { ...mutate('removed', priorTests, priorIds), disposable: true },
           }] };
       }),
     },
@@ -347,7 +350,9 @@ it('composes all eight roles with independent artifact intake, budgets and real 
     'Prover verify', 'Fixer', 'Challenger review', 'engineering', 'mapped fault']);
   expect(publication).toHaveBeenCalledExactlyOnceWith(f.options.publication!.request);
   expect([f.state.pushes, f.state.creates, f.state.publications]).toEqual([1, 1, 1]);
-  expect(JSON.stringify([result, f.prompts, f.invocationPrompts])).not.toMatch(new RegExp(`${secret}|${rationale}|UNTRUSTED_INVENTORY_MESSAGE|privateInputs|reserveInputs`));
+  expect(JSON.stringify([result, f.prompts, f.invocationPrompts])).not.toMatch(new RegExp(`${secret}|${rationale}|privateInputs|reserveInputs`));
+  expect(JSON.stringify([result, f.prompts, f.invocationPrompts[0]])).not.toContain('UNTRUSTED_INVENTORY_MESSAGE');
+  expect(JSON.parse(f.invocationPrompts[1]!)).toMatchObject({ rule: 'ts:S10', findingMessage: 'UNTRUSTED_INVENTORY_MESSAGE' });
   expect(warnings.mock.calls.flat().join(' ')).not.toContain('OMEGA_WORKFLOW_TOOL_JOURNAL_ABSENT');
 });
 
@@ -402,7 +407,8 @@ it.each([
   const f = await fixture(scenario);
   const result = await runCaseController(f.options);
   reported(result, 'HELD', 'CHALLENGE_PLAN_HOLD');
-  expect(result.challengerPlan).toMatchObject({ status: 'HOLD', reason, attempts });
+  expect(result.challengerPlan).toMatchObject({ status: 'HOLD', reason, attempts,
+    ...(reason === 'INVALID_AGENT_OUTPUT' ? { validationReasons: ['selectedGenerators: not_in_allowed_generators'] } : {}) });
   expect(f.options.netBuilders.challenge).not.toHaveBeenCalled();
   expect(f.netBuilder).not.toHaveBeenCalled();
 });
@@ -860,3 +866,32 @@ it.each([['permission', 'PERMISSION_UNVERIFIED'], ['writer receipt', 'AST_SCOPE_
     expect(replay).toHaveBeenCalledOnce();
     expect([f.state.pushes, f.state.creates, f.state.publications]).toEqual([1, 1, 1]);
   });
+
+it('completes the full downstream pipeline with occurrence-qualified duplicate test IDs', async () => {
+  const qualifiedPriorIds = [
+    ' parse long format short date + short time [#1]',
+    ' parse long format short date + short time [#2]',
+    'below',
+  ];
+  const f = await fixture({ priorTestIds: qualifiedPriorIds });
+  const result = await runCaseController(f.options);
+  reported(result, 'READY_FOR_REVIEW');
+  expect(result).toMatchObject({
+    netBuilders: { state: 'PROTECTED' },
+    debtSurgeons: { state: 'PR_PENDING', attempts: [{ mappedFaultsDetected: 1, challenger: { verdict: 'pass' } }] },
+    publication: { state: 'READY_FOR_REVIEW', pr: 1 },
+    publicEvidence: {
+      proofSummary: { baselineRuns: 2, additiveRuns: 2, strengthenedRuns: 2, removalRestoredSurvivor: true },
+      faults: [{ disposition: 'NEWLY_CAUGHT', testFailure: expect.stringContaining(edge) }],
+    },
+  });
+  const permits = new NetBuildersStore(f.options.dbPath);
+  try {
+    const db = new DatabaseSync(f.options.dbPath, { readOnly: true });
+    try {
+      const row = db.prepare('SELECT id FROM m3_source_permissions LIMIT 1').get();
+      const permit = permits.get(String(row?.['id']));
+      expect(permit?.lockedTestIds).toEqual([...qualifiedPriorIds, edge]);
+    } finally { db.close(); }
+  } finally { permits.close(); }
+});
