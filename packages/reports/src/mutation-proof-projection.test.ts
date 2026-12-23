@@ -83,7 +83,7 @@ describe('projectMutationProof', () => {
   });
 
   it('does not fill granular proof or gate stages from approval, aggregate mutation results, or a final fixed outcome', () => {
-    const { receipts: _receipts, ...evidence } = completedRepair();
+    const evidence = { ...completedRepair(), receipts: [] };
     const stages = observations(evidence);
     expect(stages.AUTHORIZED_SOURCE_REPAIR?.status).toBe('COMPLETED');
     expect(stages.CONFIRMED_POST_MERGE?.status).toBe('COMPLETED');

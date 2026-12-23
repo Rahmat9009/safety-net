@@ -1,5 +1,8 @@
 import { z } from 'zod';
 
+export const INVESTIGATOR_HANDOFF = 'DIAGNOSE_PUBLIC_FAILURE';
+export const INVESTIGATOR_ARTIFACT = 'public-investigator-evidence';
+
 export const investigatorIdentifier = z.string().min(1).max(160).regex(/^[\w][\w./:@-]*$/u);
 export const investigatorStage = z.enum(['SCOUT', 'HISTORY', 'BASELINE', 'TEST_BUILD', 'MUTATION_PROOF', 'SOURCE_REPAIR',
   'CHALLENGER', 'PUBLICATION', 'POST_MERGE', 'UNKNOWN']);

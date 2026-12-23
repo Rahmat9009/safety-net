@@ -6,3 +6,4 @@ export { assertPublic, ShiftBundleError, type BundleErrorCode, type ShiftEvidenc
 export * from './recovery-timeline.js';
 export * from './mutation-proof-projection.js';
 export type * from './dashboard-contracts.js';
+export * from './dashboard-bundle.js';

@@ -30,6 +30,12 @@ Safety Net is a Night Shift hackathon project designed to orchestrate robust tes
 8. **Gatekeeper** will enforce CI and SonarQube checks at the exact PR head before human review.
 9. **Reporter** will explain successes and holds.
 
+## Signature features: public evidence backend
+
+- **Investigator** is the opt-in ninth Omega agent, on Night Desk. It diagnoses Reporter-authorized public evidence and falls back to deterministic analysis when the model is unavailable, invalid, or out of budget. Model-backed diagnosis is a separately capped post-shift option; Investigator cannot edit, retry repairs, override any gate, publish, or merge. The default eight-agent repair workflow is unchanged, and the CLI does not yet opt in.
+- **What Unlocked the Fix?** replays a revision-bound decision-time snapshot through the production permission predicate. Withholding an individual receipt is hypothetical: replay never issues or consumes a permit, and older cases without a snapshot report `UNAVAILABLE`.
+- **Recovery Timeline** and the **19-stage Mutation Proof Lab** show recorded actions and evidence gaps. Savings require explicit reuse or duplicate-prevention receipts; missing checks never count as completed. `projectDashboardBundle` composes the Phase 2 read-only contracts from `readVerifiedShiftBundle` and optional public receipts. This is a backend adapter, not a React dashboard or a live M7 run.
+
 ## Mutation Testing & Boundaries
 
 Mutation testing measures test suite robustness by introducing small artificial faults (mutants) into the code.

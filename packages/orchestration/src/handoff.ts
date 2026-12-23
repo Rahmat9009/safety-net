@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { AgentRoleSchema, type AgentRole, type CaseState } from '@safety-net/domain';
-import { INVESTIGATOR_HANDOFF } from './investigator-role.js';
+import { INVESTIGATOR_HANDOFF } from '../../domain/src/investigator-diagnosis.js';
 
 const id = z.string().min(1).max(160);
 export const artifactDigestSchema = z.string().regex(/^[a-f0-9]{64}$/);
@@ -52,7 +52,7 @@ export type HandoffContext = Pick<Handoff, 'shiftId' | 'caseId' | 'revision' | '
   allowedArtifacts: ReadonlySet<string>;
   reworkRole?: 'Net Builder' | 'Fixer';
   allowAfterDeadline?: boolean;
-  investigatorEvidenceDigest?: string;
+  investigatorEvidenceDigest?: string | undefined;
 };
 
 function matchesRoute(envelope: Handoff, route: Route | undefined): boolean {
