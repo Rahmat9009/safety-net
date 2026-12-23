@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
-import type { FaultMapping } from '@safety-net/orchestration';
-import { exposedArguments, observeFailure } from './date-fns-proof.js';
+import { parseStrykerReport } from '@safety-net/mutation';
+import type { Candidate, FaultMapping } from '@safety-net/orchestration';
+import { coupledMutation, exposedArguments, observeFailure, witnessMatcher } from './date-fns-proof.js';
 
 const original = "import { expect, it } from 'vitest';\nimport { format } from './index.js';\nit('baseline', () => expect(format(0, 'P')).toBe('P'));\n";
 const args = (input: string) => exposedArguments(original,
@@ -43,4 +44,46 @@ it.each([
   [{ ...failure, failureMessages: [deep] }, { ...failure, id: 'another failure', failureMessages: [deep] }],
 ])('rejects wrong, extra, or unattributable failures', (...failed) => {
   expect(observeFailure({ ...observation, failed }, fault)).toBeUndefined();
+});
+
+const dateFault: FaultMapping = { ...fault, resultKind: 'date', expected: '2020-01-01T00:00:00.000Z', actual: 'Invalid Date' };
+const dateMessage = `expected ${dateFault.actual} to deeply equal ${dateFault.expected}`;
+
+it('writes typed Vitest matchers only for exact UTC date observations', () => {
+  expect(witnessMatcher(dateFault, dateFault.expected)).toBe('toEqual(new Date("2020-01-01T00:00:00.000Z"))');
+  expect(witnessMatcher(dateFault, dateFault.actual)).toBe('toEqual(new Date("Invalid Date"))');
+  expect(witnessMatcher(dateFault, '2020-01-01')).toBeUndefined();
+  expect(witnessMatcher(fault, fault.expected)).toBe('toBe("PP")');
+});
+
+it('extracts the exact date failure, not a string failure, alternate renderings or a wrong instant', () => {
+  const observed = (message: string, mapping = dateFault) => observeFailure({ ...observation,
+    failed: [{ ...failure, failureMessages: [message] }] }, mapping);
+  expect(observed(dateMessage)).toMatchObject({ expected: dateFault.expected, actual: dateFault.actual });
+  expect(observed(`AssertionError: ${dateMessage}\n    at fixture`)).toMatchObject({ expected: dateFault.expected, actual: dateFault.actual });
+  expect(observed(dateMessage.replace('01-01', '01-02'))).toBeUndefined();
+  expect(observed(`expected 'Invalid Date' to deeply equal '${dateFault.expected}'`)).toBeUndefined();
+  expect(observed(dateMessage, { ...dateFault, expected: '2020-01-01' })).toBeUndefined();
+});
+
+it('requires the reported mutation to cover the issue and agree exactly with the AST mapping', () => {
+  const filePath = 'src/parse/index.ts';
+  const originalRegex = '/P+/';
+  const replacementRegex = '/P/';
+  const prefix = 'const longToken = ';
+  const source = `${prefix}${originalRegex};\nexport function parse(text: string) { return text.match(longToken); }`;
+  const location = { start: { line: 1, column: prefix.length + 1 }, end: { line: 1, column: prefix.length + originalRegex.length + 1 } };
+  const report = parseStrykerReport({ schemaVersion: '1.0', files: { [filePath]: { language: 'typescript', source,
+    mutants: [{ id: '0', mutatorName: 'Regex', replacement: replacementRegex, location, status: 'Survived' }] } } });
+  const reported = [...report.faults.values()][0]!;
+  const mapping = { ...fault, kind: 'regex-literal' as const, originalRegex, replacementRegex, originalFaultId: reported.fingerprint };
+  const scope: Candidate['scope'] = { testPath: 'src/parse/test.ts', decisionId: 'longToken', contractId: 'parse long token',
+    directPublicContract: true, clearDecisionLink: true, isolatedTest: true, fastRunner: true, singleSmallEdit: true, baselineMs: 0, exclusions: [] };
+  const candidate = { filePath, symbol: 'parse', start: prefix.length, end: prefix.length + originalRegex.length, scope };
+  expect(coupledMutation(source, candidate, reported, mapping)).toBe(source.replace(originalRegex, replacementRegex));
+  expect(coupledMutation(source, { ...candidate, end: candidate.end + 1 }, reported, mapping)).toBeUndefined();
+  expect(coupledMutation(source, { ...candidate, filePath: 'src/format/index.ts' }, reported, mapping)).toBeUndefined();
+  expect(coupledMutation(source, { ...candidate, scope: { ...scope, decisionId: 'otherToken' } }, reported, mapping)).toBeUndefined();
+  expect(coupledMutation(source, candidate, reported, { ...mapping, replacementRegex: '/p/' })).toBeUndefined();
+  expect(coupledMutation(source, candidate, reported, { ...mapping, originalFaultId: 'unrelated' })).toBeUndefined();
 });

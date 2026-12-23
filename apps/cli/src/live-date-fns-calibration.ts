@@ -9,7 +9,8 @@ import { CliError, issueKey } from './options.js';
 const text = z.string().trim().min(1).max(512);
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/u);
 const op = z.enum(['<', '<=', '>', '>=', '===', '!==']);
-const receipt = { originalFaultId: sha256, testId: text, assertionId: text, expected: z.string(), actual: z.string() };
+const receipt = { originalFaultId: sha256, testId: text, assertionId: text, expected: z.string(), actual: z.string(),
+  resultKind: z.literal('date').optional() };
 const mapping = z.union([
   z.strictObject({ ...receipt, operator: op, replacement: op, threshold: z.number() }),
   z.strictObject({ ...receipt, kind: z.literal('binary-comparison'), operator: op, replacement: op,

@@ -7,7 +7,8 @@ import { digestText, type Candidate, type CandidateSnapshot, type CaseCommitInte
   type EngineeringEvidence, type FaultMapping, type FrozenFault, type NetBuildersOptions } from '@safety-net/orchestration';
 import { z } from 'zod';
 import { dateFnsTestPath } from './date-fns-inventory.js';
-import { applyReportedFault, exposedArguments, hasNamedControlTest, observeFailure, runTargetStryker } from './date-fns-proof.js';
+import { applyReportedFault, coupledMutation, exposedArguments, hasNamedControlTest, observeFailure, runTargetStryker,
+  witnessMatcher } from './date-fns-proof.js';
 import { createTargetRunner, runVitest, type RunOptions, type TargetWorkspace } from './date-fns-runner.js';
 
 export { dateFnsTestPath, mapSonarIssuesToFindings, readDateFnsFindings, type DateFnsFinding } from './date-fns-inventory.js';
@@ -105,16 +106,20 @@ export function createDateFnsAdapters(options: DateFnsAdapterOptions): DateFnsAd
         if (fault?.status !== 'Survived' || !(fault.mutant.static || fault.mutant.coveredBy?.length) || mapping.expected === mapping.actual) {
           return { baseline, faults: [] };
         }
-        const mutated = applyReportedFault(source, fault);
+        const mutated = coupledMutation(source, candidate, fault, mapping);
+        const expected = witnessMatcher(mapping, mapping.expected);
+        const actual = witnessMatcher(mapping, mapping.actual);
+        if (!mutated || !expected || !actual) return { baseline, faults: [] };
         // Check public behavior separately, with a controller-authored probe and the exact reported replacement.
-        const witnessTest = (value: string) => `import { expect, test } from 'vitest';
+        const witnessTest = (matcher: string) => `import { expect, test } from 'vitest';
 import { ${candidate.symbol} as subject } from './index.js';
-test('controller public witness', () => expect(subject(...${JSON.stringify(args)})).toBe(${JSON.stringify(value)}));\n`;
-        if ((await scoped(source, witnessTest(mapping.expected))).run.outcome !== 'PASS' ||
-            (await scoped(mutated, witnessTest(mapping.actual))).run.outcome !== 'PASS') return { baseline, faults: [] };
+test('controller public witness', () => expect(subject(...${JSON.stringify(args)})).${matcher});\n`;
+        if ((await scoped(source, witnessTest(expected))).run.outcome !== 'PASS' ||
+            (await scoped(mutated, witnessTest(actual))).run.outcome !== 'PASS') return { baseline, faults: [] };
         const witness = { input: JSON.stringify(args), original: mapping.expected, mutated: mapping.actual };
         const replay = async () => mutationRun(await scoped(mutated, oldTest), fault, mapping, source, witness);
-        faults.push({ fault, witness, originalRuns: [await replay(), await replay()], publicTest: { name: mapping.testId, callStyle: 'spread' },
+        faults.push({ fault, witness, originalRuns: [await replay(), await replay()], publicTest: { name: mapping.testId, callStyle: 'spread',
+          ...(mapping.resultKind === 'date' ? { resultKind: mapping.resultKind } : {}) },
           coupling: { issueKey: candidate.issueKey, filePath: sourcePath, decisionId: candidate.scope.decisionId,
             contractId: candidate.scope.contractId, faultFingerprint: fault.fingerprint, originalTextHash: fault.originalTextHash,
             sourceTree: candidate.sourceHash, evidenceId: digestText(JSON.stringify([candidate.issueKey, fault.fingerprint, witness])) } });

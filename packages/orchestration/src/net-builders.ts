@@ -13,7 +13,7 @@ import { digestText, rankInventory, type Candidate, type Finding, type TargetSco
 import { numberedLines, sourceLines } from './writer-context.js';
 
 export type FrozenFault = Omit<MandatoryFault, 'strengthenedRuns' | 'removal' | 'intendedAssertion'> & {
-  publicTest?: { name: string; callStyle: 'spread' };
+  publicTest?: { name: string; callStyle: 'spread'; resultKind?: 'date' };
 };
 interface FrozenGap { baseline: readonly SuiteRun[]; faults: readonly FrozenFault[] }
 interface PublicHistory extends HistoryRecord {
@@ -181,11 +181,14 @@ export async function runNetBuilders(options: NetBuildersOptions) {
       'last lines (omit line numbers), preserving those lines and every existing byte. Append a new it(...) or describe(...) block ' +
       'strictly after the entire original file, including its final }); when present. Do not use write_file, touch any other file, or call shell tools. ' +
       'For each calibrated example, use the exact testId when specified and the exact calibrated args from input ' +
-      '(spread the JSON array as positional arguments if specified). Use expect(...).toBe(expected). Reply "Done." only after apply_patch succeeds.',
+      '(spread the JSON array as positional arguments if specified). Use expect(...).toBe(expected) for strings. ' +
+      'For a test with resultKind "date", use expect(...).toEqual(new Date(expected)) with the exact expected string. ' +
+      'Reply "Done." only after apply_patch succeeds.',
       file: testPath, lineCount, tailSlice, tailAnchor: numberedLines(lines, Math.max(1, lineCount - 14), lineCount),
       symbol: candidate.symbol, contract: candidate.scope.contractId, decision: candidate.scope.decisionId, sourceHash: candidate.sourceHash,
       examples: gap.faults.flatMap(item => item.witness ? [{ input: item.witness.input, expected: item.witness.original,
-        ...(item.publicTest ? { test: { testId: item.publicTest.name, callStyle: item.publicTest.callStyle } } : {}) }] : [])
+        ...(item.publicTest ? { test: { testId: item.publicTest.name, callStyle: item.publicTest.callStyle,
+          ...(item.publicTest.resultKind === 'date' ? { resultKind: item.publicTest.resultKind } : {}) } } : {}) }] : [])
         .concat(record.history?.publicExamples ?? []), ...(feedback ? { feedback: { code: feedback } } : {}) });
     const key = testReceipt(attempt);
     const edit = await secure.writeOnce(key, async () => {

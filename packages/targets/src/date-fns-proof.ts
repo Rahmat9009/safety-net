@@ -1,31 +1,62 @@
 import { join } from 'node:path';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { buildIsolatedStrykerConfig, parseStrykerReport, runStrykerWithHarness, type Fault } from '@safety-net/mutation';
-import type { FaultMapping } from '@safety-net/orchestration';
+import { mapCandidateFault, type Candidate, type FaultMapping } from '@safety-net/orchestration';
 import { validateTestEdit } from '@safety-net/workers';
 import ts from 'typescript';
 import { readOutput, runVitest, type RunOptions, type TargetWorkspace } from './date-fns-runner.js';
 import { textOffset } from './date-fns-inventory.js';
 
-export function applyReportedFault(source: string, fault: Fault) {
+function reportedSpan(source: string, fault: Fault) {
   const ast = ts.createSourceFile(fault.filePath, source, ts.ScriptTarget.Latest, true);
   const { start, end } = fault.mutant.location;
   const from = textOffset(ast, start.line, start.column - 1);
   const to = textOffset(ast, end.line, end.column - 1);
-  if (from === undefined || to === undefined || from >= to) throw new Error('DATE_FNS_FAULT_SPAN');
-  return source.slice(0, from) + fault.mutant.replacement + source.slice(to);
+  return from !== undefined && to !== undefined && from < to ? { from, to } : undefined;
+}
+
+export function applyReportedFault(source: string, fault: Fault) {
+  const span = reportedSpan(source, fault);
+  if (!span) throw new Error('DATE_FNS_FAULT_SPAN');
+  return source.slice(0, span.from) + fault.mutant.replacement + source.slice(span.to);
+}
+
+/** The actual Stryker edit must cover the flagged span and equal the logical AST replay. */
+export function coupledMutation(source: string, candidate: Pick<Candidate, 'filePath' | 'symbol' | 'start' | 'end' | 'scope'>,
+  fault: Fault, mapping: FaultMapping) {
+  if (fault.filePath !== candidate.filePath || fault.fingerprint !== mapping.originalFaultId) return undefined;
+  const range = reportedSpan(source, fault);
+  const { start, end } = candidate;
+  if (!range || start >= end || range.from > start || range.to < end) return undefined;
+  const reported = source.slice(0, range.from) + fault.mutant.replacement + source.slice(range.to);
+  const mapped = mapCandidateFault(source, candidate.symbol, undefined, mapping, {
+    original: source, span: { start, end }, decisionId: candidate.scope.decisionId,
+  });
+  return reported !== source && mapped === reported ? reported : undefined;
+}
+
+function dateObservation(value: string) {
+  if (value === 'Invalid Date') return true;
+  const date = new Date(value);
+  return !Number.isNaN(date.getTime()) && date.toISOString() === value;
+}
+
+export function witnessMatcher(mapping: FaultMapping, value: string) {
+  if (mapping.resultKind !== 'date') return `toBe(${JSON.stringify(value)})`;
+  return dateObservation(value) ? `toEqual(new Date(${JSON.stringify(value)}))` : undefined;
 }
 
 export function observeFailure(observation: Awaited<ReturnType<typeof runVitest>>, fault: FaultMapping) {
   const [failure] = observation.failed;
   if (observation.run.outcome !== 'FAIL' || observation.failed.length !== 1 || failure?.id !== fault.testId ||
       failure.failureMessages.length !== 1 || fault.expected === fault.actual) return undefined;
-  // Only the lean string-valued contract is supported. Unexpected assertion types/messages are not evidence.
-  const line = failure.failureMessages[0]!.split('\n', 1)[0];
+  const line = failure.failureMessages[0]!.split('\n', 1)[0] ?? '';
   // Vitest 1 reports Error.message; Vitest 5 prefixes the error name and includes a stack.
   const toBe = /^(?:AssertionError: )?expected '([^'\r\n]*)' to be '([^'\r\n]*)' \/\/ Object\.is equality$/u;
   const toEqual = /^(?:AssertionError: )?expected '([^'\r\n]*)' to deeply equal '([^'\r\n]*)'$/u;
-  const match = toBe.exec(line ?? '') ?? toEqual.exec(line ?? '');
+  const dateEqual = /^(?:AssertionError: )?expected (Invalid Date|\S+) to deeply equal (Invalid Date|\S+)$/u;
+  const match = fault.resultKind === 'date' ? dateEqual.exec(line) : toBe.exec(line) ?? toEqual.exec(line);
+  if (fault.resultKind === 'date' && !(dateObservation(fault.expected) && dateObservation(fault.actual))) return undefined;
   if (!match || match[1] !== fault.actual || match[2] !== fault.expected) return undefined;
   return { testId: failure.id, assertionId: fault.assertionId, expected: match[2], actual: match[1] };
 }

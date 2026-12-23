@@ -50,6 +50,8 @@ interface FaultReceipt {
   assertionId: string;
   expected: string;
   actual: string;
+  /** Date-valued witnesses serialize exact UTC instants or the literal `Invalid Date`. */
+  resultKind?: 'date';
 }
 
 export type FaultMapping = FaultReceipt & (
