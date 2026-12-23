@@ -1,0 +1,239 @@
+@import "@fontsource-variable/space-grotesk";
+@import "@fontsource-variable/jetbrains-mono";
+@import "tailwindcss";
+
+/* ==========================================================================
+   SAFETY NET · SWISS EDITORIAL × RAMS / TE BLUEPRINT INSTRUMENTATION
+   Zero gradients. Zero drop-shadow soup. Zero rounded-xl SaaS cards.
+   ========================================================================== */
+:root,
+[data-theme="audit"] {
+  color-scheme: light;
+  --sn-bg: #ffffff;
+  --sn-surface: #ffffff;
+  --sn-surface-2: #f7f8fa;
+  --sn-ink: #0b0f17;
+  --sn-muted: #556070;
+  --sn-rule: #d8dde6;
+  --sn-rule-strong: #0b0f17;
+  --sn-vermilion: #ff4d1c;
+  --sn-vermilion-soft: rgba(255, 77, 28, 0.08);
+  --sn-emerald: #0f9d58;
+  --sn-emerald-soft: rgba(15, 157, 88, 0.08);
+  --sn-cobalt: #0c213a;
+  --sn-cobalt-recessed: #081729;
+  --sn-cobalt-rule: #25476e;
+  --sn-cobalt-grid: rgba(132, 174, 224, 0.09);
+  --sn-cobalt-ink: #f1f5f9;
+  --sn-cobalt-muted: #8cb0d6;
+  --sn-font-sans: "Space Grotesk Variable", "Space Grotesk", "Helvetica Neue", Arial, sans-serif;
+  --sn-font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --sn-ease: cubic-bezier(0.19, 1, 0.22, 1);
+}
+
+[data-theme="blueprint"] {
+  color-scheme: dark;
+  --sn-bg: #0c213a;
+  --sn-surface: #0c213a;
+  --sn-surface-2: #081729;
+  --sn-ink: #f1f5f9;
+  --sn-muted: #8cb0d6;
+  --sn-rule: #25476e;
+  --sn-rule-strong: #f1f5f9;
+  --sn-vermilion: #ff4d1c;
+  --sn-vermilion-soft: rgba(255, 77, 28, 0.14);
+  --sn-emerald: #22c55e;
+  --sn-emerald-soft: rgba(34, 197, 94, 0.14);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--sn-bg);
+  color: var(--sn-ink);
+  font-family: var(--sn-font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  overflow-wrap: anywhere;
+}
+
+[data-theme="blueprint"] body,
+[data-theme="blueprint"] .sn-shell {
+  background-color: var(--sn-bg);
+  background-image:
+    linear-gradient(var(--sn-cobalt-grid) 1px, transparent 1px),
+    linear-gradient(90deg, var(--sn-cobalt-grid) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  padding: 8px 14px;
+  background: var(--sn-vermilion);
+  color: #ffffff;
+  font-weight: 700;
+  text-decoration: none;
+  z-index: 100;
+}
+
+.skip-link:focus {
+  left: 12px;
+  top: 12px;
+}
+
+:focus-visible {
+  outline: 2px solid var(--sn-vermilion);
+  outline-offset: 2px;
+}
+
+.sn-mono {
+  font-family: var(--sn-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.sn-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.sn-micro {
+  font-family: var(--sn-font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  line-height: 1.3;
+}
+
+.sn-kpi-numeral {
+  font-family: var(--sn-font-sans);
+  font-size: clamp(2.85rem, 4.5vw, 4rem);
+  font-weight: 700;
+  letter-spacing: -0.04em;
+  line-height: 0.96;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Swiss Hairline Architectural Dividers */
+.sn-rule {
+  border-color: var(--sn-rule);
+}
+
+.sn-rule-strong {
+  border-color: var(--sn-rule-strong);
+}
+
+/* Dieter Rams / Teenage Engineering Cobalt Blueprint Hardware Plate */
+.blueprint-plate {
+  background-color: var(--sn-cobalt);
+  background-image:
+    linear-gradient(var(--sn-cobalt-grid) 1px, transparent 1px),
+    linear-gradient(90deg, var(--sn-cobalt-grid) 1px, transparent 1px);
+  background-size: 24px 24px;
+  color: var(--sn-cobalt-ink);
+  border-top: 2px solid var(--sn-vermilion);
+  border-bottom: 1px solid var(--sn-cobalt-rule);
+  border-left: 1px solid var(--sn-cobalt-rule);
+  border-right: 1px solid var(--sn-cobalt-rule);
+}
+
+.blueprint-recess {
+  background: var(--sn-cobalt-recessed);
+  border: 1px solid var(--sn-cobalt-rule);
+  color: var(--sn-cobalt-ink);
+}
+
+.blueprint-bay {
+  background: rgba(12, 33, 58, 0.88);
+  border: 1px solid var(--sn-cobalt-rule);
+  color: var(--sn-cobalt-ink);
+}
+
+.blueprint-muted {
+  color: var(--sn-cobalt-muted);
+}
+
+.blueprint-vermilion {
+  color: var(--sn-vermilion);
+}
+
+.blueprint-emerald {
+  color: #22c55e;
+}
+
+/* Tactile Braun / Teenage Engineering Rocker Switch */
+.te-switch-root {
+  width: 44px;
+  height: 22px;
+  border: 1px solid var(--sn-cobalt-rule);
+  background: #061220;
+  position: relative;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: border-color 150ms var(--sn-ease), background-color 150ms var(--sn-ease);
+}
+
+.te-switch-root[data-state="checked"] {
+  border-color: #22c55e;
+  background: rgba(34, 197, 94, 0.16);
+}
+
+.te-switch-root[data-state="unchecked"] {
+  border-color: var(--sn-vermilion);
+  background: rgba(255, 77, 28, 0.18);
+}
+
+.te-switch-thumb {
+  display: block;
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  background: var(--sn-vermilion);
+  transform: translateX(2px);
+  transition: transform 160ms var(--sn-ease), background-color 150ms var(--sn-ease);
+}
+
+.te-switch-root[data-state="checked"] .te-switch-thumb {
+  transform: translateX(24px);
+  background: #22c55e;
+}
+
+/* Dense Linear / Geist Code Diff Surface */
+.sn-diff-add {
+  background: var(--sn-emerald-soft);
+  color: var(--sn-emerald);
+}
+
+.sn-diff-del {
+  background: var(--sn-vermilion-soft);
+  color: var(--sn-vermilion);
+}
+
+.sn-diff-mut {
+  background: rgba(255, 77, 28, 0.12);
+  color: var(--sn-vermilion);
+}
+
+/* Hairline Sweep Origin */
+.sn-origin-left {
+  transform-origin: 0% 50%;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}

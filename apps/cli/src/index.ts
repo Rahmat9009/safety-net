@@ -7,6 +7,7 @@ import { CatalogError, createBundleCatalog, startReadOnlyServer, type SealedShif
 import { argumentsFor, CliError, help, loadSettings, publicId, type Arguments, type ExitCode, type Settings } from './options.js';
 import { diagnose } from './doctor.js';
 import { runDrill } from './drill.js';
+import { investigateSealedShift } from './investigate.js';
 import { DATE_FNS_REPO } from './live-date-fns-publication.js';
 import { describeRun, executeShift, planExclusions, publishSnapshot } from './run.js';
 import { findRun, openState, statePath, withOwner } from './state.js';
@@ -204,6 +205,16 @@ async function commandResult(args: Arguments, settings: Settings, cwd: string, i
         if (unmet.length) throw new CliError(5, 'SUBMISSION_CHECKLIST_INCOMPLETE');
       }
       return { shiftId: id, mode: data.manifest.mode, level, result: 'PASS', files: data.fileCount };
+    }
+    case 'investigate': {
+      const caseId = args.get('case') === undefined ? undefined : publicId(args.get('case'));
+      if (id === undefined && caseId !== undefined) {
+        const entry = await createBundleCatalog(root, undefined, mode).byCase(caseId);
+        const shift = await sealed(root, entry.shiftId, entry.mode);
+        return investigateSealedShift(shift, caseId);
+      }
+      const shift = await sealed(root, id, mode);
+      return investigateSealedShift(shift, caseId);
     }
     default: return badUsage();
   }

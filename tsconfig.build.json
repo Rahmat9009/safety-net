@@ -5,6 +5,6 @@
     "outDir": "./dist",
     "noEmitOnError": true
   },
-  "include": ["apps/*/src/**/*.ts", "packages/*/src/**/*.ts"],
+  "include": ["apps/cli/src/**/*.ts", "apps/server/src/**/*.ts", "packages/*/src/**/*.ts"],
   "exclude": ["**/*.test.ts", "dist", "node_modules"]
 }

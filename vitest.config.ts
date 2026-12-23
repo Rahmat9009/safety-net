@@ -8,7 +8,8 @@ export default defineConfig({
       "tests/**/*.test.ts",
       "fixtures/**/*.test.ts",
       "packages/*/src/**/*.test.ts",
-      "apps/*/src/**/*.test.ts"
+      "apps/*/src/**/*.test.ts",
+      "apps/web/src/**/*.test.tsx"
     ],
     coverage: {
       provider: "v8",

@@ -5,7 +5,8 @@
   },
   "include": [
     "vitest.config.ts",
-    "apps/*/src/**/*.ts",
+    "apps/cli/src/**/*.ts",
+    "apps/server/src/**/*.ts",
     "packages/*/src/**/*.ts",
     "tests/**/*.ts",
     "fixtures/**/*.ts"
