@@ -178,9 +178,9 @@ describe('budgeted Ollama HTTP boundary', () => {
     expect(listen).toHaveBeenCalledTimes(40);
   });
 
-  it.each([108, 120])('denies the 109th shared request for a store ceiling of %i, even with session space', async totalLocalCeiling => {
-    const budgetStore = store({ totalLocalCeiling, roleCaps: { Scout: 108 } });
-    for (let n = 0; n < 107; n++) budgetStore.reserveModelRequest({ shiftId: 'shift', caseId: 'other', role: 'Scout',
+  it.each([108, 240])('honors the shared ceiling of %i, even with session space', async totalLocalCeiling => {
+    const budgetStore = store({ totalLocalCeiling, roleCaps: { Scout: totalLocalCeiling } });
+    for (let n = 0; n < totalLocalCeiling - 1; n++) budgetStore.reserveModelRequest({ shiftId: 'shift', caseId: 'other', role: 'Scout',
       provider: 'reasoning', kind: 'auxiliary', reservationId: `before-${n}` });
     const listen = vi.fn<RequestListener>((_req, res) => res.end('{}'));
     const proxy = await proxyFor(budgetStore, await upstream(listen));
@@ -188,9 +188,9 @@ describe('budgeted Ollama HTTP boundary', () => {
     expect((await chat(proxy.baseUrl)).status).toBe(429);
     expect((await fetch(`${proxy.baseUrl}/api/ps`)).status).toBe(200);
     expect(listen).toHaveBeenCalledTimes(2);
-    expect(budgetStore.getSnapshot('shift')).toMatchObject({ totalLocalRequests: 108, tirionMetadataRequests: 1,
-      remaining: { totalLocalRequests: totalLocalCeiling - 108, tirionRequestsBySession: { 'attempt-1': 7 } } });
-  });
+    expect(budgetStore.getSnapshot('shift')).toMatchObject({ totalLocalRequests: totalLocalCeiling, tirionMetadataRequests: 1,
+      remaining: { totalLocalRequests: 0, tirionRequestsBySession: { 'attempt-1': 7 } } });
+  }, 20_000);
 
   it.each(['inference', 'metadata'] as const)('settles failed and uncertain %s without releasing capacity or following redirects', async kind => {
     const budgetStore = store();
@@ -262,11 +262,23 @@ describe('controller-side Tirion attempts', () => {
   });
 
   it('enforces the six-session cap before launch', async () => {
-    const { driver, invocation, launch, options } = await controller({ budgetStore: store({ maxTirionSessions: 10 }) });
+    const { driver, invocation, launch, options } = await controller();
     for (let i = 0; i < 6; i++) options.budgetStore.reserveTirionSession({ ...session, sessionKey: `existing-${i}` });
     await expect(driver(invocation)).rejects.toMatchObject({ name: 'BudgetExhaustedError', limit: 'tirion_sessions' });
     expect(launch).not.toHaveBeenCalled();
   });
+
+  it('launches an expanded-profile writer after six sessions and 108 requests, then holds at 24 sessions', async () => {
+    const budgetStore = store({ maxTirionSessions: 24, totalLocalCeiling: 240, roleCaps: { Scout: 120 } });
+    const { driver, invocation, launch, options } = await controller({ budgetStore });
+    for (let i = 0; i < 23; i++) budgetStore.reserveTirionSession({ ...session, sessionKey: `earlier-${i}` });
+    for (let i = 0; i < 109; i++) budgetStore.reserveModelRequest({ shiftId: 'shift', caseId: 'earlier', role: 'Scout',
+      provider: 'fixture', kind: 'auxiliary', reservationId: `earlier-call-${i}` });
+    expect(await driver(invocation)).toEqual(workerExit);
+    const extra = createControllerTirionDriver({ ...options, attemptId: 'over-cap' });
+    await expect(extra(invocation)).rejects.toMatchObject({ name: 'BudgetExhaustedError', limit: 'tirion_sessions' });
+    expect(launch).toHaveBeenCalledOnce();
+  }, 20_000);
 
   it('does not start a writer with no shared request slots', async () => {
     const budgetStore = store({ totalLocalCeiling: 0 });
@@ -366,8 +378,14 @@ describe('controller-side Tirion attempts', () => {
     expect(await readFile(join(invocation.root, invocation.testPath), 'utf8')).toBe(oldTest);
   }, 25_000);
 
-  it('routes the unchanged Batch 3 bridge through a session proxy capped by the remaining shift budget', async () => {
-    const { invocation, options } = await controller({ budgetStore: store({ totalLocalCeiling: 2 }) });
+  it.each([
+    { totalLocalCeiling: undefined, alreadyUsed: 106 },
+    { totalLocalCeiling: 240, alreadyUsed: 238 },
+  ])('caps the Batch 3 session proxy at two remaining inference requests after $alreadyUsed charges', async ({ totalLocalCeiling, alreadyUsed }) => {
+    const budgetStore = store({ ...(totalLocalCeiling === undefined ? {} : { totalLocalCeiling }), roleCaps: { Scout: alreadyUsed } });
+    for (let i = 0; i < alreadyUsed; i++) budgetStore.reserveModelRequest({ shiftId: session.shiftId, caseId: 'earlier', role: 'Scout',
+      kind: 'auxiliary', provider: 'fixture', reservationId: `earlier-${i}` });
+    const { invocation, options } = await controller({ budgetStore });
     const executable = join(directory, 'tirion');
     const socketPath = join(directory, 'ollama.sock');
     await writeFile(executable, 'fixture never run', { mode: 0o700 });
@@ -409,5 +427,5 @@ describe('controller-side Tirion attempts', () => {
     expect(settled(options.budgetStore)).toEqual(['succeeded', 'succeeded']);
     expect(settled(options.budgetStore, 'metadata')).toEqual(['succeeded']);
     expect(options.budgetStore.getSnapshot('shift').remaining.totalLocalRequests).toBe(0);
-  });
+  }, 20_000);
 });

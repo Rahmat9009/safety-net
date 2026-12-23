@@ -66,6 +66,22 @@ it('discovers the synthetic control, plans deterministically and caps the local 
   expect(await cli('discover', '--target', 'date-fns')).toMatchObject({ code: 3, data: { error: 'PINNED_DATE_FNS_INVENTORY_REQUIRED' } });
 });
 
+it('plans with the configured local ceiling and rejects unsafe or misspelled budget overrides', async () => {
+  const config = join(scratch, 'budget.json');
+  const writeBudget = (budget: unknown) => writeFile(config, JSON.stringify({ schemaVersion: 1, budget }));
+  await writeBudget({ omegaReasoningCeiling: 48, maxTirionSessions: 24, totalLocalCeiling: 240,
+    roleCaps: { Scout: 12, Challenger: 24, Gatekeeper: 0 }, paidSpendUsdCents: 0 });
+  expect(await cli('plan', '--config', config)).toMatchObject({ code: 0, data: { durationMinutes: 420, localRequestCeiling: 240 } });
+  await writeBudget({ totalLocalCeiling: 0 });
+  expect(await cli('plan', '--config', config)).toMatchObject({ code: 0, data: { localRequestCeiling: 0 } });
+  for (const budget of [null, [], { totalLocalCeiling: '240' }, { maxTirionSessions: 1.5 }, { omegaReasoningCeiling: -1 },
+    { maxRequestsPerTirionSession: 9 }, { maxMetadataRequests: 33 }, { paidSpendUsdCents: 1 }, { provider: 'cloud' },
+    { roleCaps: { Gatekeeper: 1 } }, { roleCaps: { Scout: -1 } }, { roleCaps: { Author: 1 } }]) {
+    await writeBudget(budget);
+    expect(await cli('plan', '--config', config)).toMatchObject({ code: 2, data: { error: 'INVALID_CONFIG' } });
+  }
+});
+
 it('honors config overrides, reports persisted state, resumes without rewriting, and fails-closed on verification', async () => {
   const config = join(root, 'config.json');
   await writeFile(config, JSON.stringify({ schemaVersion: 1, stateDir: join(root, 'configured'), mode: 'drill', durationMinutes: 2 }));

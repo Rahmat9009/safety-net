@@ -7,6 +7,17 @@
   "durationMinutes": 420,
   "host": "127.0.0.1",
   "port": 4317,
+  "budget": {
+    "omegaReasoningCeiling": 48,
+    "maxTirionSessions": 24,
+    "totalLocalCeiling": 240,
+    "roleCaps": {
+      "Scout": 12,
+      "Challenger": 24,
+      "Gatekeeper": 0
+    },
+    "paidSpendUsdCents": 0
+  },
   "dateFns": {
     "repoDir": "../safety-net-date-fns",
     "targetRevision": "0000000000000000000000000000000000000000",

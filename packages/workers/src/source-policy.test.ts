@@ -110,6 +110,39 @@ it.each(privateBindingCases)('locks other bindings, the exported body and signat
   }
 });
 
+it('allows only the helper regex literal covering the flagged span, even with an identical neighbor', async () => {
+  const regex = '/^a|Z/';
+  const original = `export const patterns = { selected: ${regex}, neighbor: ${regex} };\n`;
+  const start = original.indexOf('^a');
+  const scope = { symbol: 'parse', span: { start, end: start + 4 }, helperRegexBinding: 'patterns.selected' };
+  const revised = original.replace(regex, '/(?:^a)|Z/');
+  expect(() => validateSourceEdit(original, revised, scope)).not.toThrow();
+  for (const candidate of [original.replace(`neighbor: ${regex}`, 'neighbor: /b/'), revised.replace('neighbor:', 'changed:'),
+    revised.replace('export const', 'const'), revised.replace('selected:', 'neighbor:'), revised + '\n// outside the literal\n']) {
+    expect(() => validateSourceEdit(original, candidate, scope)).toThrow('SOURCE_SCOPE_OR_API_CHANGED');
+  }
+  expect(() => validateSourceEdit(original, revised, { ...scope, span: { start: start - 2, end: scope.span.end } }))
+    .toThrow('SOURCE_SCOPE_OR_API_CHANGED');
+  expect(() => validateSourceEdit(original, revised, { ...scope, helperRegexBinding: 'patterns.neighbor' }))
+    .toThrow('SOURCE_SCOPE_OR_API_CHANGED');
+  const sourcePath = 'src/parse/_lib/constants.ts';
+  const entryPath = 'src/parse/index.ts';
+  const testPath = 'src/parse/test.ts';
+  const locked = { [sourcePath]: original, [entryPath]: 'public entry', [testPath]: 'locked tests' };
+  const acceptedTreeDigest = await withTestWorkspace(locked, testPath, async workspace => workspace.acceptedDigest);
+  const input = { files: locked, sourcePath, testPath, acceptedTreeDigest, testDiffDigest: 'proof', scope, prompt: 'public contract' };
+  await expect(runScopedSourceEdit(input, async ({ root }) => {
+    await writeFile(join(root, sourcePath), revised);
+    return result;
+  })).resolves.toMatchObject({ source: revised });
+  await expect(runScopedSourceEdit(input, async ({ root }) => {
+    await writeFile(join(root, sourcePath), revised);
+    await chmod(join(root, entryPath), 0o644);
+    await writeFile(join(root, entryPath), 'changed');
+    return result;
+  })).rejects.toThrow('UNAUTHORIZED_DIFF');
+});
+
 it('B06: admits only an explicitly authorized non-exported private helper', () => {
   const candidate = original.replace('return n < 5;', 'return helper(n);') + '\nfunction helper(n: number): boolean { return n < 5; }\n';
   expect(() => validateSourceEdit(original, candidate, scope)).toThrow();

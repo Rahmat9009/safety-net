@@ -126,7 +126,7 @@ Provide `safety-net.example.json`, a validated private `safety-net.local.json` a
 | Time and concurrency | UTC machine timestamps, Asia/Qatar for display. Seven-hour target, one writer, up to two mutation batches after calibration, one PR per case. Disable automatic merging. |
 | `history` | Use `local` by default. Scan at most 40 relevant commits and collect up to three supported scenarios per case. Mode `linked` also allows up to three read-only upstream lookups per case on a preapproved public repository. |
 | `challenge` | Freeze at least 32 distinct hidden inputs per suitable function. Use batches of eight, up to 100 shrink attempts on a failure and a 120-second budget per batch. Section 8 defines finite domains and incomplete runs. |
-| Limits | Two test attempts, two source attempts per case. Six writer sessions per shift total. Count retries within both limits. Use section 12 for provider budgets. |
+| Limits | Two test attempts, two source attempts per case. Six writer sessions per shift by default. Count retries within both limits. Use section 12 for provider budgets. |
 
 ## First run diagnostics
 
@@ -514,7 +514,7 @@ Measure context fit and tool calling before accepting the model. [Tirion’s loc
 | Gemini | Optional zero to four sanitized reasoning calls across the shift. Use the smaller of the local allowance and remaining verified free quota. Do not send private code. |
 | Paid model usage | Zero. Do not add billing, buy credits, rotate projects to avoid quotas or switch to paid inference. |
 
-The eight roles share one budget. Tirion sessions are charged to their separate writer allowance within the same 108-request ceiling. Use deterministic Git reads, test execution, generated comparisons, shrinking and replay. Never spend a model request per commit, mutant or input. Batch reasoning across cases where practical. If Historian cannot classify a reference, keep the limitation visible. If a required Challenger decision remains unavailable, hold the case. Reporter can render the ledger without a model.
+The eight roles share one budget. The optional CLI config `budget` object can override `omegaReasoningCeiling`, `maxTirionSessions`, `totalLocalCeiling` and individual `roleCaps`; see `safety-net.example.json`. Gatekeeper remains deterministic and `paidSpendUsdCents` must be zero. Each Tirion session still allows at most eight inference requests and 32 separate metadata requests. Tirion inference requests count toward the same shared local ceiling. Use deterministic Git reads, test execution, generated comparisons, shrinking and replay. Never spend a model request per commit, mutant or input. Batch reasoning across cases where practical. If Historian cannot classify a reference, keep the limitation visible. If a required Challenger decision remains unavailable, hold the case. Reporter can render the ledger without a model.
 
 Use the owner’s actual [AI Studio quota](https://aistudio.google.com/rate-limit) and [Google rate-limit documentation](https://ai.google.dev/gemini-api/docs/rate-limits). Quotas depend on project and model. Check requests per minute, tokens per minute and requests per day before enabling a free route. Default to disabled if the tier or remaining allowance is unknown. A 429 closes the optional route for the shift. If local capacity runs out, finish useful scheduled deterministic work, preserve evidence and mark further writer-dependent cases deferred. An investigation-only run cannot satisfy the complete integrated-repair target.
 

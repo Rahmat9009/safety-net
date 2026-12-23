@@ -4,7 +4,7 @@ import { validateOllamaModel, validateOllamaTarget, validWorkerTimeout } from '@
 import { BudgetExhaustedError, TIRION_METADATA_LIMIT, TIRION_REQUEST_LIMIT,
   type ModelBudgetStore, type ReservationSettlement, type TirionSessionReservation } from './budget-store.js';
 
-export { TIRION_METADATA_LIMIT, TIRION_REQUEST_LIMIT, TIRION_TOTAL_LOCAL_LIMIT } from './budget-store.js';
+export { TIRION_METADATA_LIMIT, TIRION_REQUEST_LIMIT } from './budget-store.js';
 const defaultTarget = 'http://127.0.0.1:11434';
 const maxBytes = 8 * 1024 * 1024;
 

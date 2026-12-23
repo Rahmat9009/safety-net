@@ -20,7 +20,7 @@ export interface DebtSurgeonsOptions {
   files: Readonly<Record<string, string>>;
   publicContract: string;
   callStyle?: DifferentialOptions['callStyle'];
-  /** Opt into the module graph rooted at the authorized source file. */
+  /** Opt into the module graph rooted at the pinned public entrypoint. */
   entryPath?: string;
   environment: ExecutionEnvironment;
   historyProbes: readonly Omit<Probe, 'lane'>[];
@@ -111,11 +111,20 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
     return plan;
   }
 
-  function historyVerified(permit: ScopedPermission) {
-    const prover = privateStore.read<ProverArtifact>(proverKey(permit.caseId, permit.caseRevision, permit.certificateDigest), 'prover');
+  const readProver = (permit: ScopedPermission) =>
+    privateStore.read<ProverArtifact>(proverKey(permit.caseId, permit.caseRevision, permit.certificateDigest), 'prover');
+
+  function historyVerified(permit: ScopedPermission, prover: ProverArtifact | undefined) {
     if (!options.coordination && !prover && permit.publicationProverDigest === undefined) return true;
     return prover !== undefined && sealedDigest(prover) === permit.publicationProverDigest &&
       prover.historyDigest === permit.historyDigest && historyProbesMatch(prover, options.historyProbes, options.requiredHistory);
+  }
+
+  function challengeEntryMatches(permit: ScopedPermission, scope: ProverArtifact['candidate']['scope'] | undefined) {
+    const publicEntry = scope?.entryPath;
+    if (publicEntry === undefined) return options.entryPath === undefined || options.entryPath === permit.approvedFile;
+    return options.entryPath === publicEntry && publicEntry !== permit.approvedFile && Object.hasOwn(options.files, publicEntry) &&
+      !!scope?.decisionId && permit.privateHelper === undefined;
   }
 
   async function fix(record: RepairResult, attempt: number) {
@@ -131,7 +140,13 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
     const testPath = permit.lockedTestPath;
     const testDiffDigest = permit.testDiffDigest;
     try { loadPlan(permit); } catch { stop(record, 'SEALED_PLAN_MISMATCH', permit.permissionId); return; }
-    if (!historyVerified(permit)) { stop(record, 'HISTORY_PROBES_UNVERIFIED', permit.permissionId); return; }
+    const prover = readProver(permit);
+    if (!historyVerified(permit, prover)) { stop(record, 'HISTORY_PROBES_UNVERIFIED', permit.permissionId); return; }
+    const publicEntry = prover?.candidate.scope.entryPath;
+    if (!challengeEntryMatches(permit, prover?.candidate.scope)) {
+      stop(record, 'CHALLENGE_ENTRY_MISMATCH', permit.permissionId); return;
+    }
+    const helperRegexBinding = publicEntry === undefined ? undefined : prover?.candidate.scope.decisionId;
     transition(record, 'REFACTORING');
     const receipt = await ctrl.writeOnce(receiptKey(attempt), async (): Promise<EditReceipt | null> => {
       if (!ctrl.consume(permit.permissionId, { ...options.current, currentTimeMs: now() })) {
@@ -142,16 +157,19 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
         '{"operations":[{"kind":"search_replace","path":"<file>",' +
         '"search":"<exact existing lines inside the authorized region>",' +
         '"replace":"<refactored lines preserving exact behavior under contract>","expected_sha256":null}]}. ' +
-        'Change only the authorized region (a function body or private initializer, plus authorizedPrivateHelper if listed); preserve locked tests and public API. ' +
+        (helperRegexBinding ? 'Change only the authorized regex literal; preserve locked tests and public API. ' :
+          'Change only the authorized region (a function body or private initializer, plus authorizedPrivateHelper if listed); preserve locked tests and public API. ') +
         'Step 3: only after apply_patch succeeds, reply "Done."',
         file: permit.approvedFile, symbol: permit.approvedSymbol, contract: options.publicContract,
         ...sourceSpanContext(options.files[permit.approvedFile]!, permit.approvedSpan),
         ...(permit.privateHelper ? { authorizedPrivateHelper: permit.privateHelper } : {}),
+        ...(helperRegexBinding === undefined ? {} : { helperRegexBinding, publicEntry }),
         ...(attempt === 2 ? { feedback: { category: 'BEHAVIOR_DIFFERENCE', contract: options.publicContract } } : {}) });
       const startedAtMs = now();
       const edit = await runScopedSourceEdit({ files: options.files, sourcePath: permit.approvedFile, testPath,
         acceptedTreeDigest: permit.testTreeDigest, testDiffDigest, prompt,
         scope: { symbol: permit.approvedSymbol, span: permit.approvedSpan,
+          ...(helperRegexBinding === undefined ? {} : { helperRegexBinding }),
           ...(permit.privateHelper ? { privateHelper: permit.privateHelper } : {}) },
         timeoutMs: Math.min(workerTimeoutMs, permit.expiresAtMs - startedAtMs, options.deadline - startedAtMs) },
       invocation => options.worker(invocation, attempt));
@@ -183,17 +201,20 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
         entry.candidateDigest !== sourceDigest(receipt.edit.source) || now() >= options.deadline) {
       stop(record, 'CANDIDATE_UNVERIFIED', permit?.permissionId); return;
     }
-    if (!historyVerified(permit)) { stop(record, 'HISTORY_PROBES_UNVERIFIED', permit.permissionId); return; }
+    const prover = readProver(permit);
+    if (!historyVerified(permit, prover)) { stop(record, 'HISTORY_PROBES_UNVERIFIED', permit.permissionId); return; }
+    const publicEntry = prover?.candidate.scope.entryPath;
+    if (!challengeEntryMatches(permit, prover?.candidate.scope)) {
+      stop(record, 'CHALLENGE_ENTRY_MISMATCH', permit.permissionId); return;
+    }
     const plan = loadPlan(permit);
     const snapshot: CandidateSnapshot = Object.freeze({ source: receipt.edit.source, digest: entry.candidateDigest,
       files: Object.freeze({ ...options.files, [permit.approvedFile]: receipt.edit.source }),
       environment: permit.environmentDigest, testTree: permit.testTreeDigest, acceptedAtMs: receipt.acceptedAtMs });
     const publicProbes: Probe[] = [...options.historyProbes.map(probe => ({ ...probe, lane: 'historical' as const })),
       ...options.publicProbes.map(probe => ({ ...probe, lane: 'public' as const }))];
-    if (options.entryPath !== undefined && options.entryPath !== permit.approvedFile) {
-      stop(record, 'CHALLENGE_ENTRY_MISMATCH', permit.permissionId); return;
-    }
     const graph = options.entryPath === undefined ? {} : { entryPath: options.entryPath,
+      ...(publicEntry === undefined ? {} : { sourcePath: permit.approvedFile }),
       files: Object.fromEntries(Object.entries(options.files).filter(([path]) => /\.(?:ts|tsx|js)$/.test(path) && path !== permit.lockedTestPath)) };
     const challenge: ChallengeInputs = { ...graph, ...(options.callStyle === undefined ? {} : { callStyle: options.callStyle }), revision: options.environment.isolation === 'local-fixture' && permit.caseId.startsWith('local-fixture/')
       ? `local-fixture/${permit.caseRevision}` : permit.caseRevision,
@@ -228,14 +249,14 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
       stop(record, 'MAPPED_FAULT_MISSING', permit.permissionId); return;
     }
     const mapped: AcceptedRepair['mapped'] = [];
-    const prover = privateStore.read<ProverArtifact>(proverKey(permit.caseId, permit.caseRevision, permit.certificateDigest), 'prover');
     const decisionId = prover?.candidate.scope.decisionId;
     for (const id of permit.requiredFaultIds) {
       const matches = options.mappedFaults.filter(fault => fault.originalFaultId === id);
       const fault = matches.length === 1 ? matches[0] : undefined;
       if (!fault) { stop(record, 'MAPPED_FAULT_DENIED', permit.permissionId); return; }
       const check = await runMappedFaultCheck({ source: snapshot.source, symbol: permit.approvedSymbol, helper: permit.privateHelper,
-        scope: { original: options.files[permit.approvedFile]!, span: permit.approvedSpan, ...(decisionId === undefined ? {} : { decisionId }) },
+        scope: { original: options.files[permit.approvedFile]!, span: permit.approvedSpan,
+          helperModule: publicEntry !== undefined, ...(decisionId === undefined ? {} : { decisionId }) },
         fault, tests, environment: permit.environmentDigest, testTree: permit.testTreeDigest,
         execute: (mutated, mapping) => options.mapped(snapshot, mutated, mapping) });
       if ('reason' in check) { stop(record, check.reason, permit.permissionId); return; }

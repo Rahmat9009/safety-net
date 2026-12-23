@@ -175,6 +175,22 @@ it('M5.5: resolves a relative .js import to an in-memory .ts module and erases t
   });
 });
 
+it('compares a reachable edited helper through the unchanged public entrypoint and rejects a detached helper', async () => {
+  await withRun(async input => {
+    const sourcePath = 'src/_lib/patterns.ts';
+    const original = 'export const patterns = { token: /^x|Z/ };';
+    const repaired = original.replace('^x|Z', '(?:^x)|Z');
+    const mutant = original.replace('^x', 'x');
+    const entry = "import { patterns } from '../_lib/patterns.js'; export function parse(value: string) { return patterns.token.test(value); }";
+    const options = { ...input, entryPath, sourcePath, original, symbol: 'parse', requiredHistory: [], maxReductions: 0,
+      files: { [entryPath]: entry, [sourcePath]: original }, probes: [{ id: 'prefix', lane: 'hidden' as const, input: 'qx' }] };
+    expect((await runDifferential({ ...options, candidate: repaired })).summary.verdict).toBe('pass');
+    expect((await runDifferential({ ...options, candidate: mutant })).summary.verdict).toBe('fail');
+    expect((await runDifferential({ ...options, candidate: repaired,
+      files: { ...options.files, [entryPath]: 'export function parse() { return false; }' } })).summary.verdict).toBe('insufficient');
+  });
+});
+
 it.each(['node:fs', 'typescript', '../../../outside.js', '../missing/index.js'])(
   'M5.5: fails closed on an import outside the in-memory graph (%s)', async specifier => {
     await withRun(async input => {

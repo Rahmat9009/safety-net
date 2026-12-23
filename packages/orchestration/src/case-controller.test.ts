@@ -73,6 +73,7 @@ function errors(source: string, ids: readonly string[]) {
 
 interface Scenario {
   budget?: number;
+  budgetProfile?: CaseControllerOptions['budget'];
   veto?: boolean;
   denyPlan?: boolean;
   challengerBudget?: number;
@@ -137,7 +138,7 @@ async function fixture(scenario: Scenario = {}) {
   const events: string[] = [];
   const invocationPrompts: string[] = [];
   const prompts: string[] = [];
-  const budget = { totalLocalCeiling: scenario.budget ?? 20,
+  const budget = scenario.budgetProfile ?? { totalLocalCeiling: scenario.budget ?? 20,
     ...(scenario.challengerBudget === undefined ? {} : { roleCaps: { Challenger: scenario.challengerBudget } }) };
   const seeded = new HandoffLedgerStore(dbPath);
   try { seeded.recordArtifact({ caseId: identityForCase.caseId, revision: 'stale', kind: 'old', producerRole: 'Scout', digest: staleArtifact }); }
@@ -397,6 +398,39 @@ it.each([
   expect(f.options.netBuilders.challenge).not.toHaveBeenCalled();
   expect(f.netBuilder).not.toHaveBeenCalled();
 });
+
+it.each([
+  { profile: {}, prior: 4, cap: 6, total: 108, repaired: true },
+  { profile: {}, prior: 5, cap: 6, total: 108, repaired: false },
+  { profile: { maxTirionSessions: 24, totalLocalCeiling: 240, omegaReasoningCeiling: 48, roleCaps: { Scout: 12, Challenger: 24 } },
+    prior: 22, cap: 24, total: 240, repaired: true },
+  { profile: { maxTirionSessions: 24, totalLocalCeiling: 240, omegaReasoningCeiling: 48, roleCaps: { Scout: 12, Challenger: 24 } },
+    prior: 23, cap: 24, total: 240, repaired: false },
+])('uses the $cap-session limit in fixture writer stages after $prior sessions', async ({ profile, prior, cap, total, repaired }) => {
+  const f = await fixture({ budgetProfile: profile, noPublication: true });
+  f.options.writers = { stateDir: f.options.writers.stateDir,
+    netBuilder: { fixtureDriver: () => f.netBuilder }, fixer: { fixtureDriver: () => f.fixer } };
+  const { shiftId, caseId, dbPath } = f.options;
+  const budget = new ModelBudgetStore(dbPath, profile);
+  try {
+    for (let i = 0; i < prior; i++) {
+      const session = { shiftId, caseId, role: 'Net Builder' as const, sessionKey: `prior-${i}` };
+      budget.reserveTirionSession(session);
+      for (let call = 0; call < 5; call++) budget.reserveTirionRequest({ ...session, provider: 'fixture', reservationId: `${i}-${call}` });
+    }
+  } finally { budget.close(); }
+  const result = await runCaseController(f.options);
+  expect(f.netBuilder).toHaveBeenCalledOnce();
+  expect(f.fixer).toHaveBeenCalledTimes(repaired ? 1 : 0);
+  if (!repaired) reported(result, 'HELD', 'BUDGET_EXHAUSTED');
+  else expect(result.challengerReview).toBe('pass');
+  const reasoningCalls = repaired ? 3 : 2;
+  expect(result.handoffs[0]?.envelope.remainingBudget).toBe(total - prior * 5 - 1);
+  expect(result.budgetSnapshot).toMatchObject({ tirionSessions: cap, omegaRequests: reasoningCalls,
+    remaining: { tirionSessions: 0, totalLocalRequests: total - prior * 5 - reasoningCalls - (repaired ? 2 : 1),
+      omegaRequests: (profile.omegaReasoningCeiling ?? 24) - reasoningCalls,
+      byRole: { Scout: (profile.roleCaps?.Scout ?? 4) - 1, Challenger: (profile.roleCaps?.Challenger ?? 6) - (reasoningCalls - 1) } } });
+}, 20_000);
 
 it('reports Scout budget exhaustion before model dispatch at a real zero balance', async () => {
   const f = await fixture({ budget: 0 });

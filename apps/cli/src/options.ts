@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { parseArgs } from 'node:util';
+import { shiftModelBudgetSchema } from '@safety-net/orchestration';
 import { isPublicId } from '@safety-net/server';
 import { z } from 'zod';
 
@@ -54,6 +55,7 @@ export const issueKey = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/u);
 const issueKeys = z.array(issueKey).max(1000);
 const schema = z.strictObject({ schemaVersion: z.literal(1), mode: mode.optional(), target: target.optional(), stateDir: short.optional(),
   maxCases: maxCases.optional(), durationMinutes: duration.optional(), host: host.optional(), port: port.optional(), excludeIssueKeys: issueKeys.optional(),
+  budget: shiftModelBudgetSchema.optional(),
   dateFns: z.strictObject({ repoDir: short, targetRevision: z.string().regex(/^[a-f0-9]{40}$/u), snapshot: short.optional(),
     issueKeys: issueKeys.optional(), excludeIssueKeys: issueKeys.optional(), ollamaBaseUrl: short.optional(), tirionBin: short.optional(), harnessDir: short.optional(),
     calibration: short.optional(), publication: z.strictObject({ enabled: z.boolean(), workflowId: z.int().positive().optional() }).optional(),
@@ -64,7 +66,7 @@ function setting<T>(schema: z.ZodType<T>, raw: unknown): T {
   if (!result.success) throw failUsage();
   return result.data;
 }
-const numeric = (raw: string | undefined) => raw === undefined ? undefined : /^\d+$/u.test(raw) ? Number(raw) : NaN;
+const numeric = (raw: string | undefined) => raw === undefined ? undefined : /^\d+$/u.test(raw) ? Number(raw) : Number.NaN;
 export function publicId(value: string | undefined) {
   if (!value || !isPublicId(value) || /^followups$/iu.test(value)) throw failUsage();
   return value;
@@ -90,7 +92,7 @@ export async function loadSettings(args: Arguments, cwd: string, env: NodeJS.Pro
   const dateFns = file.dateFns;
   const path = (value: string) => resolve(cwd, value.startsWith('~/') ? resolve(homedir(), value.slice(2)) : value);
   const selectedIssues = [...new Set(args.issues.length ? setting(issueKeys, args.issues) : dateFns?.issueKeys)];
-  return { mode: chosenMode, target: chosenTarget, issueKeys: selectedIssues,
+  return { mode: chosenMode, target: chosenTarget, issueKeys: selectedIssues, budget: file.budget,
     excludeIssueKeys: [...new Set([...(file.excludeIssueKeys ?? []), ...(dateFns?.excludeIssueKeys ?? [])])],
     stateDir: resolve(cwd, setting(short, file.stateDir ?? env['SAFETY_NET_STATE_DIR'] ?? '.safetynet')),
     maxCases: setting(maxCases, numeric(args.get('max-cases')) ?? file.maxCases ?? 1),

@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { environmentDigest } from '@safety-net/challenger';
 import { SonarClient, type SonarIssue } from '@safety-net/integrations';
@@ -43,7 +43,7 @@ function git(args: string[]) {
 }
 
 async function fixture(source: string, scripts: Record<string, string> = { lint: 'node --check lint.mjs', build: 'tsc --outDir dist' },
-  extraSuite = false, originalTests = baseTests) {
+  extraSuite = false, originalTests = baseTests, extraFiles: Record<string, string> = {}) {
   await mkdir(join(repoDir, 'src/format'), { recursive: true });
   await mkdir(join(root, 'work'));
   await writeFile(join(repoDir, sourcePath), source);
@@ -56,6 +56,10 @@ async function fixture(source: string, scripts: Record<string, string> = { lint:
   if (extraSuite) {
     await mkdir(join(repoDir, 'src/other'));
     await writeFile(join(repoDir, 'src/other/test.ts'), "import { test, expect } from 'vitest';\ntest('other scope', () => expect(1).toBe(2));\n");
+  }
+  for (const [path, contents] of Object.entries(extraFiles)) {
+    await mkdir(join(repoDir, dirname(path)), { recursive: true });
+    await writeFile(join(repoDir, path), contents);
   }
   git(['init']);
   git(['add', '.']);
@@ -105,6 +109,79 @@ it('does not map unsafe, imprecise, stale or ambiguously shared initializer loca
     { ...valid, component: `wrong:${sourcePath}` }, { ...valid, component: `${project}:src/missing/index.ts` },
   ] })).toEqual([]);
 });
+
+const parseEntry = 'src/parse/index.ts';
+const parseTests = 'src/parse/test.ts';
+const helperPath = 'src/parse/_lib/constants.ts';
+const offsetRegex = '/^([+-])(\\d{2})|Z/';
+const helperSource = `export const timezonePatterns = { basic: ${offsetRegex}, sibling: ${offsetRegex} };\n`;
+const entrySource = "import { match } from './_lib/use.js';\nexport function parse(value: string) { return match(value); }\n";
+const parseSuite = "import { expect, it } from 'vitest';\nimport { parse } from './index.js';\nit('valid', () => expect(parse('+01')).toBe('+01'));\n";
+const helperFiles: Record<string, string> = { [helperPath]: helperSource, [parseEntry]: entrySource, [parseTests]: parseSuite,
+  'src/parse/_lib/use.ts': "import { timezonePatterns } from './constants.js';\nexport const match = (value: string) => value.match(timezonePatterns.basic)?.[0] ?? 'invalid';\n" };
+const helperIssue = (path = helperPath) => {
+  const startOffset = helperSource.indexOf(offsetRegex) + 1;
+  return { ...issue('offset', regex, 'typescript:S5850'), component: `${project}:${path}`,
+    textRange: { startLine: 1, endLine: 1, startOffset, endOffset: startOffset + offsetRegex.length - 2 } };
+};
+
+it('maps only a pinned helper literal reachable from the public parser and ranks it with the pinned entry', async () => {
+  const options = await fixture(format, {}, false, baseTests, { ...helperFiles, 'src/parse/_lib/dead.ts': helperSource });
+  await writeFile(join(repoDir, parseEntry), 'working tree is not evidence');
+  const valid = helperIssue();
+  const findings = mapSonarIssuesToFindings({ ...options, issues: [valid, helperIssue('src/parse/_lib/dead.ts'),
+    { ...valid, rule: 'typescript:S7773' }, { ...valid, textRange: { ...valid.textRange, endOffset: 60 } }] });
+  expect(findings).toMatchObject([{ issueKey: 'offset', filePath: helperPath, symbol: 'parse', testPath: parseTests,
+    helper: { entryPath: parseEntry, decisionId: 'timezonePatterns.basic' } }]);
+  const [finding] = findings;
+  expect(helperSource.slice(finding!.start, finding!.end)).toBe(offsetRegex.slice(1, -1));
+  const readPinned = (path: string) => Object.hasOwn(helperFiles, path) ?
+    { sha: options.targetRevision, source: helperFiles[path]! } : undefined;
+  const scope = { entryPath: parseEntry, testPath: parseTests, decisionId: 'timezonePatterns.basic', contractId: 'parse offset',
+    directPublicContract: true, clearDecisionLink: true, isolatedTest: true, fastRunner: true, singleSmallEdit: true, baselineMs: 1, exclusions: [] };
+  expect(rankInventory(findings, readPinned, () => scope).candidates).toHaveLength(1);
+  expect(rankInventory(findings, readPinned, () => ({ ...scope, decisionId: 'timezonePatterns.sibling' })).candidates).toEqual([]);
+  expect(rankInventory(findings, readPinned, () => ({ ...scope, entryPath: 'src/missing/index.ts' })).candidates).toEqual([]);
+});
+
+it.each(['format', 'shared', 'type-only'])('resolves a shared-directory helper only with a unique runtime route (%s)', async mode => {
+  const path = 'src/_lib/offset/index.ts';
+  const publicFormat = "import { timezonePatterns } from '../_lib/offset/index.js';\n" +
+    "export function format(value: string) { return value.match(timezonePatterns.basic)?.[0] ?? 'invalid'; }\n";
+  const options = await fixture(mode === 'type-only' ? publicFormat.replace('import {', 'import type {') : publicFormat,
+    {}, false, baseTests, { [path]: helperSource, ...(mode === 'shared' ? {
+      [parseEntry]: publicFormat.replace('function format', 'function parse'), [parseTests]: parseSuite,
+    } : {}) });
+  expect(mapSonarIssuesToFindings({ ...options, issues: [helperIssue(path)] })).toMatchObject(mode === 'format' ? [{
+    filePath: path, testPath, symbol: 'format', helper: { entryPath: sourcePath, decisionId: 'timezonePatterns.basic' },
+  }] : []);
+});
+
+it('replays the repaired helper fault through the public test and locks the public entrypoint', async () => {
+  const options = await fixture(format, {}, false, baseTests, helperFiles);
+  const { netBuilders, debtSurgeons } = createDateFnsAdapters({ ...options, sourcePath: helperPath });
+  expect(debtSurgeons.entryPath).toBe(parseEntry);
+  expect(netBuilders.files).toEqual(helperFiles);
+  const repaired = helperSource.replace(offsetRegex, '/(?:^([+-])(\\d{2}))|Z/');
+  const edited = `${parseSuite}it('rejects prefix', () => expect(parse('q+01')).toBe('invalid'));\n`;
+  const candidate = { source: repaired, files: { ...netBuilders.files, [helperPath]: repaired, [parseTests]: edited },
+    digest: digestText(repaired), testTree: digestText(edited), environment: environmentDigest(environment), acceptedAtMs: Date.now() };
+  const fault = { ...mapping, kind: 'regex-literal' as const, originalRegex: offsetRegex, replacementRegex: `/${offsetRegex.slice(2)}`,
+    testId: 'rejects prefix', expected: 'invalid', actual: '+01' };
+  const start = helperSource.indexOf(offsetRegex) + 1;
+  const scope = { original: helperSource, span: { start, end: start + offsetRegex.length - 2 },
+    decisionId: 'timezonePatterns.basic', helperModule: true };
+  const execute = vi.fn((mutant: string, selected: FaultMapping) => debtSurgeons.mapped(candidate, mutant, selected));
+  const check = { source: repaired, symbol: 'parse', helper: undefined, fault, execute, scope,
+    environment: candidate.environment, testTree: candidate.testTree, tests: ['valid', fault.testId] };
+  expect(await runMappedFaultCheck(check)).toHaveProperty('observation');
+  expect(await runMappedFaultCheck({ ...check, scope: { ...scope, decisionId: 'timezonePatterns.sibling' } }))
+    .toEqual({ reason: 'MAPPED_FAULT_DENIED' });
+  expect(execute).toHaveBeenCalledOnce();
+  expect(execute.mock.calls[0]?.[0]).toBe(repaired.replace('(?:^', '(?:'));
+  await expect(debtSurgeons.mapped({ ...candidate, files: { ...candidate.files, [parseEntry]: 'changed' } }, helperSource, fault))
+    .rejects.toThrow('DATE_FNS_CANDIDATE_MISMATCH');
+}, 30_000);
 
 it('binds trusted engineering evidence and mapped Vitest failures to the same tree published by the commit builder', async () => {
   const options = await fixture(boundary);

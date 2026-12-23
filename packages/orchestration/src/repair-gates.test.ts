@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { engineeringGate, mapCandidateFault, runMappedFaultCheck, type EngineeringEvidence, type FaultMapping } from './repair-gates.js';
+import { engineeringGate, mapCandidateFault, mappedFaultPassed, runMappedFaultCheck, type EngineeringEvidence, type FaultMapping } from './repair-gates.js';
 
 const context = { candidateDigest: 'B', environment: 'env', testTree: 'A', tests: ['one'], sourcePath: 'source.ts', afterMs: 10, now: 20 };
 const good = { candidateDigest: 'B', environment: 'env', startedAtMs: 11, passed: true };
@@ -88,6 +88,17 @@ const quotedSource = format.replace(formatRegex, quoted);
 const quotedRepair = quotedSource.replace('P+p+|P+|p+', 'P+(?:p+)?|p+');
 const regexScope = { original: quotedSource, span: { start: quotedSource.indexOf(quoted), end: quotedSource.indexOf(quoted) + quoted.length },
   decisionId: 'longFormattingTokensRegExp' };
+
+it('requires both mapped replays to report the exact calibrated date outcome', () => {
+  const fault: FaultMapping = { ...regexFault(quoted, narrowed), resultKind: 'date', testId: 'one',
+    expected: '2020-01-01T00:00:00.000Z', actual: 'Invalid Date' };
+  const failure = { testId: fault.testId, assertionId: fault.assertionId, expected: fault.expected, actual: fault.actual };
+  const replay = { ...suite, runId: 'mutant', sourceTree: 'C', outcome: 'FAIL' as const, failure };
+  const binding = { ...context, restored: suite.sourceTree, mutated: replay.sourceTree };
+  expect(mappedFaultPassed({ restored: suite, mutated: [replay, { ...replay, runId: 'mutant-2' }] }, fault, binding)).toBe(true);
+  expect(mappedFaultPassed({ restored: suite,
+    mutated: [replay, { ...replay, runId: 'mutant-2', failure: { ...failure, actual: '2020-01-01T00:00:01.000Z' } }] }, fault, binding)).toBe(false);
+});
 
 it('rebases the frozen quoted-token mutation onto the authorized repaired initializer only', () => {
   expect(mapCandidateFault(quotedRepair, 'format', undefined, regexFault(quoted, narrowed), regexScope))
