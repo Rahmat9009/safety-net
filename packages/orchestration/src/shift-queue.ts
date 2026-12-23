@@ -484,6 +484,8 @@ async function executeLeasedJob(store: ShiftQueueStore, lease: ShiftJobLease, no
         return 'cutoff';
       }
       if (error instanceof ShiftQueueError && error.code === 'STALE_LEASE_TOKEN') throw error;
+      if (controller.signal.aborted && controller.signal.reason instanceof ShiftQueueError &&
+          controller.signal.reason.code === 'STALE_LEASE_TOKEN') throw controller.signal.reason;
       receipt = failureCheckpoint(error instanceof ShiftQueueError && error.code === 'CORRUPT_CHECKPOINT' ? error.code : 'EXECUTION_THROWN');
     }
     controller.signal.throwIfAborted();

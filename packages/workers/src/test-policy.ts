@@ -10,11 +10,32 @@ const literal = (expression: ts.Expression): boolean => ts.isStringLiteral(expre
   [ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword].includes(expression.kind) ||
   (ts.isPrefixUnaryExpression(expression) && expression.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(expression.operand));
 
+function formatSyntaxDiagnostics(source: string, diagnostics: readonly ts.Diagnostic[]): string[] {
+  const sf = ts.createSourceFile('suite.ts', source, ts.ScriptTarget.Latest, false);
+  const out: string[] = [];
+  for (const d of diagnostics) {
+    if (d.category !== ts.DiagnosticCategory.Error) continue;
+    const code = Number.isInteger(d.code) ? `TS${d.code}` : 'TS_ERR';
+    if (typeof d.start === 'number' && d.start >= 0 && d.start <= source.length) {
+      const pos = sf.getLineAndCharacterOfPosition(d.start);
+      out.push(`${code}@L${pos.line + 1}:C${pos.character + 1}`);
+    } else {
+      out.push(code);
+    }
+    if (out.length >= 8) break;
+  }
+  return [...new Set(out)];
+}
+
 /** Deliberately narrow additive-test grammar. Existing code is preserved, not reauthorized. */
 export function validateTestEdit(original: string, candidate: string, publicModule: string, publicSymbol: string) {
   const parse = (source: string) => {
-    if (ts.transpileModule(source, { reportDiagnostics: true }).diagnostics?.some(
-      d => d.category === ts.DiagnosticCategory.Error)) deny('INVALID_TEST_SYNTAX');
+    const errorDiags = ts.transpileModule(source, { reportDiagnostics: true }).diagnostics?.filter(
+      d => d.category === ts.DiagnosticCategory.Error) ?? [];
+    if (errorDiags.length > 0) {
+      const diagnostics = formatSyntaxDiagnostics(source, errorDiags);
+      throw new Error('INVALID_TEST_SYNTAX', diagnostics.length > 0 ? { cause: { diagnostics } } : undefined);
+    }
     return ts.createSourceFile('suite.ts', source, ts.ScriptTarget.Latest, true);
   };
   const old = parse(original);
@@ -146,6 +167,36 @@ export function validateTestEdit(original: string, candidate: string, publicModu
     visitTest(statement);
   }
   return names;
+}
+
+/** Extract already-imported Vitest helpers and the public symbol alias from an existing test file. */
+export function extractTestImports(original: string, publicModule: string, publicSymbol: string): {
+  vitest: string[];
+  symbol?: string;
+  testFn?: string;
+} {
+  const file = ts.createSourceFile('suite.ts', original, ts.ScriptTarget.Latest, true);
+  const vitest: string[] = [];
+  let symbol: string | undefined;
+  let testFn: string | undefined;
+  for (const statement of file.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+    const bindings = statement.importClause?.namedBindings;
+    if (!bindings || !ts.isNamedImports(bindings) || statement.importClause?.isTypeOnly) continue;
+    for (const binding of bindings.elements) {
+      const exported = binding.propertyName?.text ?? binding.name.text;
+      if (binding.isTypeOnly) continue;
+      if (statement.moduleSpecifier.text === 'vitest') {
+        if (!vitest.includes(binding.name.text)) vitest.push(binding.name.text);
+        if ((exported === 'it' || exported === 'test') && testFn === undefined) testFn = binding.name.text;
+      }
+      if (statement.moduleSpecifier.text === publicModule && exported === publicSymbol && symbol === undefined) {
+        symbol = binding.name.text;
+      }
+    }
+  }
+  vitest.sort((a, b) => a.localeCompare(b));
+  return { vitest, ...(symbol ? { symbol } : {}), ...(testFn ? { testFn } : {}) };
 }
 
 export function validateCollectedTests(before: readonly string[], after: readonly string[], added: readonly string[]) {

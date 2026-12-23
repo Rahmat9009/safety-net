@@ -44,15 +44,36 @@ export class NetBuildersStore {
     const payload = this.db.prepare('SELECT payload FROM m3_writer_receipts WHERE id = ?').get(id)?.['payload'];
     return typeof payload === 'string' ? JSON.parse(payload) as T : undefined;
   }
-  async writeOnce<T>(id: string, execute: () => Promise<T>): Promise<T> {
-    const claim = this.db.prepare('INSERT OR IGNORE INTO m3_writer_receipts (id) VALUES (?)').run(id);
-    if (claim.changes === 0) {
-      const payload = this.db.prepare('SELECT payload FROM m3_writer_receipts WHERE id = ?').get(id)?.['payload'];
-      if (typeof payload !== 'string') throw new Error('WRITER_RECONCILIATION_REQUIRED');
-      return JSON.parse(payload) as T;
+  hasWriterReceiptRow(id: string): boolean {
+    return this.db.prepare('SELECT 1 FROM m3_writer_receipts WHERE id = ?').get(id) !== undefined;
+  }
+  async writeOnce<T>(id: string, execute: () => Promise<T>, hooks?: {
+    beforeClaim?: () => void;
+    beforeCommit?: () => void;
+    reconcileIncomplete?: () => 'retry_safe' | 'hold' | Promise<'retry_safe' | 'hold'>;
+  }): Promise<T> {
+    const existing = this.db.prepare('SELECT payload FROM m3_writer_receipts WHERE id = ?').get(id);
+    if (existing && typeof existing['payload'] === 'string') {
+      return JSON.parse(existing['payload']) as T;
+    }
+    if (existing) {
+      // An incomplete NULL row exists: never blindly delete it. Retry only when durable evidence proves no dispatch occurred.
+      const decision = hooks?.reconcileIncomplete ? await hooks.reconcileIncomplete() : 'hold';
+      if (decision !== 'retry_safe') throw new Error('WRITER_RECONCILIATION_REQUIRED');
+      hooks?.beforeClaim?.();
+    } else {
+      hooks?.beforeClaim?.();
+      const claim = this.db.prepare('INSERT OR IGNORE INTO m3_writer_receipts (id) VALUES (?)').run(id);
+      if (claim.changes === 0) {
+        const payload = this.db.prepare('SELECT payload FROM m3_writer_receipts WHERE id = ?').get(id)?.['payload'];
+        if (typeof payload !== 'string') throw new Error('WRITER_RECONCILIATION_REQUIRED');
+        return JSON.parse(payload) as T;
+      }
     }
     const receipt = await execute();
-    this.db.prepare('UPDATE m3_writer_receipts SET payload = ? WHERE id = ?').run(JSON.stringify(receipt), id);
+    hooks?.beforeCommit?.();
+    const updated = this.db.prepare('UPDATE m3_writer_receipts SET payload = ? WHERE id = ? AND payload IS NULL').run(JSON.stringify(receipt), id);
+    if (updated.changes !== 1) throw new Error('WRITER_RECONCILIATION_REQUIRED');
     return receipt;
   }
   issue(permission: ScopedPermission): ScopedPermission {

@@ -113,6 +113,50 @@ export function hasNamedControlTest(original: string, edited: string, testId: st
   return matches.length === 1 && matches[0] === true;
 }
 
+/** Recover actual public inputs passed specifically inside the named control test. */
+export function namedControlTestArguments(original: string, edited: string, testId: string, symbol: string): unknown[][] {
+  validateTestEdit(original, edited, './index.js', symbol);
+  const parse = (text: string) => ts.createSourceFile('test.ts', text, ts.ScriptTarget.Latest, true);
+  const before = parse(original);
+  const after = parse(edited);
+  const testAliases = new Set(before.statements.flatMap(statement => {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) || statement.moduleSpecifier.text !== 'vitest') return [];
+    const named = statement.importClause?.namedBindings;
+    return named && ts.isNamedImports(named) ? named.elements.filter(item => ['test', 'it'].includes(item.propertyName?.text ?? item.name.text))
+      .map(item => item.name.text) : [];
+  }));
+  const symbolNames = new Set(before.statements.flatMap(node => {
+    if (!ts.isImportDeclaration(node) || !ts.isStringLiteral(node.moduleSpecifier) || node.moduleSpecifier.text !== './index.js') return [];
+    const bindings = node.importClause?.namedBindings;
+    return bindings && ts.isNamedImports(bindings) ? bindings.elements.filter(element =>
+      (element.propertyName?.text ?? element.name.text) === symbol && !element.isTypeOnly).map(element => element.name.text) : [];
+  }));
+  const bodies: ts.ConciseBody[] = [];
+  function findTests(node: ts.Node) {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && testAliases.has(node.expression.text)) {
+      const [name, callback] = node.arguments;
+      if (name && ts.isStringLiteral(name) && name.text === testId && callback && ts.isArrowFunction(callback)) {
+        bodies.push(callback.body);
+      }
+    }
+    ts.forEachChild(node, findTests);
+  }
+  after.statements.slice(before.statements.length).forEach(findTests);
+  if (bodies.length !== 1) return [];
+  const inputs: unknown[][] = [];
+  function collect(node: ts.Node) {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && symbolNames.has(node.expression.text)) {
+      const values = node.arguments.map(arg => literalValue(arg));
+      inputs.push(values);
+      const epochArgs = node.arguments.map((arg, index) => epochAlias(arg, values[index]));
+      if (epochArgs.some((arg, index) => !Object.is(arg, values[index]))) inputs.push(epochArgs);
+    }
+    ts.forEachChild(node, collect);
+  }
+  collect(bodies[0]!);
+  return inputs;
+}
+
 /** Recover actual public inputs from the worker's already restricted append-only test grammar. */
 export function exposedArguments(original: string, edited: string, symbol: string): unknown[][] {
   validateTestEdit(original, edited, './index.js', symbol);

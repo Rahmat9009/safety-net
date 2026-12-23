@@ -1,5 +1,5 @@
 import { defineWorkflow, inputStep, outputStep, SqliteWorkflowRunStore, tool, toolStep } from '@future-agi/omega-core';
-import { runJournaledWorkflow } from './durable-tool-journal.js';
+import { fenceWorkflowRunStore, isLeaseInterruption, runJournaledWorkflow } from './durable-tool-journal.js';
 import { assertTransition, type CaseState, type PermissionCheckContext } from '@safety-net/domain';
 import { environmentDigest, OBSERVATION_COMPARATOR, PrivateChallengeStore, runDifferential, sealedDigest,
   sourceDigest, type DifferentialOptions, type ExecutionEnvironment, type Probe, type PublicChallengeResult } from '../../challenger/src/index.js';
@@ -33,8 +33,14 @@ export interface DebtSurgeonsOptions {
   workerTimeoutMs?: number;
   worker(invocation: Parameters<WorkerDriver>[0], attempt: number): ReturnType<WorkerDriver>;
   /** Optional unified-controller intake, before the independent comparison begins. */
-  coordination?: { key: string; caseId: string; revision: string;
-    handoff(attempt: number, candidateDigest: string, repairDiffDigest: string): void };
+  coordination?: {
+    key: string;
+    caseId: string;
+    revision: string;
+    handoff(attempt: number, candidateDigest: string, repairDiffDigest: string): void;
+    assertActive?: () => void;
+    reconcileIncompleteWriter?: (attempt: number, permissionId: string) => 'retry_safe' | 'hold' | Promise<'retry_safe' | 'hold'>;
+  };
   engineering(candidate: CandidateSnapshot): Promise<EngineeringEvidence>;
   mapped(candidate: CandidateSnapshot, mutatedSource: string, mapping: FaultMapping): Promise<FaultObservation>;
   reviewer(input: { candidateDigest: string; challenge: PublicChallengeResult }): Promise<'pass' | 'veto' | 'insufficient'>;
@@ -121,14 +127,17 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
     ...(options.workerTimeoutMs === undefined ? [] : [options.workerTimeoutMs])]);
   const ctrl = new NetBuildersStore(options.dbPath);
   const privateStore = new PrivateChallengeStore(options.dbPath);
-  const workflowStore = await SqliteWorkflowRunStore.open(options.dbPath).catch(error => {
+  const rawWorkflowStore = await SqliteWorkflowRunStore.open(options.dbPath).catch(error => {
     privateStore.close(); ctrl.close(); throw error;
   });
+  const assertActive = options.coordination?.assertActive;
+  const workflowStore = fenceWorkflowRunStore(rawWorkflowStore, assertActive);
   const initial: RepairResult = { state: 'PROTECTED', transitions: ['PROTECTED'], attempts: [], retries: 0 };
   const receiptKey = (attempt: number) => `${binding}:source:${attempt}`;
   const permitId = (attempt: number) => attempt === 1 ? options.permissionId : `${options.permissionId}:retry`;
 
   function stop(record: RepairResult, reason: string, permissionId?: string) {
+    assertActive?.();
     if (permissionId !== undefined) ctrl.revoke(permissionId, now());
     record.reason = reason;
     transition(record, 'HELD');
@@ -182,15 +191,17 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
       stop(record, 'CHALLENGE_ENTRY_MISMATCH', permit.permissionId); return;
     }
     const helperRegexBinding = publicEntry === undefined ? undefined : prover?.candidate.scope.decisionId;
+    assertActive?.();
     transition(record, 'REFACTORING');
     const receipt = await ctrl.writeOnce(receiptKey(attempt), async (): Promise<EditReceipt | null> => {
+      assertActive?.();
       if (!ctrl.consume(permit.permissionId, { ...options.current, currentTimeMs: now() })) {
         ctrl.revoke(permit.permissionId, now()); return null;
       }
       const rule = sanitizeFindingField(options.findingRule ?? prover?.candidate.rule, MAX_FIXER_RULE_LENGTH);
       const findingMessage = sanitizeFindingField(options.findingMessage ?? prover?.candidate.message, MAX_FIXER_MESSAGE_LENGTH);
       const prompt = JSON.stringify({ action: 'You MUST edit the target source file before replying. ' +
-        'Inspect the numbered sourceContext around targetSpan; if needed, call read_slice on file with sourceSlice. Then call apply_patch with ' +
+        'Inspect the numbered sourceContext around targetSpan. Step 1: call read_slice on file with sourceSlice. Step 2: call apply_patch with ' +
         '{"operations":[{"kind":"search_replace","path":"<file>",' +
         '"search":"<exact existing lines inside the authorized region>",' +
         '"replace":"<refactored lines preserving exact behavior under contract>","expected_sha256":null}]}. ' +
@@ -213,6 +224,11 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
         timeoutMs: Math.min(workerTimeoutMs, permit.expiresAtMs - startedAtMs, options.deadline - startedAtMs) },
       invocation => options.worker(invocation, attempt));
       return { edit, acceptedAtMs: now() };
+    }, {
+      ...(assertActive ? { beforeClaim: assertActive, beforeCommit: assertActive } : {}),
+      ...(options.coordination?.reconcileIncompleteWriter ? {
+        reconcileIncomplete: () => options.coordination!.reconcileIncompleteWriter!(attempt, permit.permissionId),
+      } : {}),
     });
     if (!receipt) { stop(record, 'PERMISSION_DENIED', permit.permissionId); return; }
     const candidateDigest = sourceDigest(receipt.edit.source);
@@ -269,6 +285,7 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
     if (checked.summary.verdict !== 'pass') {
       entry.reason = checked.summary.category;
       if (checked.summary.verdict === 'fail' && attempt === 1 && now() < Math.min(permit.expiresAtMs, options.deadline)) {
+        assertActive?.();
         ctrl.retry(permit.permissionId, now(), options.deadline);
         record.retries++;
         transition(record, 'PROTECTED'); return;
@@ -317,7 +334,10 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
     // A restart after acceptance must not replace the already durable evidence.
     if (prior) {
       if (prior.writerReceiptKey !== accepted.writerReceiptKey || prior.permissionDigest !== accepted.permissionDigest) throw new Error('ACCEPTANCE_CONFLICT');
-    } else privateStore.save(key, 'accepted', accepted);
+    } else {
+      assertActive?.();
+      privateStore.save(key, 'accepted', accepted);
+    }
     transition(record, 'PR_PENDING');
   }
 
@@ -328,15 +348,19 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
         inputSchema: { snapshot: 'string' },
         // In a coordinated run, writes, review dispatch and acceptance are independently fenced.
         ...(options.coordination ? { annotations: { idempotent: true } } : {}), execute: async args => {
+          assertActive?.();
           const record: RepairResult = index === 0 ? structuredClone(initial) : JSON.parse(String(args.snapshot));
           const attempt = index < 2 ? 1 : 2;
           try {
             if (phase.startsWith('fix')) await fix(record, attempt);
             else await verify(record, attempt);
           } catch (error) {
-            stop(record, error instanceof Error && error.message === 'BUDGET_EXHAUSTED' ? error.message :
+            if (isLeaseInterruption(error)) throw error;
+            assertActive?.();
+            stop(record, error instanceof Error && (error.message === 'BUDGET_EXHAUSTED' || error.message === 'WRITER_RECONCILIATION_REQUIRED') ? error.message :
               phase.startsWith('fix') ? 'SOURCE_EDIT_REJECTED' : 'VERIFICATION_INSUFFICIENT', permitId(attempt));
           }
+          assertActive?.();
           return { snapshot: JSON.stringify(record) };
         } }), { arguments: { snapshot: index === 0 ? '{}' : `{{nodes.${phases[index - 1]}.content.snapshot}}` } })),
       outputStep('done', { inputFrom: 'nodes.verify2.content' }),
@@ -344,11 +368,12 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
     const threadId = `m4:${binding}`;
     const head = (await workflowStore.listByThread(threadId, { limit: 1 }))[0];
     const result = head?.status === 'succeeded' ? head.run :
-      await runJournaledWorkflow(options.dbPath, workflowStore, threadId, workflow, { binding });
+      await runJournaledWorkflow(options.dbPath, workflowStore, threadId, workflow, { binding }, assertActive);
+    assertActive?.();
     if (result.status !== 'succeeded') throw new Error('DEBT_SURGEONS_WORKFLOW_FAILED');
     if (!result.output || typeof result.output !== 'object' || !('snapshot' in result.output) || typeof result.output.snapshot !== 'string') {
       throw new Error('DEBT_SURGEONS_WORKFLOW_FAILED');
     }
     return JSON.parse(result.output.snapshot) as RepairResult;
-  } finally { await workflowStore.close(); privateStore.close(); ctrl.close(); }
+  } finally { await rawWorkflowStore.close(); privateStore.close(); ctrl.close(); }
 }

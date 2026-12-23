@@ -7,7 +7,7 @@ import { digestText, type Candidate, type CandidateSnapshot, type CaseCommitInte
   type EngineeringEvidence, type FaultMapping, type FrozenFault, type NetBuildersOptions } from '@safety-net/orchestration';
 import { z } from 'zod';
 import { dateFnsLayout } from './date-fns-inventory.js';
-import { applyReportedFault, coupledMutation, exposedArguments, hasNamedControlTest, observeFailure, runTargetStryker,
+import { applyReportedFault, coupledMutation, exposedArguments, hasNamedControlTest, namedControlTestArguments, observeFailure, runTargetStryker,
   witnessMatcher } from './date-fns-proof.js';
 import { createTargetRunner, runVitest, type RunOptions, type TargetWorkspace } from './date-fns-runner.js';
 
@@ -136,8 +136,15 @@ test('controller public witness', () => expect(subject(...${JSON.stringify(args)
       const exposed = new Set(exposedInputs.map(input => canonicalSerialize(input)));
       const calibrated = gap.faults.map(({ fault, witness }) => {
         const control = controls.find(item => item.issueKey === candidate.issueKey && item.mapping.originalFaultId === fault.fingerprint);
-        if (!control || !witness || !added.includes(control.mapping.testId) || !hasNamedControlTest(oldTest, tests, control.mapping.testId) ||
-            !exposed.has(canonicalSerialize(control.args))) throw new Error('DATE_FNS_PROOF_INPUT_MISMATCH');
+        if (!control || !witness || !added.includes(control.mapping.testId) || !hasNamedControlTest(oldTest, tests, control.mapping.testId)) {
+          throw new Error('DATE_FNS_PROOF_INPUT_MISMATCH');
+        }
+        const expectedArgKey = canonicalSerialize(control.args);
+        const namedArgs = new Set(namedControlTestArguments(oldTest, tests, control.mapping.testId, candidate.symbol)
+          .map(input => canonicalSerialize(input)));
+        if (!exposed.has(expectedArgKey) || !namedArgs.has(expectedArgKey)) {
+          throw new Error('DATE_FNS_PROOF_INPUT_MISMATCH');
+        }
         return { fault, witness, mapping: control.mapping };
       });
       const additive = [(await scoped(source, tests)).run, (await scoped(source, tests)).run];

@@ -91,11 +91,14 @@ async function checkedSnapshot(root: string) {
   catch (cause) { throw new Error('UNAUTHORIZED_DIFF', { cause }); }
 }
 
-async function validateInvocation({ root, testPath, timeoutMs, prompt }: WorkerInvocation, stateDir: string) {
+async function validateInvocation({ root, testPath, appendPath, timeoutMs, prompt }: WorkerInvocation, stateDir: string) {
   if (!validWorkerTimeout(timeoutMs) || prompt.length > 32_768) {
     throw new Error('INVALID_WORKER_BUDGET');
   }
   if (!safeTreePath(testPath)) throw new Error('UNSAFE_PATH');
+  if (appendPath !== undefined && (!safeTreePath(appendPath) || appendPath === testPath || dirname(appendPath) !== dirname(testPath))) {
+    throw new Error('UNSAFE_PATH');
+  }
   await validateWorkspaceRoot(root);
   if (under(resolve(stateDir), root)) throw new Error('UNSAFE_WORKER_STATE');
 }
@@ -127,9 +130,9 @@ async function removeStaging(dir: string) {
 async function stageEdit<T>(invocation: WorkerInvocation, tree: Tree,
   launch: (invocation: WorkerInvocation, stagedTree: Tree) => Promise<LoopbackExit>, hooks: StagingHooks,
   accept: (session: string, output: Buffer, digest: string) => Promise<T>) {
-  const { root, testPath } = invocation;
+  const { root, testPath, appendPath } = invocation;
   const baseline = tree.get(testPath);
-  if (!baseline?.bytes) throw new Error('UNSAFE_PATH');
+  if (!baseline?.bytes || (appendPath !== undefined && tree.has(appendPath))) throw new Error('UNSAFE_PATH');
   // mkdtemp creates the private (0700) parent atomically; the staged tree retains baseline modes.
   const dir = await mkdtemp(join(tmpdir(), 'safety-net-staged-'));
   const staged = join(dir, 'work');
@@ -137,25 +140,59 @@ async function stageEdit<T>(invocation: WorkerInvocation, tree: Tree,
     await copyTree(staged, tree);
     const before = await snapshot(staged);
     checkAbort(hooks.signal);
+    const wallStart = Date.now();
+    const monoStart = performance.now();
     const exit = await launch({ ...invocation, root: staged }, before);
+    const timings = {
+      wallClockDurationMs: Math.max(0, Math.round(Date.now() - wallStart)),
+      monotonicDurationMs: Math.max(0, Math.round(performance.now() - monoStart)),
+    };
     checkAbort(hooks.signal);
     let session: string;
     try { session = validateProductionWorkerResult(exit); }
     catch (error) {
-      if (!(error instanceof Error) || !exit.stderr) throw error;
-      throw diagnosticError(error.message, exit.stderr);
+      if (!(error instanceof Error)) throw error;
+      const meta = extractLoopbackMeta(exit, undefined, timings);
+      if (!exit.stderr && !Object.keys(meta).length) throw error;
+      throw diagnosticError(error.message, exit.stderr ?? '', meta);
     }
     await hooks.onBeforeStagingVerification?.(staged);
     checkAbort(hooks.signal);
     const after = await checkedSnapshot(staged);
-    verifyTree(before, after, testPath);
-    const target = after.get(testPath)!;
-    if (baseline.hash === target.hash) throw diagnosticError('EMPTY_DIFF', exit.stderr ?? '');
-    // Fail here, not after writeback in workspace.verify(), if the edit is not valid UTF-8.
-    new TextDecoder('utf-8', { fatal: true }).decode(target.bytes!);
+    let outputBytes: Buffer;
+    let outputTreeDigest: string;
+    if (appendPath !== undefined && after.has(appendPath)) {
+      const appended = after.get(appendPath)!;
+      if (!appended.bytes || appended.nlink !== 1 || (appended.mode & 0o111) !== 0) throw unauthorized();
+      const withoutAppended = new Map(after);
+      withoutAppended.delete(appendPath);
+      verifyTree(before, withoutAppended);
+      const appendedText = new TextDecoder('utf-8', { fatal: true }).decode(appended.bytes);
+      if (!appendedText.trim()) {
+        throw diagnosticError('EMPTY_DIFF', exit.stderr ?? '', extractLoopbackMeta(exit, undefined, { ...timings, workspaceBytesChanged: false }));
+      }
+      const needsNewline = baseline.bytes.length > 0 && baseline.bytes[baseline.bytes.length - 1] !== 0x0a;
+      outputBytes = needsNewline
+        ? Buffer.concat([baseline.bytes, Buffer.from('\n', 'utf8'), appended.bytes])
+        : Buffer.concat([baseline.bytes, appended.bytes]);
+      new TextDecoder('utf-8', { fatal: true }).decode(outputBytes);
+      const combinedTree = new Map(before);
+      combinedTree.set(testPath, { ...before.get(testPath)!, hash: sha256(outputBytes), bytes: outputBytes });
+      outputTreeDigest = treeDigest(combinedTree);
+    } else {
+      verifyTree(before, after, testPath);
+      const target = after.get(testPath)!;
+      if (baseline.hash === target.hash) {
+        throw diagnosticError('EMPTY_DIFF', exit.stderr ?? '', extractLoopbackMeta(exit, undefined, { ...timings, workspaceBytesChanged: false }));
+      }
+      // Fail here, not after writeback in workspace.verify(), if the edit is not valid UTF-8.
+      new TextDecoder('utf-8', { fatal: true }).decode(target.bytes!);
+      outputBytes = target.bytes!;
+      outputTreeDigest = treeDigest(after);
+    }
     verifyTree(tree, await checkedSnapshot(root));
     checkAbort(hooks.signal);
-    return { exit: { code: exit.code, stdout: exit.stdout }, accepted: await accept(session, target.bytes!, treeDigest(after)) };
+    return { exit: { code: exit.code, stdout: exit.stdout }, accepted: await accept(session, outputBytes, outputTreeDigest) };
   } finally { await removeStaging(dir); }
 }
 
@@ -228,9 +265,61 @@ function redactStderr(raw: Buffer, truncated: boolean): string {
   return new TextDecoder().decode(Buffer.from(redacted).subarray(0, maxStderrBytes), { stream: true });
 }
 
-function diagnosticError(reason: string, stderr: string): Error {
+export interface WorkerDiagnosticMeta {
+  modelId?: string;
+  toolNames?: string[];
+  toolCounts?: { calls?: number; successes?: number; errors?: number; denials?: number };
+  patchAttempted?: boolean;
+  workspaceBytesChanged?: boolean;
+  wallClockDurationMs?: number;
+  monotonicDurationMs?: number;
+  requestCount?: number;
+  metadataRequestCount?: number;
+}
+
+const SAFE_TOOL_TOKEN = /^[a-zA-Z0-9_.:-]{1,64}$/u;
+
+function extractLoopbackMeta(exit: LoopbackExit, defaultModel?: string, overrides: Partial<WorkerDiagnosticMeta> = {}): WorkerDiagnosticMeta {
+  const toolNames = new Set<string>();
+  if (exit.stderr) {
+    for (const match of exit.stderr.matchAll(/^tool:\s*([a-zA-Z0-9_.:-]{1,64})\b/gmu)) {
+      const name = match[1];
+      if (name && SAFE_TOOL_TOKEN.test(name)) toolNames.add(name);
+    }
+  }
+  let modelId = defaultModel;
+  let toolCounts: WorkerDiagnosticMeta['toolCounts'];
+  try {
+    const parsed = JSON.parse(exit.stdout) as Record<string, unknown>;
+    if (typeof parsed['effective_model'] === 'string' && parsed['effective_model'].trim()) {
+      modelId = parsed['effective_model'].trim();
+    }
+    const tools = parsed['tools'];
+    if (tools && typeof tools === 'object' && !Array.isArray(tools)) {
+      const t = tools as Record<string, unknown>;
+      const counts: NonNullable<WorkerDiagnosticMeta['toolCounts']> = {};
+      for (const field of ['calls', 'successes', 'errors', 'denials'] as const) {
+        const value = t[field];
+        if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) counts[field] = value;
+      }
+      if (Object.keys(counts).length > 0) toolCounts = counts;
+    }
+  } catch { /* Non-JSON stdout is already handled as MALFORMED_WORKER_RESULT. */ }
+  const sortedTools = [...toolNames].sort((a, b) => a.localeCompare(b)).slice(0, 16);
+  const patchAttempted = overrides.patchAttempted ?? (sortedTools.includes('apply_patch') ? true : (toolCounts?.calls === 0 ? false : undefined));
+  return {
+    ...(modelId ? { modelId } : {}),
+    ...(sortedTools.length > 0 ? { toolNames: sortedTools } : {}),
+    ...(toolCounts ? { toolCounts } : {}),
+    ...(patchAttempted !== undefined ? { patchAttempted } : {}),
+    ...overrides,
+  };
+}
+
+function diagnosticError(reason: string, stderr: string, meta?: WorkerDiagnosticMeta): Error {
   // Keep worker text out of canonical error messages, results and durable evidence.
-  return new Error(reason, stderr ? { cause: { stderr } } : undefined);
+  const cause = stderr || meta ? { ...(stderr ? { stderr } : {}), ...(meta ? { meta } : {}) } : undefined;
+  return new Error(reason, cause ? { cause } : undefined);
 }
 
 function runChild(argv: string[], invocation: WorkerInvocation, options: TirionLoopbackOptions): Promise<LoopbackExit> {
@@ -242,6 +331,8 @@ function runChild(argv: string[], invocation: WorkerInvocation, options: TirionL
     env: { PATH: '/usr/bin:/bin', HOME: '/sandbox/home', USER: 'worker', LOGNAME: 'worker', TMPDIR: '/sandbox/scratch',
       LANG: 'C.UTF-8', TZ: 'UTC', TIRION_HOME: '/sandbox/home/.tirion', TIRION_OFFLINE: '1' },
   });
+  const wallStart = Date.now();
+  const monoStart = performance.now();
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let length = 0;
@@ -271,17 +362,22 @@ function runChild(argv: string[], invocation: WorkerInvocation, options: TirionL
       clearTimeout(timer);
       signal?.removeEventListener('abort', abort);
       const stderr = redactStderr(rawStderr.subarray(0, stderrLength), stderrTruncated);
-      if (signal?.aborted) reject(diagnosticError('WORKER_ABORTED', stderr));
-      else if (failure) reject(diagnosticError(failure, stderr));
-      else if (code === 143) reject(diagnosticError('WORKER_TIMEOUT', stderr));
-      else resolve({ code, stdout: Buffer.concat(chunks).toString('utf8'), stderr });
+      const stdout = Buffer.concat(chunks).toString('utf8');
+      const meta = extractLoopbackMeta({ code, stdout, stderr }, options.model, {
+        wallClockDurationMs: Math.max(0, Math.round(Date.now() - wallStart)),
+        monotonicDurationMs: Math.max(0, Math.round(performance.now() - monoStart)),
+      });
+      if (signal?.aborted) reject(diagnosticError('WORKER_ABORTED', stderr, meta));
+      else if (failure) reject(diagnosticError(failure, stderr, meta));
+      else if (code === 143) reject(diagnosticError('WORKER_TIMEOUT', stderr, meta));
+      else resolve({ code, stdout, stderr });
     });
     child.stdin?.end(prompt, 'utf8');
   });
 }
 
 async function launchLoopback(invocation: WorkerInvocation, tree: Tree, options: TirionLoopbackOptions, bin: string, target: string) {
-  const { root, testPath, timeoutMs } = invocation;
+  const { root, testPath, appendPath, timeoutMs } = invocation;
   const dir = dirname(root);
   const socketPath = options.socketPath ?? join(dir, 'ollama.sock');
   const passwd = join(dir, 'passwd');
@@ -302,12 +398,19 @@ stream_idle_timeout_ms = ${Math.max(600_000, timeoutMs)}
 [roles]
 build = "loopback"
 `, { flag: 'wx', mode: 0o600 });
-  await writeFile(instructions, `Edit only ${testPath} in /work. Available tools are ONLY read_slice and apply_patch; NEVER call shell or any other tool.\n` +
-    `Read the file with read_slice first. Then call apply_patch with {"operations":[{"kind":"search_replace","path":"${testPath}",` +
-    '"search":"<exact existing lines>","replace":"<replacement lines>","expected_sha256":null}]} and omit then_run. ' +
-    'Only stop after apply_patch succeeds with a non-empty edit.\n' +
-    'Calling any tool other than read_slice or apply_patch (for example, bash, shell, list_dir, or glob) is denied and fails this run.\n',
-  { flag: 'wx', mode: 0o600 });
+  const instructionsText = appendPath !== undefined
+    ? `Create ONLY ${appendPath} in /work using apply_patch with {"operations":[{"kind":"create_file","path":"${appendPath}","contents":"<raw TypeScript test statements>"}]} and omit then_run.\n` +
+      `Write ONLY raw, syntactically valid TypeScript Vitest test statements to be appended to ${testPath}.\n` +
+      'Do NOT include Markdown code fences (```), import statements, surrounding file content, or extra closing braces like });, and do NOT edit any existing file.\n' +
+      'Always use JSON-compatible double-quoted string literals (for example, "\'x\'"); never use single-quoted string literals.\n' +
+      'The ONLY available tool is apply_patch; NEVER call read_slice, shell, bash, write_file, list_dir, glob, or any other tool.\n' +
+      'Reply "Done." only after apply_patch succeeds with a non-empty file.\n'
+    : `Edit only ${testPath} in /work. Available tools are ONLY read_slice and apply_patch; NEVER call shell or any other tool.\n` +
+      `Read the file with read_slice first. Then call apply_patch with {"operations":[{"kind":"search_replace","path":"${testPath}",` +
+      '"search":"<exact existing lines>","replace":"<replacement lines>","expected_sha256":null}]} and omit then_run. ' +
+      'Only stop after apply_patch succeeds with a non-empty edit.\n' +
+      'Calling any tool other than read_slice or apply_patch (for example, bash, shell, list_dir, or glob) is denied and fails this run.\n';
+  await writeFile(instructions, instructionsText, { flag: 'wx', mode: 0o600 });
   checkAbort(options.signal);
   const bridge = await startOllamaBridge({ socketPath, target, model: options.model, timeoutMs });
   try {
@@ -321,17 +424,20 @@ build = "loopback"
       '--dir', sessionDir, '--chmod', '0700', sessionDir, '--ro-bind', passwd, '/etc/passwd',
       '--ro-bind', settings, '/sandbox/home/.tirion/config/user-settings.toml', '--ro-bind', instructions, '/sandbox/instructions',
       '--ro-bind', socketPath, '/sandbox/ollama.sock', '--ro-bind', bin, '/tirion', '--bind', root, '/work'];
+    const writablePath = appendPath ?? testPath;
     for (const name of tree.keys()) {
       const parent = dirname(name);
-      if (name !== '.' && name !== testPath && !testPath.startsWith(`${name}/`) &&
-          (parent === '.' || testPath.startsWith(`${parent}/`))) {
+      if (name !== '.' && name !== writablePath && !writablePath.startsWith(`${name}/`) &&
+          (parent === '.' || writablePath.startsWith(`${parent}/`))) {
         argv.push('--ro-bind', join(root, name), `/work/${name}`);
       }
     }
+    const allowTools = appendPath !== undefined
+      ? ['--allow-tool', 'apply_patch']
+      : ['--allow-tool', 'read_slice', '--allow-tool', 'apply_patch'];
     argv.push('--chdir', '/work', '--', '/usr/bin/python3', '-I', '-B', '-S', '-c', relay, '/tirion',
       '--prompt', '-', '--cd', '/work', '--instructions-file', '/sandbox/instructions', '--in-process',
-      '--access', 'workspace', '--allow-tool', 'read_slice',
-      '--allow-tool', 'apply_patch', '--no-subagents', '--no-memory-auto-save',
+      '--access', 'workspace', ...allowTools, '--no-subagents', '--no-memory-auto-save',
       '--max-model-requests', '8', '--max-output-tokens', '1024', '--format', 'result-json',
       '--prompt-permission-mode', 'fail-on-ask', '--timeout', String(Math.ceil(timeoutMs / 1000)), '--session-storage-dir', sessionDir);
     return await runChild(argv, invocation, options);

@@ -26,3 +26,4 @@ export { publicCaseReceiptSchema, type PublicCaseReceipt } from './case-evidence
 export * from './case-compute-lane.js';
 export * from './shift-queue.js';
 export * from './shift-runner.js';
+export * from './worker-diagnostics-store.js';

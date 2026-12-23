@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, realpath } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createTirionLoopbackDriver, readTirionAttempt, runDurableTirionEdit, validateOllamaModel, validateProductionWorkerResult, validWorkerTimeout,
-  type TirionAttempt, type TirionLoopbackOptions, type WorkerDriver, type WorkerExit, type WorkerInvocation } from '@safety-net/workers';
+  type TirionAttempt, type TirionLoopbackOptions, type WorkerDiagnosticMeta, type WorkerDriver, type WorkerExit, type WorkerInvocation } from '@safety-net/workers';
 import { z } from 'zod';
 import { canonicalSerialize } from '../../challenger/src/plan.js';
 import { createBudgetedOllamaProxy, ollamaOrigin } from './budgeted-ollama-proxy.js';
@@ -25,6 +25,8 @@ export interface ControllerTirionOptions {
   readonly journal?: DurableToolJournal;
   readonly loopback?: LoopbackOptions;
   readonly launch?: WorkerDriver;
+  readonly signal?: AbortSignal;
+  readonly onDiagnosticMeta?: (meta: WorkerDiagnosticMeta) => void;
   /** Disables only the extra controller precheck. Batch 3 still requires production attestation for writeback. */
   readonly validateProduction?: boolean;
 }
@@ -54,6 +56,10 @@ function checkInvocation(invocation: WorkerInvocation, stateDir: string): void {
   if (!validWorkerTimeout(invocation.timeoutMs) ||
       typeof invocation.prompt !== 'string' || invocation.prompt.length > 32_768) throw new Error('INVALID_WORKER_BUDGET');
   if (!safeTirionPath(invocation.testPath)) throw new Error('UNSAFE_PATH');
+  if (invocation.appendPath !== undefined && (!safeTirionPath(invocation.appendPath) ||
+      invocation.appendPath === invocation.testPath || dirname(invocation.appendPath) !== dirname(invocation.testPath))) {
+    throw new Error('UNSAFE_PATH');
+  }
 }
 
 function verifyBinding(record: DurableStepRecord | undefined, invocationDigest: string): void {
@@ -75,7 +81,15 @@ async function replayExit(journal: DurableToolJournal, exitKey: string, attempt:
 
 /** Batch 3 remains the only writer of project bytes. The controller journals launch intent and the worker's exact exit. */
 export function createControllerTirionDriver(options: ControllerTirionOptions): WorkerDriver {
-  const { shiftId, caseId, revision, role, attemptId, budgetStore, journal: suppliedJournal, launch: injected, validateProduction } = options;
+  const { shiftId, caseId, revision, role, attemptId, budgetStore, journal: suppliedJournal, launch: injected, signal, onDiagnosticMeta, validateProduction } = options;
+  const checkSignal = () => {
+    if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('WORKER_ABORTED');
+  };
+  const extractMeta = (error: unknown): WorkerDiagnosticMeta | undefined => {
+    if (!(error instanceof Error) || !error.cause || typeof error.cause !== 'object') return undefined;
+    const meta = (error.cause as { meta?: unknown }).meta;
+    return meta && typeof meta === 'object' ? meta as WorkerDiagnosticMeta : undefined;
+  };
   const stateDir = resolve(options.stateDir);
   const loopback = options.loopback && { ...options.loopback };
   if (!injected && !loopback) throw new Error('TIRION_LOOPBACK_REQUIRED');
@@ -90,12 +104,16 @@ export function createControllerTirionDriver(options: ControllerTirionOptions): 
   const session = { shiftId, caseId, role, sessionKey: attemptId };
 
   return async invocation => {
-    const call = { root: invocation.root, testPath: invocation.testPath, prompt: invocation.prompt, timeoutMs: invocation.timeoutMs };
+    checkSignal();
+    const call: WorkerInvocation = { root: invocation.root, testPath: invocation.testPath,
+      ...(invocation.appendPath === undefined ? {} : { appendPath: invocation.appendPath }),
+      prompt: invocation.prompt, timeoutMs: invocation.timeoutMs };
     checkInvocation(call, stateDir);
     await ensurePrivateState(stateDir);
     const previous = await readTirionAttempt(location);
     if (previous && !previous.receipt) throw reconciliationRequired();
     const invocationDigest = hash(canonicalSerialize({ shiftId, caseId, revision, role, testPath: call.testPath,
+      ...(call.appendPath === undefined ? {} : { appendPath: call.appendPath }),
       prompt: call.prompt, timeoutMs: call.timeoutMs }));
     const journal = suppliedJournal ?? await DurableToolJournal.open(join(stateDir, 'tirion-controller.sqlite'));
     try {
@@ -114,6 +132,7 @@ export function createControllerTirionDriver(options: ControllerTirionOptions): 
       const outcome = await journal.executeDurableStep({ taskId, epochId, stepId: 'writer', idempotencyKey: intentKey,
         stepKind: 'activity', input: { invocationDigest }, reconcileUncertain: () => ({ outcome: 'hold', reason: 'WRITER_RECONCILIATION_REQUIRED' }),
         execute: async () => {
+          checkSignal();
           // The SQLite session is a second fence, including when another controller uses a different journal.
           if (await readTirionAttempt(location) || !budgetStore.reserveTirionSession(session)) throw reconciliationRequired();
           const { remaining } = budgetStore.getSnapshot(shiftId);
@@ -121,14 +140,35 @@ export function createControllerTirionDriver(options: ControllerTirionOptions): 
           const maxRequests = Math.min(remaining.totalLocalRequests, remaining.tirionRequestsBySession[attemptId] ?? 0);
           if (maxRequests === 0) throw new BudgetExhaustedError('tirion_session_requests');
           const proxy = !injected && loopback ? await createBudgetedOllamaProxy({ ...session, budgetStore, model: loopback.model,
-            maxRequests, timeoutMs: call.timeoutMs, ...(upstream === undefined ? {} : { upstreamUrl: upstream }) }) : undefined;
+            maxRequests, timeoutMs: call.timeoutMs, ...(signal ? { signal } : {}), ...(upstream === undefined ? {} : { upstreamUrl: upstream }) }) : undefined;
+          let caughtMeta: WorkerDiagnosticMeta | undefined;
+          let exitMeta: WorkerDiagnosticMeta | undefined;
           try {
-            const launch = injected ?? (loopback && proxy && createTirionLoopbackDriver({ ...loopback, stateDir, ollamaTarget: proxy.baseUrl }));
+            const launch = injected ?? (loopback && proxy && createTirionLoopbackDriver({ ...loopback, ...(signal ? { signal } : {}), stateDir, ollamaTarget: proxy.baseUrl }));
             if (!launch) throw new Error('TIRION_LOOPBACK_REQUIRED');
-            return await runDurableTirionEdit({ ...location, inputDigest: treeDigest, invocation: call }, { ...loopback,
+            return await runDurableTirionEdit({ ...location, inputDigest: treeDigest, invocation: call }, { ...loopback, ...(signal ? { signal } : {}),
               launch: async staged => {
+                checkSignal();
                 const exit = exitSchema.parse(await launch(staged));
+                checkSignal();
                 if (validateProduction !== false) validateProductionWorkerResult(exit);
+                try {
+                  const parsedExit = JSON.parse(exit.stdout) as Record<string, unknown>;
+                  const t = parsedExit['tools'];
+                  const counts: NonNullable<WorkerDiagnosticMeta['toolCounts']> = {};
+                  if (t && typeof t === 'object' && !Array.isArray(t)) {
+                    for (const f of ['calls', 'successes', 'errors', 'denials'] as const) {
+                      const v = (t as Record<string, unknown>)[f];
+                      if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) counts[f] = v;
+                    }
+                  }
+                  exitMeta = {
+                    ...(typeof parsedExit['effective_model'] === 'string' && parsedExit['effective_model'].trim()
+                      ? { modelId: parsedExit['effective_model'].trim() } : {}),
+                    ...(Object.keys(counts).length > 0 ? { toolCounts: counts } : {}),
+                    ...(counts.calls !== undefined ? { patchAttempted: counts.calls > 0 } : {}),
+                  };
+                } catch { /* Handled by validateProductionWorkerResult when enabled. */ }
                 // Persist before returning to Batch 3, which may apply writeback and commit its receipt next.
                 const saved = await journal.executeDurableStep({ taskId, epochId, stepId: 'exit', idempotencyKey: exitKey,
                   stepKind: 'activity', input: { invocationDigest, treeDigest }, execute: () => exit,
@@ -136,13 +176,28 @@ export function createControllerTirionDriver(options: ControllerTirionOptions): 
                 if (saved.status !== 'executed') throw reconciliationRequired();
                 return exit;
               } });
-          } finally { await proxy?.close(); }
+          } catch (error) {
+            caughtMeta = extractMeta(error);
+            throw error;
+          } finally {
+            const stats = proxy?.stats();
+            if (onDiagnosticMeta) {
+              onDiagnosticMeta({
+                ...(loopback?.model ? { modelId: loopback.model } : {}),
+                ...(exitMeta ?? {}),
+                ...(caughtMeta ?? {}),
+                ...(stats ? { requestCount: stats.reserved, metadataRequestCount: stats.metadataReserved } : {}),
+              });
+            }
+            await proxy?.close();
+          }
         } });
       if (outcome.status === 'held') throw reconciliationRequired();
       const completed = await readTirionAttempt(location);
       if (!completed) throw reconciliationRequired();
       return await replayExit(journal, exitKey, completed, invocationDigest);
     } catch (error) {
+      if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : error;
       if (error instanceof Error && error.message === 'JOURNAL_CONFLICT') throw new Error('TIRION_ATTEMPT_CONFLICT', { cause: error });
       throw error;
     } finally { if (!suppliedJournal) journal.close(); }
