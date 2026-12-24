@@ -1,0 +1,235 @@
+{
+  "manifest": {
+    "shiftId": "m7-shift-3",
+    "mode": "live",
+    "targetRepo": "Rahmat9009/safety-net-date-fns",
+    "targetRevision": "3cc2817672ffd40ab444be4aadeed05fa9555bf2",
+    "platformRevision": "4a77f48913cf15a056f98ff66727e49b0630876c",
+    "startedAtUtc": "2026-12-23T22:27:15.195Z",
+    "endedAtUtc": "2026-12-24T01:00:45.115Z",
+    "budget": {
+      "totalLocalRequests": 36,
+      "verifiedFreeRequests": null,
+      "paidSpendUsdCents": 0,
+      "failedRequests": 2,
+      "uncertainRequests": 2,
+      "failedMetadataRequests": 0,
+      "tokens": {
+        "input": 9065,
+        "output": 1102,
+        "reasoning": null,
+        "total": 10167
+      },
+      "requestsByRole": {
+        "Scout": 7,
+        "Historian": 0,
+        "Prover": 0,
+        "Net Builder": 20,
+        "Fixer": 2,
+        "Challenger": 7,
+        "Gatekeeper": 0,
+        "Reporter": 0
+      },
+      "tirionSessions": 10,
+      "tirionRequests": 22,
+      "tirionMetadataRequests": 68
+    },
+    "schemaVersion": 1,
+    "isolatedMode": true,
+    "counts": {
+      "total": 7,
+      "eligible": 7,
+      "investigated": 7,
+      "readyForReview": 0,
+      "prPending": 0,
+      "held": 7,
+      "withheld": 7,
+      "carryover": 0,
+      "alreadyProtected": 0,
+      "verifiedPrs": 0,
+      "mergedPendingMain": 0,
+      "confirmedFixed": 0,
+      "byOutcome": {
+        "HELD": 7
+      },
+      "uniqueJobs": 7,
+      "attempts": 7,
+      "faults": {
+        "coveredSurvivors": 7,
+        "newlyCaught": 1,
+        "uncovered": 0,
+        "ambiguous": 0,
+        "timeouts": 0,
+        "invalid": 0,
+        "inconclusive": 0
+      }
+    }
+  },
+  "summary": {
+    "schemaVersion": 1,
+    "shiftId": "m7-shift-3",
+    "mode": "live",
+    "budget": {
+      "totalLocalRequests": 36,
+      "verifiedFreeRequests": null,
+      "paidSpendUsdCents": 0,
+      "failedRequests": 2,
+      "uncertainRequests": 2,
+      "failedMetadataRequests": 0,
+      "tokens": {
+        "input": 9065,
+        "output": 1102,
+        "reasoning": null,
+        "total": 10167
+      },
+      "requestsByRole": {
+        "Scout": 7,
+        "Historian": 0,
+        "Prover": 0,
+        "Net Builder": 20,
+        "Fixer": 2,
+        "Challenger": 7,
+        "Gatekeeper": 0,
+        "Reporter": 0
+      },
+      "tirionSessions": 10,
+      "tirionRequests": 22,
+      "tirionMetadataRequests": 68
+    },
+    "eligibility": "eligible cases recorded",
+    "counts": {
+      "total": 7,
+      "eligible": 7,
+      "investigated": 7,
+      "readyForReview": 0,
+      "prPending": 0,
+      "held": 7,
+      "withheld": 7,
+      "carryover": 0,
+      "alreadyProtected": 0,
+      "verifiedPrs": 0,
+      "mergedPendingMain": 0,
+      "confirmedFixed": 0,
+      "byOutcome": {
+        "HELD": 7
+      },
+      "uniqueJobs": 7,
+      "attempts": 7,
+      "faults": {
+        "coveredSurvivors": 7,
+        "newlyCaught": 1,
+        "uncovered": 0,
+        "ambiguous": 0,
+        "timeouts": 0,
+        "invalid": 0,
+        "inconclusive": 0
+      }
+    }
+  },
+  "artifacts": [
+    {
+      "path": "cases/case-2ce4e9b35083bba3e271614f971f32a1/challenge.json",
+      "digest": "c5e22b78ba3dc77672be11cddc98c474a428a20ea1771d1f9e7188787f17227e"
+    },
+    {
+      "path": "cases/case-2ce4e9b35083bba3e271614f971f32a1/history.json",
+      "digest": "baf0ca16795be96a670d91731e9df3a080edcfb6c5e157cdc2cd78d1adc891cc"
+    },
+    {
+      "path": "cases/case-2ce4e9b35083bba3e271614f971f32a1/outcome.json",
+      "digest": "a117bc8864f9cd23b8cd21cc44e50a65f34a1b2eb3c1f79a1ef2ec407c03e603"
+    },
+    {
+      "path": "cases/case-3342a68087ba34fdfba240b7ddb30788/challenge.json",
+      "digest": "c5e22b78ba3dc77672be11cddc98c474a428a20ea1771d1f9e7188787f17227e"
+    },
+    {
+      "path": "cases/case-3342a68087ba34fdfba240b7ddb30788/history.json",
+      "digest": "baf0ca16795be96a670d91731e9df3a080edcfb6c5e157cdc2cd78d1adc891cc"
+    },
+    {
+      "path": "cases/case-3342a68087ba34fdfba240b7ddb30788/outcome.json",
+      "digest": "f19787f0fa2a641f300b5230f4bb91d0869dbbc044ee141cc5f8183c98d00b41"
+    },
+    {
+      "path": "cases/case-425f6a5f06edb8fd06daf723c32329ca/challenge.json",
+      "digest": "c5e22b78ba3dc77672be11cddc98c474a428a20ea1771d1f9e7188787f17227e"
+    },
+    {
+      "path": "cases/case-425f6a5f06edb8fd06daf723c32329ca/history.json",
+      "digest": "baf0ca16795be96a670d91731e9df3a080edcfb6c5e157cdc2cd78d1adc891cc"
+    },
+    {
+      "path": "cases/case-425f6a5f06edb8fd06daf723c32329ca/outcome.json",
+      "digest": "0a168ff0e18ed4ef31bd5803ff841d38c294939611388ed863c1fe05a591f084"
+    },
+    {
+      "path": "cases/case-5d5241ab3735303d1adeb67ba5ba4035/challenge.json",
+      "digest": "c5e22b78ba3dc77672be11cddc98c474a428a20ea1771d1f9e7188787f17227e"
+    },
+    {
+      "path": "cases/case-5d5241ab3735303d1adeb67ba5ba4035/history.json",
+      "digest": "baf0ca16795be96a670d91731e9df3a080edcfb6c5e157cdc2cd78d1adc891cc"
+    },
+    {
+      "path": "cases/case-5d5241ab3735303d1adeb67ba5ba4035/outcome.json",
+      "digest": "7897a12d76fd08be48265b550eb8c50c13644fdbe80dc049a891f3034fb11a38"
+    },
+    {
+      "path": "cases/case-650284a959c05183c1475926e3492bfb/challenge.json",
+      "digest": "c5e22b78ba3dc77672be11cddc98c474a428a20ea1771d1f9e7188787f17227e"
+    },
+    {
+      "path": "cases/case-650284a959c05183c1475926e3492bfb/history.json",
+      "digest": "baf0ca16795be96a670d91731e9df3a080edcfb6c5e157cdc2cd78d1adc891cc"
+    },
+    {
+      "path": "cases/case-650284a959c05183c1475926e3492bfb/outcome.json",
+      "digest": "193152eff2597a8bf766665a92e7a5399830d5a42259b75a96feed672612840f"
+    },
+    {
+      "path": "cases/case-7539b88451a79a91f508a0125cc74a0f/challenge.json",
+      "digest": "c5e22b78ba3dc77672be11cddc98c474a428a20ea1771d1f9e7188787f17227e"
+    },
+    {
+      "path": "cases/case-7539b88451a79a91f508a0125cc74a0f/history.json",
+      "digest": "266d84612217080ec4b68b0f33e65ab91c4f5b05b460c83590f9fb5a511826ae"
+    },
+    {
+      "path": "cases/case-7539b88451a79a91f508a0125cc74a0f/outcome.json",
+      "digest": "ff3b63e04497f77e048d56b6492f24622c3f89e78cfb6e2632e9f003b0e9f5a4"
+    },
+    {
+      "path": "cases/case-89a56de3ab2936726ba558bc3682a494/challenge.json",
+      "digest": "c5e22b78ba3dc77672be11cddc98c474a428a20ea1771d1f9e7188787f17227e"
+    },
+    {
+      "path": "cases/case-89a56de3ab2936726ba558bc3682a494/history.json",
+      "digest": "f39f76d5d3af864dc1044f5f1968d11edde6c6f7c531545dedf266f82b833247"
+    },
+    {
+      "path": "cases/case-89a56de3ab2936726ba558bc3682a494/outcome.json",
+      "digest": "077cd7274851dc0a20fbc2b31dd1fc9e81f4e76a9be0aa8c2afd8055c36c2ba0"
+    },
+    {
+      "path": "events.jsonl",
+      "digest": "4472c3d390f24d95dd30ac4ec902e2418bed7194fde549d61e5ac21113d9e9a1"
+    },
+    {
+      "path": "manifest.json",
+      "digest": "df5831093381ada85f779d243ed8ca3dd52554143855cf82f26ed4b48a2ac692"
+    },
+    {
+      "path": "report.html",
+      "digest": "83cb70a39cffc7e2e5ff7af34cc088916de20ed04c5ba73d88c2370dec99f524"
+    },
+    {
+      "path": "report.md",
+      "digest": "b7107f2665cd07be10eb4f6eb89a14b0e31c6a694b05e80b7a475f7fe6a7dcab"
+    },
+    {
+      "path": "summary.json",
+      "digest": "18b29ccf118876d5f3c1ecd4c68eff4d5b4360a729ac18c7b16253db37df4850"
+    }
+  ]
+}
