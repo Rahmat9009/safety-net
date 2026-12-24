@@ -106,7 +106,8 @@ function spliceLines(original: string, startLine: number, endLine: number, repla
   const lineHasCrLf = lineHasLf && nextStart! >= 2 && original[nextStart! - 2] === '\r';
   const lineEnding = lineHasCrLf ? '\r\n' : lineHasLf ? '\n' : '';
   const to = nextStart ?? original.length;
-  const normalized = replacement.replace(/\r\n?/gu, '\n').replace(/\n+$/u, '');
+  let normalized = replacement.replace(/\r\n?/gu, '\n');
+  while (normalized.endsWith('\n')) normalized = normalized.slice(0, -1);
   const formatted = lineEnding === '\r\n' ? normalized.replace(/\n/gu, '\r\n') : normalized;
   return original.slice(0, from) + formatted + lineEnding + original.slice(to);
 }
