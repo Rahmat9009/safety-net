@@ -12,6 +12,25 @@
 
 ---
 
+## 30-Second Judge Quickstart
+
+### 0-Second Browser Verification
+
+- **Live Morning Report (Interactive Interlock & Sealed Audit Record):** [https://rahmat9009.github.io/safety-net/morning-report/](https://rahmat9009.github.io/safety-net/morning-report/)
+- **Sealed Live Run Logs:** [runs/](runs/README.md) — `m7-shift-1` (**43m 55s**) + `m7-shift-2` (**4h 12m 44s**) + `m7-shift-3` (**2h 33m 30s**) = **7h 30m 09s** cumulative live execution across 3 separate shifts at **$0.00 paid spend** *(separated by platform fixes and relaunches; not claimed as an uninterrupted 6-hour single run; `0` merged repairs, `1` live `NEWLY_CAUGHT` + `PERMISSION_GRANTED` + Fixer fail-closed `UNAUTHORIZED_DIFF` in `m7-shift-3`, plus live P0-2 sleep-recovery proof in `cal-6`)*.
+- **SonarQube Cloud Quality Gate:** [https://sonarcloud.io/project/overview?id=Rahmat9009_safety-net](https://sonarcloud.io/project/overview?id=Rahmat9009_safety-net)
+
+### 30-Second Local Test (No Ollama / No Tirion / No API Keys)
+
+Run the offline orchestration, mutation-proof, lease-fencing, diagnostics, and Gatekeeper publication gate suites directly in seconds with zero external services:
+
+```bash
+git clone https://github.com/Rahmat9009/safety-net.git && cd safety-net && npm ci
+TIRION_BIN=/nonexistent/tirion npx vitest run packages/orchestration/src/net-builders-store.test.ts packages/orchestration/src/repair-gates.test.ts packages/orchestration/src/gatekeeper.test.ts packages/orchestration/src/shift-queue.test.ts packages/orchestration/src/worker-diagnostics-store.test.ts
+```
+
+---
+
 ## Core Night Shift Stack: Omega & Tirion
 
 Safety Net splits **durable orchestration** from **code authoring** across two specialized engines behind deterministic controller gates:
