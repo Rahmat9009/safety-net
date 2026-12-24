@@ -1128,4 +1128,43 @@ describe('P0-2: lease-loss fencing and incomplete writer receipt recovery', () =
       expect(records[0]!.rejectionCodes).toContain('selectedGenerators: not_in_allowed_generators');
     } finally { diagStore2.close(); }
   });
+
+  it('P1-1: records private redacted Fixer diagnostics on retryable syntax rejection and fail-closed UNAUTHORIZED_DIFF', async () => {
+    const s = shiftFixture();
+    const f = await s.add('diag-fixer-reject', 1);
+    let fixerAttempt = 0;
+    f.fixer.mockImplementation(async invocation => {
+      fixerAttempt++;
+      if (fixerAttempt === 1) {
+        await writeFile(join(invocation.root, invocation.replacePath!), '  return ((broken syntax;\n');
+      } else {
+        await writeFile(join(invocation.root, invocation.replacePath!), "  if (seconds < 5) return 'short';\n  return 'long';\n");
+        await writeFile(join(invocation.root, 'stray.ts'), 'export const bad = 1;\n');
+      }
+      return emptySuccess(`fixer-diag-${fixerAttempt}`);
+    });
+    const summary = await s.run(s.now() + 600_000);
+    expect(summary.held).toMatchObject([{ jobKey: 'diag-fixer-reject', reason: 'SOURCE_EDIT_REJECTED' }]);
+    expect(fixerAttempt).toBe(2);
+    const diagStore = new WorkerDiagnosticsStore(s.store.databasePath, { readOnly: true });
+    try {
+      const records = diagStore.listForCase(s.shiftId, 'local-fixture/diag-fixer-reject');
+      expect(records).toHaveLength(2);
+      expect(records[0]).toMatchObject({
+        phase: 'fixer',
+        attempt: 1,
+        code: 'SOURCE_EDIT_REJECTED',
+        workspaceBytesChanged: true,
+        leaseOwnership: 'active',
+        rejectionCodes: ['INVALID_SOURCE_SYNTAX'],
+      });
+      expect(records[1]).toMatchObject({
+        phase: 'fixer',
+        attempt: 2,
+        code: 'SOURCE_EDIT_REJECTED',
+        leaseOwnership: 'active',
+        rejectionCodes: ['UNAUTHORIZED_DIFF'],
+      });
+    } finally { diagStore.close(); }
+  });
 });

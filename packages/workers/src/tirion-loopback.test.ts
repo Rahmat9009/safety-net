@@ -10,7 +10,7 @@ import { startOllamaBridge } from './ollama-bridge.js';
 import { runScopedSourceEdit, validateSourceEdit } from './source-policy.js';
 import { validateTestEdit } from './test-policy.js';
 import { createTirionLoopbackDriver, readTirionAttempt, runDurableTirionEdit, type TirionLoopbackOptions } from './tirion-loopback.js';
-import { runScopedTestEdit, validateProductionWorkerResult, type WorkerDriver, type WorkerInvocation } from './worker.js';
+import { defaultAppendTestPath, defaultReplaceSourcePath, runScopedTestEdit, validateProductionWorkerResult, type WorkerDriver, type WorkerInvocation } from './worker.js';
 import { withTestWorkspace } from './workspace.js';
 import { commitWriteback, recoverWriteback } from './writeback.js';
 
@@ -793,7 +793,70 @@ describe('loopback driver with Node child processes', () => {
         acceptedTreeDigest, testDiffDigest, scope, timeoutMs: testRequest.timeoutMs, prompt,
       }, checkUnchanged(makeDriver(nodeEdit(replacePath, `${replacementLine}\n`, prompt, "writeFileSync('stray.ts', 'nope');")), lockedFiles)))
         .rejects.toThrow('UNAUTHORIZED_DIFF');
+
+      // Missing or whitespace-only replacePath fails closed as EMPTY_DIFF.
+      await expect(runScopedSourceEdit({
+        files: lockedFiles, sourcePath, testPath, replacePath, replaceSpan: { startLine: targetLineNumber, endLine: targetLineNumber },
+        acceptedTreeDigest, testDiffDigest, scope, timeoutMs: testRequest.timeoutMs, prompt,
+      }, checkUnchanged(makeDriver(`process.stdout.write(${JSON.stringify(JSON.stringify(production))});`), lockedFiles)))
+        .rejects.toThrow('EMPTY_DIFF');
+      await expect(runScopedSourceEdit({
+        files: lockedFiles, sourcePath, testPath, replacePath, replaceSpan: { startLine: targetLineNumber, endLine: targetLineNumber },
+        acceptedTreeDigest, testDiffDigest, scope, timeoutMs: testRequest.timeoutMs, prompt,
+      }, checkUnchanged(makeDriver(nodeEdit(replacePath, '   \n\n', prompt)), lockedFiles)))
+        .rejects.toThrow('EMPTY_DIFF');
+
+      // Executable replacePath fails closed as UNAUTHORIZED_DIFF.
+      await expect(runScopedSourceEdit({
+        files: lockedFiles, sourcePath, testPath, replacePath, replaceSpan: { startLine: targetLineNumber, endLine: targetLineNumber },
+        acceptedTreeDigest, testDiffDigest, scope, timeoutMs: testRequest.timeoutMs, prompt,
+      }, checkUnchanged(makeDriver(nodeEdit(replacePath, `${replacementLine}\n`, prompt, `chmodSync(${JSON.stringify(replacePath)}, 0o755);`)), lockedFiles)))
+        .rejects.toThrow('UNAUTHORIZED_DIFF');
+
+      // CRLF original preserves CRLF line endings and strips trailing newlines linearly.
+      const crlfSource = source.replace(/\n/g, '\r\n');
+      const crlfFixed = fixed.replace(/\n/g, '\r\n');
+      const crlfFiles = { [sourcePath]: crlfSource, [testPath]: edited };
+      const crlfDigest = await withTestWorkspace(crlfFiles, testPath, async workspace => workspace.acceptedDigest);
+      const crlfStart = crlfSource.indexOf('n <= 5');
+      const crlfResult = await runScopedSourceEdit({
+        files: crlfFiles, sourcePath, testPath, replacePath, replaceSpan: { startLine: targetLineNumber, endLine: targetLineNumber },
+        acceptedTreeDigest: crlfDigest, testDiffDigest,
+        scope: { symbol: 'threshold', span: { start: crlfStart, end: crlfStart + 'n <= 5'.length } },
+        timeoutMs: testRequest.timeoutMs, prompt,
+      }, checkWriteback(checkUnchanged(makeDriver(nodeEdit(replacePath, `${replacementLine}\r\n\n\n`, prompt)), { [testPath]: edited }), crlfFixed));
+      expect(crlfResult.source).toBe(crlfFixed);
+
+      // Invalid replacePath / replaceSpan / appendPath combinations fail closed as UNSAFE_PATH.
+      const baseDriver = makeDriver(nodeEdit(replacePath, `${replacementLine}\n`, prompt));
+      const invalidInvocations: Array<Partial<WorkerInvocation>> = [
+        { appendPath: 'safety-net-append.test.ts', replacePath, replaceSpan: { startLine: 1, endLine: 1 } },
+        { replacePath },
+        { replaceSpan: { startLine: 1, endLine: 1 } },
+        { replacePath: 'nested/safety-net-replace.ts', replaceSpan: { startLine: 1, endLine: 1 } },
+        { replacePath, replaceSpan: { startLine: 0, endLine: 1 } },
+        { replacePath, replaceSpan: { startLine: 99, endLine: 99 } },
+      ];
+      for (const override of invalidInvocations) {
+        await expect(runScopedSourceEdit({
+          files: lockedFiles, sourcePath, testPath,
+          acceptedTreeDigest, testDiffDigest, scope, timeoutMs: testRequest.timeoutMs, prompt,
+        }, inv => baseDriver({ ...inv, ...override }))).rejects.toThrow('UNSAFE_PATH');
+      }
     });
+  });
+
+  it('generates collision-free default append and replace paths for root and nested targets', () => {
+    expect(defaultAppendTestPath('boundary.test.ts')).toBe('safety-net-append.test.ts');
+    expect(defaultAppendTestPath('src/format/test.ts', {
+      'src/format/safety-net-append.test.ts': '',
+      'src/format/safety-net-append-1.test.ts': '',
+    })).toBe('src/format/safety-net-append-2.test.ts');
+    expect(defaultReplaceSourcePath('boundary.ts')).toBe('safety-net-replace.ts');
+    expect(defaultReplaceSourcePath('src/format/index.ts', {
+      'src/format/safety-net-replace.ts': '',
+      'src/format/safety-net-replace-1.ts': '',
+    })).toBe('src/format/safety-net-replace-2.ts');
   });
 
   it.each([

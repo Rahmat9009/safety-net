@@ -1,7 +1,7 @@
 import { createOmega, OllamaChatProvider, type ModelRequest } from '@future-agi/omega-core';
 import { AGENT_ROLES } from '@safety-net/domain';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createLocalOllamaProvider, createSafetyNetAgents, releaseLocalOllamaModel } from './omega-agents.js';
+import { createLocalOllamaProvider, createSafetyNetAgents, readAvailableMemoryBytes, releaseLocalOllamaModel } from './omega-agents.js';
 import { ROLE_INSTRUCTIONS, ROLE_INSTRUCTION_DIGESTS, ROLE_POLICY_VERSION } from './role-instructions.js';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -121,5 +121,9 @@ describe('local-only Ollama factory', () => {
       .rejects.toThrow('OLLAMA_LOCAL_MODEL_REQUIRED');
     await expect(releaseLocalOllamaModel({ fetch: vi.fn<typeof fetch>().mockRejectedValue(new TypeError('offline')) }))
       .resolves.toBe('failed');
+    await expect(releaseLocalOllamaModel({ fetch: vi.fn<typeof fetch>().mockResolvedValue(new Response('err', { status: 500 })) }))
+      .resolves.toBe('failed');
+    const available = await readAvailableMemoryBytes();
+    expect(available).toBeGreaterThan(0);
   });
 });
