@@ -221,7 +221,14 @@ async function fixture(scenario: Scenario = {}) {
       if (role === 'Fixer') sourceAttempts++;
       const bad = scenario.wrongFix && !(scenario.repairOnRetry && sourceAttempts === 2);
       const repaired = bad ? good.replace('< 5', sourceAttempts === 1 ? '<= 5' : '< 6') : good;
-      await writeFile(join(invocation.root, invocation.testPath), role === 'Net Builder' ? strengthened : repaired);
+      if (role === 'Fixer' && invocation.replacePath) {
+        const replacement = bad
+          ? `  if (seconds ${sourceAttempts === 1 ? '<=' : '<'} ${sourceAttempts === 1 ? '5' : '6'}) return 'short';\n  return 'long';\n`
+          : "  if (seconds < 5) return 'short';\n  return 'long';\n";
+        await writeFile(join(invocation.root, invocation.replacePath), replacement);
+      } else {
+        await writeFile(join(invocation.root, invocation.testPath), role === 'Net Builder' ? strengthened : repaired);
+      }
       return { code: 0, stdout: JSON.stringify({ schema_version: 1, exit_code: 0, session_id: sessionKey,
         outcome: { status: 'completed' }, sandbox_degraded: false, approval_bypass: false, tools: { denials: 0 },
         permissions: { mode: 'fail-on-ask' }, provider: 'mock-loopback', effective_model: 'test', rationale }) };
@@ -423,7 +430,12 @@ it.each([
 ])('uses the $cap-session limit in fixture writer stages after $prior sessions', async ({ profile, prior, cap, total, repaired }) => {
   const f = await fixture({ budgetProfile: profile, noPublication: true });
   f.options.writers = { stateDir: f.options.writers.stateDir,
-    netBuilder: { fixtureDriver: () => f.netBuilder }, fixer: { fixtureDriver: () => f.fixer } };
+    netBuilder: { fixtureDriver: () => f.netBuilder },
+    fixer: { fixtureDriver: () => invocation => {
+      const direct = { ...invocation };
+      delete direct.replacePath;
+      return f.fixer(direct);
+    } } };
   const { shiftId, caseId, dbPath } = f.options;
   const budget = new ModelBudgetStore(dbPath, profile);
   try {
