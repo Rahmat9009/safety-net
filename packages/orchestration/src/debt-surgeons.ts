@@ -1,15 +1,15 @@
 import { defineWorkflow, inputStep, outputStep, SqliteWorkflowRunStore, tool, toolStep } from '@future-agi/omega-core';
-import { runJournaledWorkflow } from './durable-tool-journal.js';
+import { fenceWorkflowRunStore, isLeaseInterruption, runJournaledWorkflow } from './durable-tool-journal.js';
 import { assertTransition, type CaseState, type PermissionCheckContext } from '@safety-net/domain';
 import { environmentDigest, OBSERVATION_COMPARATOR, PrivateChallengeStore, runDifferential, sealedDigest,
   sourceDigest, type DifferentialOptions, type ExecutionEnvironment, type Probe, type PublicChallengeResult } from '../../challenger/src/index.js';
 import { canonicalSerialize, sha256Hex } from '../../challenger/src/plan.js';
-import { DEFAULT_WORKER_TIMEOUT_MS, runScopedSourceEdit, validWorkerTimeout, type WorkerDriver } from '../../workers/src/index.js';
+import { DEFAULT_WORKER_TIMEOUT_MS, defaultReplaceSourcePath, runScopedSourceEdit, validWorkerTimeout, type WorkerDriver } from '../../workers/src/index.js';
 import { NetBuildersStore, type ScopedPermission } from './net-builders-store.js';
 import { challengeProbes, historyProbesMatch, proverKey, repairKey, type AcceptedRepair, type ChallengeInputs, type ProverArtifact } from './publication-evidence.js';
 import { engineeringGate, runMappedFaultCheck, type EngineeringEvidence, type FaultMapping,
   type FaultObservation } from './repair-gates.js';
-import { sourceSpanContext } from './writer-context.js';
+import { compactSourceContext, sourceSpanContext } from './writer-context.js';
 
 export type CandidateSnapshot = Readonly<{ source: string; digest: string; files: Readonly<Record<string, string>>;
   environment: string; acceptedAtMs: number; testTree: string }>;
@@ -32,9 +32,17 @@ export interface DebtSurgeonsOptions {
   deadline: number;
   workerTimeoutMs?: number;
   worker(invocation: Parameters<WorkerDriver>[0], attempt: number): ReturnType<WorkerDriver>;
+  onWriterFailure?: (event: { attempt: number; error: unknown; code: string; workspaceBytesChanged?: boolean }) => void;
   /** Optional unified-controller intake, before the independent comparison begins. */
-  coordination?: { key: string; caseId: string; revision: string;
-    handoff(attempt: number, candidateDigest: string, repairDiffDigest: string): void };
+  coordination?: {
+    key: string;
+    caseId: string;
+    revision: string;
+    handoff(attempt: number, candidateDigest: string, repairDiffDigest: string): void;
+    assertActive?: () => void;
+    reconcileIncompleteWriter?: (attempt: number, permissionId: string) => 'retry_safe' | 'hold' | Promise<'retry_safe' | 'hold'>;
+    onWriterFailure?: (event: { attempt: number; error: unknown; code: string; workspaceBytesChanged?: boolean }) => void;
+  };
   engineering(candidate: CandidateSnapshot): Promise<EngineeringEvidence>;
   mapped(candidate: CandidateSnapshot, mutatedSource: string, mapping: FaultMapping): Promise<FaultObservation>;
   reviewer(input: { candidateDigest: string; challenge: PublicChallengeResult }): Promise<'pass' | 'veto' | 'insufficient'>;
@@ -44,7 +52,7 @@ export interface DebtSurgeonsOptions {
   now?: () => number;
 }
 
-interface EditReceipt { edit: Awaited<ReturnType<typeof runScopedSourceEdit>>; acceptedAtMs: number }
+type EditReceipt = { edit: Awaited<ReturnType<typeof runScopedSourceEdit>>; acceptedAtMs: number } | { rejection: string };
 interface AttemptRecord {
   attempt: number;
   testDiffDigest: string;
@@ -68,6 +76,30 @@ export interface RepairResult {
 
 const MAX_FIXER_RULE_LENGTH = 120;
 const MAX_FIXER_MESSAGE_LENGTH = 240;
+
+const RETRYABLE_SOURCE_REJECTIONS = new Set([
+  'EMPTY_DIFF',
+  'NO_SEMANTIC_SOURCE_EDIT',
+  'INVALID_SOURCE_SYNTAX',
+  'SOURCE_SCOPE_OR_API_CHANGED',
+]);
+
+const FIXER_RETRY_GUIDANCE: Readonly<Record<string, string>> = {
+  EMPTY_DIFF: 'Previous attempt produced EMPTY_DIFF (identical to targetLines or empty). You MUST change the authorized expression inside targetLines so the file actually differs from targetLines.',
+  NO_SEMANTIC_SOURCE_EDIT: 'Previous attempt made no semantic change (NO_SEMANTIC_SOURCE_EDIT). You MUST refactor the authorized logic/regex inside targetLines, not only whitespace or comments.',
+  INVALID_SOURCE_SYNTAX: 'Previous attempt failed TypeScript syntax validation (INVALID_SOURCE_SYNTAX). Emit ONLY valid TypeScript replacement line(s) matching the declaration/indentation prefix and trailing punctuation of targetLines.',
+  SOURCE_SCOPE_OR_API_CHANGED: 'Previous attempt changed code outside the authorized expression/scope (SOURCE_SCOPE_OR_API_CHANGED). Keep the declaration/indentation prefix and trailing punctuation of targetLines unchanged and edit ONLY the authorized expression.',
+};
+
+function ruleRefactoringGuidance(rule: string | undefined): string {
+  if (rule === 'typescript:S8786') {
+    return 'For typescript:S8786, eliminate redundant/overlapping quantified alternations or super-linear backtracking inside the regex literal while preserving identical match semantics. ';
+  }
+  if (rule === 'typescript:S5850') {
+    return 'For typescript:S5850, make alternation anchor precedence explicit by wrapping the anchored alternation branch in a non-capturing group (?:...) while preserving identical match semantics. ';
+  }
+  return '';
+}
 
 function stripControlAndMarkup(input: string): string {
   let out = '';
@@ -121,14 +153,17 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
     ...(options.workerTimeoutMs === undefined ? [] : [options.workerTimeoutMs])]);
   const ctrl = new NetBuildersStore(options.dbPath);
   const privateStore = new PrivateChallengeStore(options.dbPath);
-  const workflowStore = await SqliteWorkflowRunStore.open(options.dbPath).catch(error => {
+  const rawWorkflowStore = await SqliteWorkflowRunStore.open(options.dbPath).catch(error => {
     privateStore.close(); ctrl.close(); throw error;
   });
+  const assertActive = options.coordination?.assertActive;
+  const workflowStore = fenceWorkflowRunStore(rawWorkflowStore, assertActive);
   const initial: RepairResult = { state: 'PROTECTED', transitions: ['PROTECTED'], attempts: [], retries: 0 };
   const receiptKey = (attempt: number) => `${binding}:source:${attempt}`;
   const permitId = (attempt: number) => attempt === 1 ? options.permissionId : `${options.permissionId}:retry`;
 
   function stop(record: RepairResult, reason: string, permissionId?: string) {
+    assertActive?.();
     if (permissionId !== undefined) ctrl.revoke(permissionId, now());
     record.reason = reason;
     transition(record, 'HELD');
@@ -182,39 +217,109 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
       stop(record, 'CHALLENGE_ENTRY_MISMATCH', permit.permissionId); return;
     }
     const helperRegexBinding = publicEntry === undefined ? undefined : prover?.candidate.scope.decisionId;
+    assertActive?.();
     transition(record, 'REFACTORING');
     const receipt = await ctrl.writeOnce(receiptKey(attempt), async (): Promise<EditReceipt | null> => {
+      assertActive?.();
       if (!ctrl.consume(permit.permissionId, { ...options.current, currentTimeMs: now() })) {
         ctrl.revoke(permit.permissionId, now()); return null;
       }
       const rule = sanitizeFindingField(options.findingRule ?? prover?.candidate.rule, MAX_FIXER_RULE_LENGTH);
       const findingMessage = sanitizeFindingField(options.findingMessage ?? prover?.candidate.message, MAX_FIXER_MESSAGE_LENGTH);
-      const prompt = JSON.stringify({ action: 'You MUST edit the target source file before replying. ' +
-        'Inspect the numbered sourceContext around targetSpan; if needed, call read_slice on file with sourceSlice. Then call apply_patch with ' +
-        '{"operations":[{"kind":"search_replace","path":"<file>",' +
-        '"search":"<exact existing lines inside the authorized region>",' +
-        '"replace":"<refactored lines preserving exact behavior under contract>","expected_sha256":null}]}. ' +
-        (helperRegexBinding ? 'Change only the authorized regex literal; preserve locked tests and public API. ' :
-          'Change only the authorized region (a function body or private initializer, plus authorizedPrivateHelper if listed); preserve locked tests and public API. ') +
-        'Step 3: only after apply_patch succeeds, reply "Done."',
-        file: permit.approvedFile, symbol: permit.approvedSymbol, contract: options.publicContract,
-        ...(rule ? { rule } : {}),
-        ...(findingMessage ? { findingMessage } : {}),
-        ...sourceSpanContext(options.files[permit.approvedFile]!, permit.approvedSpan),
-        ...(permit.privateHelper ? { authorizedPrivateHelper: permit.privateHelper } : {}),
-        ...(helperRegexBinding === undefined ? {} : { helperRegexBinding, publicEntry }),
-        ...(attempt === 2 ? { feedback: { category: 'BEHAVIOR_DIFFERENCE', contract: options.publicContract } } : {}) });
+      const ruleGuidance = ruleRefactoringGuidance(rule);
+      const priorReceipt = attempt === 2 ? ctrl.readWriterReceipt<EditReceipt>(receiptKey(1)) : undefined;
+      const retryFeedback = attempt !== 2 ? undefined :
+        priorReceipt && 'rejection' in priorReceipt
+          ? {
+            category: priorReceipt.rejection,
+            message: FIXER_RETRY_GUIDANCE[priorReceipt.rejection] ?? 'Previous attempt was rejected. Modify ONLY the authorized expression inside targetLines.',
+            contract: options.publicContract,
+          }
+          : { category: 'BEHAVIOR_DIFFERENCE', contract: options.publicContract };
+      const useScopedReplace = permit.privateHelper === undefined;
+      const replacePath = useScopedReplace ? defaultReplaceSourcePath(permit.approvedFile, options.files) : undefined;
+      const compact = useScopedReplace ? compactSourceContext(options.files[permit.approvedFile]!, permit.approvedSpan) : undefined;
+      const prompt = JSON.stringify(useScopedReplace && replacePath && compact
+        ? {
+          action: `Create ONLY replaceFile ("${replacePath}") using apply_patch with ` +
+            `{"operations":[{"kind":"create_file","path":"${replacePath}","contents":"<exact replacement TypeScript line(s) for targetLines>"}]} and omit then_run. ` +
+            `The controller replaces lines ${compact.targetSpan.startLine}-${compact.targetSpan.endLine} (targetLines) of "${permit.approvedFile}" while preserving every other line unchanged. ` +
+            (helperRegexBinding
+              ? 'Rewrite ONLY the authorized regex literal inside targetLines to resolve the Sonar finding while preserving exact behavior under contract; keep the declaration/indentation prefix and trailing punctuation unchanged and preserve locked tests and public API. '
+              : 'Rewrite ONLY the authorized expression or logic inside targetLines to resolve the Sonar finding while preserving exact behavior under contract; keep the declaration/indentation prefix and trailing punctuation unchanged and preserve locked tests and public API. ') +
+            ruleGuidance +
+            'Your replacement MUST modify the authorized expression inside targetLines (do NOT copy targetLines unchanged — returning unchanged code fails as EMPTY_DIFF). ' +
+            'Do NOT include Markdown code fences (```), line numbers, unrelated surrounding lines, or suppression comments. ' +
+            'Do not use read_slice, write_file, touch any other file, or call shell tools. ' +
+            'Reply "Done." only after apply_patch succeeds.',
+          file: permit.approvedFile, replaceFile: replacePath, symbol: permit.approvedSymbol, contract: options.publicContract,
+          ...(rule ? { rule } : {}),
+          ...(findingMessage ? { findingMessage } : {}),
+          ...compact,
+          ...(helperRegexBinding === undefined ? {} : { helperRegexBinding, publicEntry }),
+          ...(retryFeedback ? { feedback: retryFeedback } : {}),
+        }
+        : {
+          action: 'You MUST edit the target source file before replying. ' +
+            'Inspect the numbered sourceContext around targetSpan. Step 1: call read_slice on file with sourceSlice. Step 2: call apply_patch with ' +
+            '{"operations":[{"kind":"search_replace","path":"<file>",' +
+            '"search":"<exact existing lines inside the authorized region>",' +
+            '"replace":"<refactored lines preserving exact behavior under contract>","expected_sha256":null}]}. ' +
+            'Change only the authorized region (a function body or private initializer, plus authorizedPrivateHelper if listed); preserve locked tests and public API. ' +
+            ruleGuidance +
+            'Your replacement MUST modify the authorized code (do NOT leave it unchanged). ' +
+            'Step 3: only after apply_patch succeeds, reply "Done."',
+          file: permit.approvedFile, symbol: permit.approvedSymbol, contract: options.publicContract,
+          ...(rule ? { rule } : {}),
+          ...(findingMessage ? { findingMessage } : {}),
+          ...sourceSpanContext(options.files[permit.approvedFile]!, permit.approvedSpan),
+          ...(permit.privateHelper ? { authorizedPrivateHelper: permit.privateHelper } : {}),
+          ...(helperRegexBinding === undefined ? {} : { helperRegexBinding, publicEntry }),
+          ...(retryFeedback ? { feedback: retryFeedback } : {}),
+        });
       const startedAtMs = now();
-      const edit = await runScopedSourceEdit({ files: options.files, sourcePath: permit.approvedFile, testPath,
-        acceptedTreeDigest: permit.testTreeDigest, testDiffDigest, prompt,
-        scope: { symbol: permit.approvedSymbol, span: permit.approvedSpan,
-          ...(helperRegexBinding === undefined ? {} : { helperRegexBinding }),
-          ...(permit.privateHelper ? { privateHelper: permit.privateHelper } : {}) },
-        timeoutMs: Math.min(workerTimeoutMs, permit.expiresAtMs - startedAtMs, options.deadline - startedAtMs) },
-      invocation => options.worker(invocation, attempt));
-      return { edit, acceptedAtMs: now() };
+      try {
+        const edit = await runScopedSourceEdit({ files: options.files, sourcePath: permit.approvedFile, testPath,
+          ...(replacePath && compact ? { replacePath, replaceSpan: compact.targetSpan } : {}),
+          acceptedTreeDigest: permit.testTreeDigest, testDiffDigest, prompt,
+          scope: { symbol: permit.approvedSymbol, span: permit.approvedSpan,
+            ...(helperRegexBinding === undefined ? {} : { helperRegexBinding }),
+            ...(permit.privateHelper ? { privateHelper: permit.privateHelper } : {}) },
+          timeoutMs: Math.min(workerTimeoutMs, permit.expiresAtMs - startedAtMs, options.deadline - startedAtMs) },
+        invocation => options.worker(invocation, attempt));
+        return { edit, acceptedAtMs: now() };
+      } catch (error) {
+        const rawCode = error instanceof Error ? error.message : 'SOURCE_EDIT_REJECTED';
+        const workspaceBytesChanged = rawCode === 'EMPTY_DIFF' ? false :
+          ['INVALID_SOURCE_SYNTAX', 'ANALYZER_SUPPRESSION', 'SOURCE_SCOPE_OR_API_CHANGED',
+            'NO_SEMANTIC_SOURCE_EDIT', 'UNSUPPORTED_SOURCE_ESCAPE'].includes(rawCode) ? true : undefined;
+        (options.onWriterFailure ?? options.coordination?.onWriterFailure)?.({
+          attempt, error, code: rawCode,
+          ...(workspaceBytesChanged === undefined ? {} : { workspaceBytesChanged }),
+        });
+        if (isLeaseInterruption(error)) throw error;
+        assertActive?.();
+        if (rawCode === 'BUDGET_EXHAUSTED' || rawCode === 'WRITER_RECONCILIATION_REQUIRED') throw error;
+        return { rejection: rawCode };
+      }
+    }, {
+      ...(assertActive ? { beforeClaim: assertActive, beforeCommit: assertActive } : {}),
+      ...(options.coordination?.reconcileIncompleteWriter ? {
+        reconcileIncomplete: () => options.coordination!.reconcileIncompleteWriter!(attempt, permit.permissionId),
+      } : {}),
     });
     if (!receipt) { stop(record, 'PERMISSION_DENIED', permit.permissionId); return; }
+    if ('rejection' in receipt) {
+      if (attempt === 1 && RETRYABLE_SOURCE_REJECTIONS.has(receipt.rejection) && now() < Math.min(permit.expiresAtMs, options.deadline)) {
+        assertActive?.();
+        ctrl.retry(permit.permissionId, now(), options.deadline);
+        record.retries++;
+        transition(record, 'HELD');
+        transition(record, 'PROTECTED');
+        return;
+      }
+      stop(record, 'SOURCE_EDIT_REJECTED', permit.permissionId); return;
+    }
     const candidateDigest = sourceDigest(receipt.edit.source);
     if (record.attempts.some(item => item.candidateDigest === candidateDigest)) {
       stop(record, 'UNCHANGED_RETRY', permit.permissionId); return;
@@ -236,7 +341,7 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
     const permit = ctrl.get(permitId(attempt));
     const receipt = ctrl.readWriterReceipt<EditReceipt>(receiptKey(attempt));
     const entry = record.attempts.at(-1);
-    if (!permit || permit.consumedAtMs === null || permit.revokedAtMs !== null || !receipt || !entry || entry.attempt !== attempt ||
+    if (!permit || permit.consumedAtMs === null || permit.revokedAtMs !== null || !receipt || 'rejection' in receipt || !entry || entry.attempt !== attempt ||
         entry.candidateDigest !== sourceDigest(receipt.edit.source) || now() >= options.deadline) {
       stop(record, 'CANDIDATE_UNVERIFIED', permit?.permissionId); return;
     }
@@ -269,6 +374,7 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
     if (checked.summary.verdict !== 'pass') {
       entry.reason = checked.summary.category;
       if (checked.summary.verdict === 'fail' && attempt === 1 && now() < Math.min(permit.expiresAtMs, options.deadline)) {
+        assertActive?.();
         ctrl.retry(permit.permissionId, now(), options.deadline);
         record.retries++;
         transition(record, 'PROTECTED'); return;
@@ -317,7 +423,10 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
     // A restart after acceptance must not replace the already durable evidence.
     if (prior) {
       if (prior.writerReceiptKey !== accepted.writerReceiptKey || prior.permissionDigest !== accepted.permissionDigest) throw new Error('ACCEPTANCE_CONFLICT');
-    } else privateStore.save(key, 'accepted', accepted);
+    } else {
+      assertActive?.();
+      privateStore.save(key, 'accepted', accepted);
+    }
     transition(record, 'PR_PENDING');
   }
 
@@ -328,15 +437,19 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
         inputSchema: { snapshot: 'string' },
         // In a coordinated run, writes, review dispatch and acceptance are independently fenced.
         ...(options.coordination ? { annotations: { idempotent: true } } : {}), execute: async args => {
+          assertActive?.();
           const record: RepairResult = index === 0 ? structuredClone(initial) : JSON.parse(String(args.snapshot));
           const attempt = index < 2 ? 1 : 2;
           try {
             if (phase.startsWith('fix')) await fix(record, attempt);
             else await verify(record, attempt);
           } catch (error) {
-            stop(record, error instanceof Error && error.message === 'BUDGET_EXHAUSTED' ? error.message :
+            if (isLeaseInterruption(error)) throw error;
+            assertActive?.();
+            stop(record, error instanceof Error && (error.message === 'BUDGET_EXHAUSTED' || error.message === 'WRITER_RECONCILIATION_REQUIRED') ? error.message :
               phase.startsWith('fix') ? 'SOURCE_EDIT_REJECTED' : 'VERIFICATION_INSUFFICIENT', permitId(attempt));
           }
+          assertActive?.();
           return { snapshot: JSON.stringify(record) };
         } }), { arguments: { snapshot: index === 0 ? '{}' : `{{nodes.${phases[index - 1]}.content.snapshot}}` } })),
       outputStep('done', { inputFrom: 'nodes.verify2.content' }),
@@ -344,11 +457,12 @@ export async function runDebtSurgeons(options: DebtSurgeonsOptions): Promise<Rep
     const threadId = `m4:${binding}`;
     const head = (await workflowStore.listByThread(threadId, { limit: 1 }))[0];
     const result = head?.status === 'succeeded' ? head.run :
-      await runJournaledWorkflow(options.dbPath, workflowStore, threadId, workflow, { binding });
+      await runJournaledWorkflow(options.dbPath, workflowStore, threadId, workflow, { binding }, assertActive);
+    assertActive?.();
     if (result.status !== 'succeeded') throw new Error('DEBT_SURGEONS_WORKFLOW_FAILED');
     if (!result.output || typeof result.output !== 'object' || !('snapshot' in result.output) || typeof result.output.snapshot !== 'string') {
       throw new Error('DEBT_SURGEONS_WORKFLOW_FAILED');
     }
     return JSON.parse(result.output.snapshot) as RepairResult;
-  } finally { await workflowStore.close(); privateStore.close(); ctrl.close(); }
+  } finally { await rawWorkflowStore.close(); privateStore.close(); ctrl.close(); }
 }

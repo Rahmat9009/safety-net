@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { searchHistory } from '@safety-net/history';
 import { RemoteError } from '@safety-net/integrations';
-import { createLocalOllamaProvider, explicitlyFixed, ollamaOrigin } from '@safety-net/orchestration';
+import { createLocalOllamaProvider, explicitlyFixed, ollamaOrigin, releaseLocalOllamaModel } from '@safety-net/orchestration';
 import { createDateFnsAdapters, mapSonarIssuesToFindings, readDateFnsFindings } from '@safety-net/targets';
 import { resolveTirionElf } from '@safety-net/workers';
 import { z } from 'zod';
@@ -148,7 +148,7 @@ export function createDateFnsLivePorts({ env = process.env, fetch: transport = f
       if (settings.issueKeys.some(key => !cases.some(({ finding }) => finding.issueKey === key) && !isExcluded?.(DATE_FNS_REPO, key))) {
         throw new CliError(5, 'DATE_FNS_ISSUE_NOT_MAPPED');
       }
-      if (source.snapshot && env['SONAR_TOKEN']?.trim()) {
+      if (source.publication?.enabled !== false && source.snapshot && env['SONAR_TOKEN']?.trim()) {
         const sonar = remotes.sonar();
         const planned = cases.filter(({ finding }) => !settings.excludeIssueKeys.includes(finding.issueKey) &&
           !isExcluded?.(DATE_FNS_REPO, finding.issueKey)).slice(0, settings.maxCases);
@@ -170,20 +170,42 @@ export function createDateFnsLivePorts({ env = process.env, fetch: transport = f
       await mkdir(workRoot, { mode: 0o700, recursive: true });
       const work = await lstat(workRoot);
       if (!work.isDirectory() || (work.mode & 0o077) !== 0 || work.uid !== process.getuid?.()) throw new CliError(3, 'DATE_FNS_WORK_ROOT_UNSAFE');
-      const provider = createLocalOllamaProvider({ model, baseUrl, numCtx: 16_384 });
+      const provider = createLocalOllamaProvider({ model, baseUrl, numCtx: 8_192 });
       const loopback = { executable, model, ollamaUrl: baseUrl, requireElf: true as const };
       const controller = source.publication?.enabled ? remotes.publication({ settings, dbPath }) : undefined;
+      const MIN_AVAILABLE_RAM_FOR_MUTATION_BYTES = 2.5 * 1024 ** 3;
+      const releaseBeforeHeavyCompute = (minAvailableBytes?: number) => releaseLocalOllamaModel({
+        model, baseUrl, fetch: transport,
+        ...(minAvailableBytes === undefined ? {} : { minAvailableBytes }),
+      });
       return { targetRepo: DATE_FNS_REPO, targetRevision, paidSpendUsdCents: 0, cases: cases.map(({ finding, approval }) => {
         const adapters = createDateFnsAdapters({ repoDir, targetRevision, workRoot, harnessDir, sourcePath: finding.filePath, deadline,
           environment, ...(approval ? { readPaths: approval.readPaths, faultControls: approval.faultControls } : {}) });
         const options: CaseOptions = { executionMode: 'live', revision: targetRevision, deadline, model: { provider },
           inventory: { issues: [finding], scopeFor: issue => issue.issueKey === finding.issueKey ? approval?.scope : undefined },
           writers: { stateDir: writerState, netBuilder: { loopback }, fixer: { loopback } },
-          netBuilders: { ...adapters.netBuilders, workerTimeoutMs, allowedGenerators: approval ? [approval.generator] : [],
+          ...(approval ? { publicationTarget: { repo: DATE_FNS_REPO, project: DATE_FNS_PROJECT } } : {}),
+          netBuilders: {
+            ...adapters.netBuilders,
+            freeze: async candidate => {
+              await releaseBeforeHeavyCompute(MIN_AVAILABLE_RAM_FOR_MUTATION_BYTES);
+              return adapters.netBuilders.freeze(candidate);
+            },
+            verify: async (...args) => {
+              await releaseBeforeHeavyCompute(MIN_AVAILABLE_RAM_FOR_MUTATION_BYTES);
+              return adapters.netBuilders.verify(...args);
+            },
+            workerTimeoutMs, allowedGenerators: approval ? [approval.generator] : [],
             ...(approval ? { challengeBinding: approval.challengeBinding } : {}),
             history: candidate => searchHistory({ repoDir, baselineSha: targetRevision, sourcePath: candidate.filePath, testPath: candidate.scope.testPath }),
             challenge: async (_candidate, history, selected, caseId) => approval?.challenge(caseId, history.digest, selected) },
-          debtSurgeons: { ...adapters.debtSurgeons, environment, workerTimeoutMs, batchTimeoutMs: 90_000, shrinkVersion: 'none',
+          debtSurgeons: {
+            ...adapters.debtSurgeons,
+            engineering: async candidate => {
+              await releaseBeforeHeavyCompute();
+              return adapters.debtSurgeons.engineering(candidate);
+            },
+            environment, workerTimeoutMs, batchTimeoutMs: 90_000, shrinkVersion: 'none',
             publicContract: approval?.publicContract ?? 'No approved public contract', publicProbes: approval?.publicProbes ?? [],
             historyProbes: [], requiredHistory: [] },
         };

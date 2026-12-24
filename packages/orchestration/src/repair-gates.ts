@@ -191,10 +191,17 @@ function rebaseRegex(candidate: string, { originalRegex, replacementRegex }: Reg
   }
   // Explicitly grouping the anchored timezone branch preserves its precedence and capture numbers.
   // Only transport this anchor deletion when the complete grouped branch matches byte for byte.
-  if (repairedFlags === flags && original.startsWith('^') && original.endsWith('|Z') && replacement === original.slice(1) &&
-      repaired === `(?:${original.slice(0, -2)})|Z`) {
-    const mutated = `/(?:${replacement.slice(0, -2)})|Z/${flags}`;
-    return isRegexLiteral(mutated) ? mutated : undefined;
+  if (repairedFlags === flags && original.startsWith('^') && original.endsWith('|Z') && replacement === original.slice(1)) {
+    const groupedPrefix = `(?:${original.slice(0, -2)})`;
+    const mutatedPrefix = `(?:${replacement.slice(0, -2)})`;
+    if (repaired === `${groupedPrefix}|Z`) {
+      const mutated = `/${mutatedPrefix}|Z/${flags}`;
+      return isRegexLiteral(mutated) ? mutated : undefined;
+    }
+    if (repaired === `${groupedPrefix}|(?:Z)`) {
+      const mutated = `/${mutatedPrefix}|(?:Z)/${flags}`;
+      return isRegexLiteral(mutated) ? mutated : undefined;
+    }
   }
   if (repairedFlags === flags) {
     const dropsEnd = endsWithUnescapedDollar(original) && replacement === original.slice(0, -1);

@@ -222,6 +222,10 @@ export class ModelBudgetStore {
     });
   }
 
+  hasTirionSession(sessionKey: string): boolean {
+    return this.session(id.parse(sessionKey)) !== undefined;
+  }
+
   caseSessions(shiftId: string, caseId: string): TirionSessionReceipt[] {
     return this.db.prepare(`SELECT s.session_key AS sessionKey, s.role, s.reserved_at_ms AS reservedAtMs,
       (SELECT COUNT(*) FROM m55_budget_requests r WHERE r.session_key = s.session_key) AS requests,

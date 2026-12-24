@@ -68,7 +68,7 @@ export async function runProductionShift({ store, shiftId, workerId, stopBeforeM
       }
       dispatchCheck();
       if (actualDigest !== inputDigest) return configurationFailure('CASE_INPUT_DIGEST_MISMATCH');
-      const coordination = { store: createShiftWorkflowStore(store, fence), assertActive };
+      const coordination = { store: createShiftWorkflowStore(store, fence), assertActive, signal };
       if (attempt > 1 || checkpoint) {
         try { return resultFor(await resumeCaseController(options, coordination)); }
         catch (error) {

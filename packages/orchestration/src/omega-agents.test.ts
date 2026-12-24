@@ -1,7 +1,7 @@
 import { createOmega, OllamaChatProvider, type ModelRequest } from '@future-agi/omega-core';
 import { AGENT_ROLES } from '@safety-net/domain';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createLocalOllamaProvider, createSafetyNetAgents } from './omega-agents.js';
+import { createLocalOllamaProvider, createSafetyNetAgents, readAvailableMemoryBytes, releaseLocalOllamaModel } from './omega-agents.js';
 import { ROLE_INSTRUCTIONS, ROLE_INSTRUCTION_DIGESTS, ROLE_POLICY_VERSION } from './role-instructions.js';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -55,7 +55,7 @@ describe('local-only Ollama factory', () => {
   );
 
   it('sends the default model and context size over loopback and disables redirects', async () => {
-    const fetchDouble = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ message: { content: 'fixture' } }));
+    const fetchDouble = vi.fn<typeof fetch>(async () => Response.json({ message: { content: 'fixture' } }));
     vi.stubGlobal('fetch', fetchDouble);
     const provider = createLocalOllamaProvider();
     const scout = createSafetyNetAgents().agents[0]!;
@@ -68,10 +68,62 @@ describe('local-only Ollama factory', () => {
     expect(provider.id).toBe(scout.spec.model);
     expect(provider.billing).toBe('free');
     expect(JSON.parse(String(init?.body))).toMatchObject({ model: 'qwen3:4b-instruct-2507-q4_K_M', options: { num_ctx: 16_384 } });
+    expect(JSON.parse(String(init?.body))).not.toHaveProperty('format');
+
+    const schema = {
+      type: 'object',
+      additionalProperties: false,
+      required: ['selectedIssueKey'],
+      properties: { selectedIssueKey: { type: 'string', enum: ['issue-1'] } },
+    };
+    await expect(provider.generate({ ...request, responseFormat: { type: 'json_schema', name: 'scout', schema } }))
+      .resolves.toMatchObject({ content: 'fixture' });
+    expect(JSON.parse(String(fetchDouble.mock.calls[1]![1]?.body))).toMatchObject({ format: schema });
   });
 
   it('refuses explicit cloud tags and invalid context limits even on loopback', () => {
     expect(() => createLocalOllamaProvider({ model: 'fixture:8b-cloud' })).toThrow('OLLAMA_LOCAL_MODEL_REQUIRED');
     expect(() => createLocalOllamaProvider({ numCtx: 0 })).toThrow('INVALID_OLLAMA_CONTEXT');
+  });
+
+  it('unloads local Ollama via keep_alive: 0 loopback POST only when memory requires it and fails non-fatally', async () => {
+    const fetchDouble = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ done: true, done_reason: 'unload' }));
+    await expect(releaseLocalOllamaModel({
+      baseUrl: 'http://127.0.0.1:11434',
+      model: 'qwen3:4b-instruct-2507-q4_K_M',
+      fetch: fetchDouble,
+      minAvailableBytes: 2.5 * 1024 ** 3,
+      readAvailableBytes: async () => 4 * 1024 ** 3,
+    })).resolves.toBe('skipped');
+    expect(fetchDouble).not.toHaveBeenCalled();
+
+    await expect(releaseLocalOllamaModel({
+      baseUrl: 'http://127.0.0.1:11434',
+      model: 'qwen3:4b-instruct-2507-q4_K_M',
+      fetch: fetchDouble,
+      minAvailableBytes: 2.5 * 1024 ** 3,
+      readAvailableBytes: async () => 1.5 * 1024 ** 3,
+    })).resolves.toBe('unloaded');
+    expect(fetchDouble).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchDouble.mock.calls[0]!;
+    expect(String(url)).toBe('http://127.0.0.1:11434/api/chat');
+    expect(init?.redirect).toBe('error');
+    expect(JSON.parse(String(init?.body))).toEqual({
+      model: 'qwen3:4b-instruct-2507-q4_K_M',
+      messages: [],
+      keep_alive: 0,
+      stream: false,
+    });
+
+    await expect(releaseLocalOllamaModel({ baseUrl: 'https://example.invalid', fetch: fetchDouble }))
+      .rejects.toThrow('OLLAMA_LOOPBACK_HTTP_REQUIRED');
+    await expect(releaseLocalOllamaModel({ model: 'qwen3:8b-cloud', fetch: fetchDouble }))
+      .rejects.toThrow('OLLAMA_LOCAL_MODEL_REQUIRED');
+    await expect(releaseLocalOllamaModel({ fetch: vi.fn<typeof fetch>().mockRejectedValue(new TypeError('offline')) }))
+      .resolves.toBe('failed');
+    await expect(releaseLocalOllamaModel({ fetch: vi.fn<typeof fetch>().mockResolvedValue(new Response('err', { status: 500 })) }))
+      .resolves.toBe('failed');
+    const available = await readAvailableMemoryBytes();
+    expect(available).toBeGreaterThan(0);
   });
 });

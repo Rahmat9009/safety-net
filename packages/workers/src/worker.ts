@@ -1,13 +1,43 @@
 import { spawn } from 'node:child_process';
 import { lstat, realpath } from 'node:fs/promises';
-import { basename, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 import { validateTestEdit } from './test-policy.js';
 import { validateWorkspaceRoot, withTestWorkspace } from './workspace.js';
 
-export interface WorkerInvocation { root: string; testPath: string; prompt: string; timeoutMs: number }
+export interface WorkerInvocation {
+  root: string;
+  testPath: string;
+  appendPath?: string;
+  replacePath?: string;
+  replaceSpan?: { startLine: number; endLine: number };
+  prompt: string;
+  timeoutMs: number;
+}
 export interface WorkerExit { code: number | null; stdout: string }
 export type WorkerDriver = (invocation: WorkerInvocation) => Promise<WorkerExit>;
+
+export function defaultAppendTestPath(testPath: string, existingPaths?: Readonly<Record<string, unknown>>): string {
+  const dir = dirname(testPath);
+  const prefix = dir === '.' ? '' : `${dir}/`;
+  const base = `${prefix}safety-net-append.test.ts`;
+  if (!existingPaths || !Object.hasOwn(existingPaths, base)) return base;
+  for (let index = 1; ; index++) {
+    const candidate = `${prefix}safety-net-append-${index}.test.ts`;
+    if (!Object.hasOwn(existingPaths, candidate)) return candidate;
+  }
+}
+
+export function defaultReplaceSourcePath(sourcePath: string, existingPaths?: Readonly<Record<string, unknown>>): string {
+  const dir = dirname(sourcePath);
+  const prefix = dir === '.' ? '' : `${dir}/`;
+  const base = `${prefix}safety-net-replace.ts`;
+  if (!existingPaths || !Object.hasOwn(existingPaths, base)) return base;
+  for (let index = 1; ; index++) {
+    const candidate = `${prefix}safety-net-replace-${index}.ts`;
+    if (!Object.hasOwn(existingPaths, candidate)) return candidate;
+  }
+}
 const result = z.object({ schema_version: z.literal(1), exit_code: z.literal(0),
   outcome: z.object({ status: z.literal('completed') }), session_id: z.string().min(1).max(200) });
 const maxOutput = 256 * 1024;
@@ -81,6 +111,7 @@ export function createTirionDriver(executable: string): WorkerDriver {
 export interface TestEditRequest {
   files: Readonly<Record<string, string>>;
   testPath: string;
+  appendPath?: string;
   publicModule: string;
   publicSymbol: string;
   prompt: string;
@@ -93,7 +124,13 @@ export function runScopedTestEdit(request: TestEditRequest, driver: WorkerDriver
     throw new Error('INVALID_WORKER_BUDGET');
   }
   return withTestWorkspace(request.files, request.testPath, async workspace => {
-    const sessionId = await executeScopedWorker(driver, { root: workspace.root, testPath: request.testPath, prompt: request.prompt, timeoutMs });
+    const sessionId = await executeScopedWorker(driver, {
+      root: workspace.root,
+      testPath: request.testPath,
+      ...(request.appendPath === undefined ? {} : { appendPath: request.appendPath }),
+      prompt: request.prompt,
+      timeoutMs,
+    });
     const diff = await workspace.verify();
     const addedTests = validateTestEdit(request.files[request.testPath]!, diff.test, request.publicModule, request.publicSymbol);
     return { ...diff, addedTests, sessionId };

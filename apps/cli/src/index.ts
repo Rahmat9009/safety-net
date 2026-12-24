@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { digestText, GatekeeperStore, NetBuildersStore, PublicationController, resolveModelBudgetLimits } from '@safety-net/orchestration';
+import { buildDeferredPublicationTree, digestText, GatekeeperStore, NetBuildersStore, PublicationController, resolveModelBudgetLimits } from '@safety-net/orchestration';
 import { redactPublicValue, ShiftBundleError, type ShiftMode } from '@safety-net/reports';
 import { CatalogError, createBundleCatalog, startReadOnlyServer, type SealedShift } from '@safety-net/server';
 import { argumentsFor, CliError, help, loadSettings, publicId, type Arguments, type ExitCode, type Settings } from './options.js';
@@ -73,21 +73,31 @@ async function reconcile(settings: Settings, caseId: string, live: LivePorts | u
   const found = await findRun(settings.stateDir, entry.shiftId, 'live');
   if (!found?.row.bundle_json) throw new CliError(5, 'SHIFT_NOT_SEALED');
   const dbPath = statePath(settings.stateDir, 'live');
-  const controller = new PublicationController({ ...live.publication({ settings, caseId, dbPath }), dbPath });
+  const pubOptions = { ...live.publication({ settings, caseId, dbPath }), dbPath };
+  const controller = new PublicationController(pubOptions);
   const state = await openState(settings.stateDir, 'live');
   try {
     return await withOwner(state, entry.shiftId, async () => {
+      let deferredTree: ReturnType<typeof buildDeferredPublicationTree>;
       if (carryover) {
         const permissions = new NetBuildersStore(dbPath);
         const gatekeeper = new GatekeeperStore(dbPath);
         try {
           const current = gatekeeper.current(caseId)?.value;
           if (permissions.publication(caseId) === undefined && (!current || current.invalidatedAt !== undefined)) {
-            throw new CliError(5, 'MERGE_RECEIPT_REQUIRED');
+            if (entry.outcome === 'PR_PENDING' && !prUrl) {
+              deferredTree = buildDeferredPublicationTree({
+                dbPath, directory: pubOptions.directory, caseId, revision: found.row.revision,
+              });
+            }
+            if (!deferredTree) throw new CliError(5, 'MERGE_RECEIPT_REQUIRED');
           }
         } finally { gatekeeper.close(); permissions.close(); }
       }
-      const result = await controller.resume(caseId, carryover ? { allowPostCutoffReconciliation: true } : undefined);
+      const result = deferredTree
+        ? await controller.start({ caseId, revision: found.row.revision, tree: deferredTree, treeBinding: 'deferred-commits' },
+          { allowPostCutoffReconciliation: true })
+        : await controller.resume(caseId, carryover ? { allowPostCutoffReconciliation: true } : undefined);
       if (result.state !== 'CONFIRMED_FIXED') return { state: result.state, reason: result.reason,
         ...(carryover ? { disposition: result.disposition, pr: result.pr, prUrl: result.prUrl } : {}) };
       const receipt = result.reviewReceipt;

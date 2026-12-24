@@ -10,7 +10,7 @@ import { fixture as gatekeeperFixture, newState, policy } from '../../../tests/f
 import { buildChallengePlan, environmentDigest, PrivateChallengeStore } from '../../challenger/src/index.js';
 import { parseStrykerReport, type MutatedRun, type SuiteRun } from '../../mutation/src/index.js';
 import { validateTestEdit } from '../../workers/src/index.js';
-import { digestText, GatekeeperStore, NetBuildersStore, PublicationController, runDebtSurgeons, runNetBuilders,
+import { buildDeferredPublicationTree, digestText, GatekeeperStore, NetBuildersStore, PublicationController, runDebtSurgeons, runNetBuilders,
   type NetBuildersOptions, type PublicationRequest } from './index.js';
 import { proverKey, repairKey, type AcceptedRepair } from './publication-evidence.js';
 
@@ -236,7 +236,7 @@ it('Net Builder requires a read then a tail-only patch and exposes only public f
         const gap = await options.freeze(candidate);
         const rebind = <T extends SuiteRun>(run: T): T => ({ ...run, testTree: digestText(oldTests) });
         return { baseline: gap.baseline.map(rebind), faults: gap.faults.map(fault => ({ ...fault,
-          originalRuns: fault.originalRuns.map(rebind), witness: { ...witness, input: '[5]' }, publicTest: { name: edge, callStyle: 'spread' } })) };
+          originalRuns: fault.originalRuns.map(rebind), witness: { ...witness, input: '[5, "\'x\'"]' }, publicTest: { name: edge, callStyle: 'spread' } })) };
       }, challenge, worker });
     expect(result).toMatchObject({ state: 'HELD', reason: 'BUDGET_EXHAUSTED' });
     expect(worker).toHaveBeenCalledTimes(1);
@@ -246,14 +246,28 @@ it('Net Builder requires a read then a tail-only patch and exposes only public f
     for (const secret of [message, privateInput, String(seed), plan.planDigest, plan.selectionDigest, ...plan.privateHashes]) {
       expect(prompt).not.toContain(secret);
     }
-    expect(JSON.parse(prompt)).toMatchObject({
-      file: testPath, lineCount: count, tailSlice: { start_line: count - 20, end_line: count },
-      tailAnchor: Array.from({ length: 15 }, (_, i) => ({ line: count - 14 + i, text: `// tail filler ${i + 26}` })),
-      action: expect.stringMatching(/apply_patch.*strictly after.*exact testId.*exact calibrated args.*individual positional arguments.*never use JavaScript spread syntax \(\.\.\.\).*\.toBe\(/u),
-      examples: [{ input: '[5]', expected: 'long', test: { testId: edge, callStyle: 'spread' } }],
+    const parsedPrompt = JSON.parse(prompt);
+    expect(parsedPrompt).toMatchObject({
+      file: testPath, appendFile: 'safety-net-append.test.ts', lineCount: count,
+      availableImports: { vitest: ['expect', 'test'], symbol: 'distanceLabel', testFn: 'test' },
+      genericExample: {
+        operations: [{
+          kind: 'create_file',
+          path: 'safety-net-append.test.ts',
+          contents: expect.stringContaining('expect(fn(123, "\'x\'")).toBe("x")'),
+        }],
+      },
+      action: expect.stringMatching(/appendFile.*apply_patch.*create_file.*raw, syntactically valid TypeScript.*Markdown code fences.*exact testId.*individual positional argument.*never wrap positional arguments in an array.*never use JavaScript spread syntax \(\.\.\.\).*JSON-compatible double-quoted string literals.*\.toBe\(/u),
+      examples: [{ args: { arg1: 5, arg2: "'x'" }, expected: 'long', test: { testId: edge } }],
       contract: contractId, decision: decisionId, symbol: 'distanceLabel', sourceHash: options.finding.sourceHash,
     });
-    expect(JSON.parse(prompt).action).not.toContain('spread the JSON array');
+    expect(parsedPrompt.examples[0]).not.toHaveProperty('input');
+    expect(parsedPrompt).not.toHaveProperty('tailAnchor');
+    expect(parsedPrompt).not.toHaveProperty('tailSlice');
+    expect(parsedPrompt.action).not.toContain('spread the JSON array');
+    expect(prompt).not.toContain('"callStyle":"spread"');
+    expect(JSON.stringify(parsedPrompt.genericExample)).not.toContain('distanceLabel');
+    expect(worker.mock.calls[0]![0].appendPath).toBe('safety-net-append.test.ts');
     expect(() => validateTestEdit(
       original,
       `${original}test('${edge}', () => expect(distanceLabel(...[5])).toBe('long'));\n`,
@@ -305,12 +319,115 @@ it.each([
     const retry = worker.mock.calls[1]?.[0];
     if (retry) {
       expect(retry.timeoutMs).toBe(108_000);
-      expect(JSON.parse(retry.prompt).feedback).toEqual({ code: reason });
+      expect(JSON.parse(retry.prompt).feedback).toEqual({ code: reason, message: expect.any(String) });
+      expect(JSON.parse(retry.prompt).feedback.message.length).toBeGreaterThan(20);
       expect(retry.prompt).not.toContain(privateInput);
     }
     if (outcome !== 'recover') expect(result.permission).toBeUndefined();
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 60_000);
+
+it.each(['recover', 'exhaust'] as const)(
+  'retries INVALID_TEST_SYNTAX once with sanitized TS diagnostics, persists rejection receipt, and %s cleanly',
+  async mode => {
+    const root = await mkdtemp(join(tmpdir(), `local-fixture-net-syntax-${mode}-`));
+    try {
+      const dbPath = join(root, 'controller.db');
+      const { options } = await fixture(dbPath);
+      const original = options.files[testPath]!;
+      const brokenSecret = 'SECRET_BROKEN_LITERAL';
+      const worker = vi.fn<NetBuildersOptions['worker']>(async (invocation, attempt) => {
+        expect(await readFile(join(invocation.root, testPath), 'utf8')).toBe(original);
+        if (attempt === 1 || mode === 'exhaust') {
+          await writeFile(join(invocation.root, testPath), `${original}test("${brokenSecret}", () => { expect(distanceLabel(5, ''PP'')).toBe('long'); });\n`);
+          return success;
+        }
+        return options.worker(invocation, attempt);
+      });
+      const recordedFailures: Array<{ attempt: number; code: string; diagnostics?: unknown }> = [];
+      const result = await runNetBuilders({
+        ...options,
+        worker,
+        coordination: {
+          key: `syntax-${mode}`,
+          recordArtifact: () => undefined,
+          handoff: proposed => ({
+            schemaVersion: 1 as const, shiftId: options.shiftId, caseId: options.caseId, revision: options.revision,
+            jobKey: `k:${proposed.requestedAction}:${proposed.testAttempt ?? 1}`, sender: proposed.sender,
+            receiver: proposed.receiver, requestedAction: proposed.requestedAction,
+            artifactDigests: [...proposed.artifactDigests], shortReason: proposed.requestedAction,
+            deadline: options.deadline, remainingBudget: 10,
+          }),
+          onWriterFailure: event => {
+            const cause = event.error instanceof Error && event.error.cause && typeof event.error.cause === 'object'
+              ? (event.error.cause as { diagnostics?: unknown }).diagnostics : undefined;
+            recordedFailures.push({ attempt: event.attempt, code: event.code, diagnostics: cause });
+          },
+        },
+      });
+      expect(worker.mock.calls.map(([, a]) => a)).toEqual([1, 2]);
+      const retryPrompt = JSON.parse(worker.mock.calls[1]![0].prompt);
+      expect(retryPrompt.feedback).toMatchObject({
+        code: 'INVALID_TEST_SYNTAX',
+        message: expect.stringMatching(/TypeScript syntax.*Markdown code fences.*JSON-compatible double-quoted string literals/u),
+      });
+      expect(Array.isArray(retryPrompt.feedback.diagnostics)).toBe(true);
+      expect(retryPrompt.feedback.diagnostics[0]).toMatch(/^TS\d+@L\d+:C\d+$/u);
+      expect(worker.mock.calls[1]![0].prompt).not.toContain(brokenSecret);
+      expect(recordedFailures[0]).toMatchObject({ attempt: 1, code: 'INVALID_TEST_SYNTAX' });
+      expect(Array.isArray(recordedFailures[0]?.diagnostics)).toBe(true);
+      expect(JSON.stringify(recordedFailures)).not.toContain(brokenSecret);
+
+      // Verify zero unresolved NULL writer receipts remain in SQLite.
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        const rows = db.prepare('SELECT id, payload FROM m3_writer_receipts').all() as Array<{ id: string; payload: string | null }>;
+        expect(rows.length).toBe(2);
+        expect(rows.every(r => r.payload !== null)).toBe(true);
+        const attempt1 = JSON.parse(rows.find(r => !r.id.endsWith(':2'))!.payload!);
+        expect(attempt1).toMatchObject({ rejection: 'INVALID_TEST_SYNTAX' });
+      } finally { db.close(); }
+
+      if (mode === 'recover') {
+        expect(result.state, result.reason).toBe('PROTECTED');
+        expect(result.permission).toBeDefined();
+        expect(result.permission?.newTestKills).toBe(1);
+      } else {
+        expect(result).toMatchObject({ state: 'HELD', reason: 'INVALID_TEST_SYNTAX' });
+        expect(result.permission).toBeUndefined();
+      }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  }, 60_000,
+);
+
+it.each(['EXISTING_TEST_CHANGED', 'UNAUTHORIZED_DIFF'] as const)(
+  'keeps %s strictly fail-closed without retry and persists terminal rejection receipt',
+  async code => {
+    const root = await mkdtemp(join(tmpdir(), `local-fixture-net-failclosed-${code}-`));
+    try {
+      const dbPath = join(root, 'controller.db');
+      const { options } = await fixture(dbPath);
+      const worker = vi.fn<NetBuildersOptions['worker']>(async invocation => {
+        if (code === 'EXISTING_TEST_CHANGED') {
+          await writeFile(join(invocation.root, testPath), "import { test, expect } from 'vitest';\nimport { distanceLabel } from './boundary.js';\ntest('altered', () => expect(distanceLabel(5)).toBe('long'));\n");
+          return success;
+        }
+        throw new Error('UNAUTHORIZED_DIFF');
+      });
+      const result = await runNetBuilders({ ...options, worker });
+      expect(result).toMatchObject({ state: 'HELD', reason: code });
+      expect(result.permission).toBeUndefined();
+      expect(worker).toHaveBeenCalledTimes(1);
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        const rows = db.prepare('SELECT payload FROM m3_writer_receipts').all() as Array<{ payload: string | null }>;
+        expect(rows).toHaveLength(1);
+        expect(rows[0]!.payload).not.toBeNull();
+        expect(JSON.parse(rows[0]!.payload!)).toMatchObject({ rejection: code, terminal: true });
+      } finally { db.close(); }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  }, 60_000,
+);
 
 it('local-fixture: additive green tests that miss the fault do not earn permission', async () => {
   const root = await mkdtemp(join(tmpdir(), 'local-fixture-missed-fault-'));
@@ -489,6 +606,39 @@ describe('M3/M4 to M5 publication (local fixture)', () => {
     await expect(f.open().resume(request.caseId)).resolves.toMatchObject({ state: 'PR_PENDING', reason: 'PERMISSION_UNVERIFIED' });
     expect([f.state.pushes, f.state.creates, f.state.publications, f.state.supersessions]).toEqual([1, 1, 1, 1]);
     expect(f.state.verifications[0]?.conclusion).toBe('failure');
+  });
+
+  it('publishes an offline-sealed PR_PENDING repair post-cutoff via buildDeferredPublicationTree and start(allowPostCutoffReconciliation)', async () => {
+    const f = await platform('offline-deferred');
+    const artifacts = new PrivateChallengeStore(f.path);
+    const key = repairKey(request.caseId, request.revision);
+    const accepted = artifacts.read<AcceptedRepair>(key, 'accepted')!;
+    const deadline = accepted.deadline;
+    artifacts.close();
+    // Simulate offline PR_PENDING where engineering.gitTree holds testedTree only (no commits built yet).
+    const offlineAccepted: AcceptedRepair = {
+      ...accepted,
+      engineering: { ...accepted.engineering, gitTree: { base: accepted.engineering.gitTree!.base, testedTree: accepted.engineering.gitTree!.testedTree } },
+    };
+    const offlineStore = new PrivateChallengeStore(f.path);
+    try { offlineStore.save(key, 'accepted', offlineAccepted, true); } finally { offlineStore.close(); }
+
+    const tree = buildDeferredPublicationTree({ dbPath: f.path, directory, caseId: request.caseId, revision: request.revision });
+    expect(tree).toBeDefined();
+    expect(tree!.testedTree).toBe(request.tree.testedTree);
+    f.state.scan.headSha = tree!.head;
+    f.state.sonars[0]!.head_sha = tree!.head;
+
+    // Move clock past the original shift deadline to prove post-cutoff online reconciliation works without weakening pre-deadline checks.
+    let now = deadline + 120 * 60_000;
+    const clock = { now: () => now, random: () => 0.5, sleep: async (ms: number) => { now += ms; } };
+    await expect(f.open(clock).start({ caseId: request.caseId, revision: request.revision, tree: tree!, treeBinding: 'deferred-commits' }))
+      .resolves.toMatchObject({ reason: 'PUBLICATION_DEADLINE_EXPIRED' });
+    await expect(f.open(clock).start(
+      { caseId: request.caseId, revision: request.revision, tree: tree!, treeBinding: 'deferred-commits' },
+      { allowPostCutoffReconciliation: true },
+    )).resolves.toMatchObject({ state: 'READY_FOR_REVIEW', pr: 1 });
+    expect([f.state.pushes, f.state.creates, f.state.publications]).toEqual([1, 1, 1]);
   });
 
   it.each([false, true])('reconciles durable publication after cutoff without accepting a moved base (%s)', async moved => {

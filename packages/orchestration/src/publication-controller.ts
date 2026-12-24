@@ -1,4 +1,4 @@
-import { caseKey, gitSha, systemClock, withPublicationCheckout, type ReviewBody } from '@safety-net/integrations';
+import { assertTwoStageCommitTree, buildTwoStageCommits, caseKey, gitSha, systemClock, withPublicationCheckout, type ReviewBody } from '@safety-net/integrations';
 import { z } from 'zod';
 import { PrivateChallengeStore, sealedDigest } from '../../challenger/src/index.js';
 import { Gatekeeper, type GatekeeperOptions } from './gatekeeper.js';
@@ -7,8 +7,9 @@ import { GatekeeperStore } from './gatekeeper-store.js';
 import { gatekeeperPolicy, verifiedCandidate, type GatekeeperResult, type ReviewRecord, type Rework } from './gatekeeper-types.js';
 import { HandoffSchema, validateHandoff, type Handoff, type HandoffContext } from './handoff.js';
 import { NetBuildersStore } from './net-builders-store.js';
-import { readPublicationTree } from './publication-tree.js';
-import { EvidenceDenied, verifyPublication } from './verify-publication.js';
+import { repairKey, type AcceptedRepair } from './publication-evidence.js';
+import { readPublicationTree, type PublicationTree } from './publication-tree.js';
+import { EvidenceDenied, verifyPermission, verifyPublication } from './verify-publication.js';
 
 export const publicationTreeSchema = z.strictObject({ testCommit: gitSha, head: gitSha, testedTree: gitSha });
 const requestSchema = z.strictObject({ caseId: caseKey, revision: z.string().min(1).max(160),
@@ -32,13 +33,61 @@ function envelope(context: HandoffContext, sender: Handoff['sender'], receiver: 
 type Feedback = { body: { route: Rework; scan: ReviewRecord['scan']; gate: ReviewRecord['gate'];
   publication: string; caseId: string; shiftId: string; revision: string }; deadline: number };
 
+/** Build verified deterministic two-stage Git commits for a sealed offline PR_PENDING repair before online publication. */
+export function buildDeferredPublicationTree(input: {
+  dbPath: string;
+  directory: string;
+  caseId: string;
+  revision: string;
+}): PublicationTree | undefined {
+  const artifacts = new PrivateChallengeStore(input.dbPath);
+  const permissions = new NetBuildersStore(input.dbPath);
+  try {
+    const accepted = artifacts.read<AcceptedRepair>(repairKey(input.caseId, input.revision), 'accepted');
+    if (!accepted || accepted.caseId !== input.caseId || accepted.revision !== input.revision || accepted.state !== 'PR_PENDING') {
+      return undefined;
+    }
+    const permit = verifyPermission(permissions, accepted);
+    const testPath = permit.lockedTestPath;
+    if (!testPath) return undefined;
+    const testContent = accepted.files[testPath];
+    const tested = accepted.engineering.gitTree;
+    if (testContent === undefined || tested?.base !== permit.baselineSha) return undefined;
+    const { testCommit, head, testedTree } = buildTwoStageCommits({
+      repoDir: input.directory,
+      baseSha: permit.baselineSha,
+      sourcePath: permit.approvedFile,
+      sourceContent: accepted.scope.source,
+      testPath,
+      testContent,
+      timestampSec: Math.floor(accepted.verifiedAtMs / 1_000),
+      testMessage: 'test: protect verified behavior',
+      sourceMessage: 'refactor: repair verified finding',
+      authorName: 'Safety Net',
+      authorEmail: 'safety-net@users.noreply.github.com',
+    });
+    const tree: PublicationTree = { testCommit, head, testedTree };
+    assertTwoStageCommitTree(input.directory, tree, permit.baselineSha, permit.approvedFile, testPath);
+    if (testedTree !== tested.testedTree) throw new EvidenceDenied('GIT_TREE_MISMATCH');
+    return tree;
+  } catch (error) {
+    if (error instanceof EvidenceDenied) return undefined;
+    throw error;
+  } finally {
+    permissions.close();
+    artifacts.close();
+  }
+}
+
 /** The case-ID checkpoint lives in the same SQLite database as grants, revocations and Gatekeeper effects. */
 export class PublicationController {
   constructor(private readonly options: PublicationControllerOptions) {}
 
-  start(input: PublicationRequest): Promise<PublicationResult> {
+  start(input: PublicationRequest, options?: { allowPostCutoffReconciliation?: boolean }): Promise<PublicationResult> {
     const parsed = requestSchema.safeParse(input);
-    return parsed.success ? this.run(parsed.data.caseId, parsed.data) : Promise.resolve(this.hold('INVALID_PUBLICATION_REQUEST'));
+    return parsed.success
+      ? this.run(parsed.data.caseId, parsed.data, options?.allowPostCutoffReconciliation)
+      : Promise.resolve(this.hold('INVALID_PUBLICATION_REQUEST'));
   }
 
   resume(caseId: string, options?: { allowPostCutoffReconciliation?: boolean }): Promise<PublicationResult> {
@@ -94,7 +143,7 @@ export class PublicationController {
             return this.invalidate(request, error instanceof EvidenceDenied ? error.message : 'PUBLICATION_EVIDENCE_INVALID');
           });
           if ('disposition' in proof) return proof;
-          return this.publish(request, proof, permissions, artifacts, now, checkout, saved?.manifest, allowPostCutoffReconciliation && saved !== undefined,
+          return this.publish(request, proof, permissions, artifacts, now, checkout, saved?.manifest, allowPostCutoffReconciliation,
             !!saved?.verifiedProofDigest && treeBinding === 'deferred-commits');
         };
         try {
@@ -132,10 +181,13 @@ export class PublicationController {
     const { caseId, revision, tree } = request;
     const { accepted, permit, prover, challenger } = proof;
     if (prover.target?.repo !== policy.repo || prover.target.project !== policy.project) return this.hold('PUBLICATION_TARGET_MISMATCH');
+    if (!allowPostCutoffReconciliation && priorManifest === undefined && now() >= accepted.deadline) {
+      return this.hold('PUBLICATION_DEADLINE_EXPIRED');
+    }
     const artifact = sealedDigest(accepted);
     const context: HandoffContext = { shiftId: prover.shiftId, caseId, revision, jobKey: `m5:${artifact}`,
       state: 'PR_PENDING', deadline: accepted.deadline, remainingBudget: 1, allowedArtifacts: new Set([artifact, permit.certificateDigest, challenger]),
-      now: priorManifest === undefined ? now() : accepted.verifiedAtMs };
+      now: priorManifest === undefined && !allowPostCutoffReconciliation ? now() : accepted.verifiedAtMs };
     const handoff = envelope(context, 'Debt Surgeons', 'Gatekeeper', 'PUBLISH_VERIFIED_REPAIR');
     const manifest = sealedDigest([request, policy, handoff]);
     if ((priorManifest !== undefined && priorManifest !== manifest) || !permissions.bindPublication(caseId, permit.permissionId,

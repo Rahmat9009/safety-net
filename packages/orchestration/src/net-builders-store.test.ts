@@ -40,3 +40,37 @@ it('denies a retry after the consumed attempt-1 permission was revoked', async (
     } finally { store.close(); }
   } finally { await rm(folder, { recursive: true, force: true }); }
 });
+
+it('fences writeOnce claims/commits and reconciles incomplete NULL receipts only when durable evidence proves safe retry', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'local-fixture-net-builders-reconcile-'));
+  try {
+    const store = new NetBuildersStore(join(folder, 'controller.db'));
+    try {
+      const stale = () => { throw new Error('STALE_LEASE_TOKEN'); };
+      // Stale lease before claim must never insert a NULL row.
+      await expect(store.writeOnce('k-stale-claim', async () => ({ ok: true }), { beforeClaim: stale }))
+        .rejects.toThrow('STALE_LEASE_TOKEN');
+      expect(store.hasWriterReceiptRow('k-stale-claim')).toBe(false);
+
+      // Stale lease before commit must not commit the payload.
+      await expect(store.writeOnce('k-stale-commit', async () => ({ ok: true }), { beforeCommit: stale }))
+        .rejects.toThrow('STALE_LEASE_TOKEN');
+      expect(store.hasWriterReceiptRow('k-stale-commit')).toBe(true);
+      expect(store.readWriterReceipt('k-stale-commit')).toBeUndefined();
+
+      // Without explicit safe-retry proof, an incomplete NULL row fails closed.
+      await expect(store.writeOnce('k-stale-commit', async () => ({ ok: 'second' })))
+        .rejects.toThrow('WRITER_RECONCILIATION_REQUIRED');
+      await expect(store.writeOnce('k-stale-commit', async () => ({ ok: 'second' }), {
+        reconcileIncomplete: async () => 'hold' as const,
+      })).rejects.toThrow('WRITER_RECONCILIATION_REQUIRED');
+
+      // When durable evidence proves no writer dispatch started, recovery safely executes and commits.
+      const recovered = await store.writeOnce('k-stale-commit', async () => ({ ok: 'recovered' }), {
+        reconcileIncomplete: async () => 'retry_safe' as const,
+      });
+      expect(recovered).toEqual({ ok: 'recovered' });
+      expect(store.readWriterReceipt('k-stale-commit')).toEqual({ ok: 'recovered' });
+    } finally { store.close(); }
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});

@@ -16,6 +16,7 @@ export interface BudgetedOllamaProxyOptions extends TirionSessionReservation {
   readonly maxRequests?: number;
   readonly maxMetadataRequests?: number;
   readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
 }
 
 interface RequestCounts {
@@ -59,7 +60,8 @@ function requestBody(bytes: Buffer, pinnedModel?: string): Buffer | undefined {
 /** A single writer's budget boundary. The caller must reserve its session before opening the listener. */
 export async function createBudgetedOllamaProxy(options: BudgetedOllamaProxyOptions) {
   const { budgetStore, shiftId, caseId, role, sessionKey, upstreamUrl, provider = 'ollama', model,
-    maxRequests = TIRION_REQUEST_LIMIT, maxMetadataRequests = TIRION_METADATA_LIMIT, timeoutMs = 600_000 } = options;
+    maxRequests = TIRION_REQUEST_LIMIT, maxMetadataRequests = TIRION_METADATA_LIMIT, timeoutMs = 600_000, signal } = options;
+  if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('WORKER_ABORTED');
   const target = ollamaOrigin(upstreamUrl);
   if (model !== undefined) validateOllamaModel(model);
   if (!Number.isSafeInteger(maxRequests) || maxRequests < 0 || maxRequests > TIRION_REQUEST_LIMIT ||
@@ -128,7 +130,7 @@ export async function createBudgetedOllamaProxy(options: BudgetedOllamaProxyOpti
       const body = post ? requestBody(Buffer.concat(chunks, received), model) : Buffer.alloc(0);
       if (!body) { abort(403, 'OLLAMA_MODEL_DENIED'); return; }
       if (body.length > maxBytes) { abort(413, 'OLLAMA_REQUEST_TOO_LARGE'); return; }
-      if (closing || settlementError !== undefined) { abort(503, 'OLLAMA_BUDGET_UNAVAILABLE'); return; }
+      if (closing || signal?.aborted || settlementError !== undefined) { abort(503, 'OLLAMA_BUDGET_UNAVAILABLE'); return; }
       if (!metadata && counts.reserved >= maxRequests) { deny(); return; }
       const key = randomUUID();
       const reservation = { shiftId, caseId, role, sessionKey, provider, reservationId: key };
@@ -184,11 +186,14 @@ export async function createBudgetedOllamaProxy(options: BudgetedOllamaProxyOpti
   });
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('OLLAMA_PROXY_ADDRESS_UNAVAILABLE');
+  const onAbort = () => { for (const stop of pending) stop(); };
+  signal?.addEventListener('abort', onAbort, { once: true });
   return {
     baseUrl: `http://127.0.0.1:${address.port}`,
     stats: (): OllamaProxyStats => ({ ...inferenceCounts, metadataReserved: metadataCounts.reserved,
       metadataSucceeded: metadataCounts.succeeded, metadataFailed: metadataCounts.failed, metadataDenied: metadataCounts.denied }),
     close: () => closing ??= new Promise<void>((resolve, reject) => {
+      signal?.removeEventListener('abort', onAbort);
       server.close(error => {
         if (error || settlementError !== undefined) reject(error ?? settlementError);
         else resolve();

@@ -1,13 +1,13 @@
 import type { AgentRole, CaseState } from '@safety-net/domain';
 import { assertTwoStageCommitTree, type PublicationTree } from '@safety-net/integrations';
-import type { WorkerDriver } from '@safety-net/workers';
+import { readTirionAttempt, type WorkerDiagnosticMeta, type WorkerDriver } from '@safety-net/workers';
 import { canonicalSerialize, environmentDigest, PrivateChallengeStore, sealedDigest } from '../../challenger/src/index.js';
 import { BudgetExhaustedError, type ModelBudgetStore } from './budget-store.js';
 import { runCaseComputeExclusive } from './case-compute-lane.js';
 import type { CaseCommitIntent, CaseControllerOptions, CaseOutcomeReport } from './case-controller.js';
 import { publicChallenge, publicFaultEvidence, publicHistory, publicPermissionEvidence, publicReview } from './case-evidence.js';
 import { runDebtSurgeons } from './debt-surgeons.js';
-import type { DurableToolJournal, HandoffLedgerStore } from './durable-tool-journal.js';
+import { isLeaseInterruption, type DurableToolJournal, type HandoffLedgerStore } from './durable-tool-journal.js';
 import type { Handoff } from './handoff.js';
 import { runNetBuilders, type NetBuildersHandoff } from './net-builders.js';
 import { NetBuildersStore, type ScopedPermission } from './net-builders-store.js';
@@ -19,6 +19,7 @@ import { digestText, rankInventory, type Candidate } from './scout.js';
 import { createControllerTirionDriver } from './tirion-controller-adapter.js';
 import { verifyPermission } from './verify-publication.js';
 import { captureInvestigatorReport } from './investigator-report.js';
+import { WorkerDiagnosticsStore, type WorkerDiagnosticCode, type WorkerDiagnosticInput } from './worker-diagnostics-store.js';
 
 type RoleResults = Pick<CaseOutcomeReport, 'scoutDecision' | 'challengerPlan' | 'challengerReview' | 'netBuilders' | 'debtSurgeons' | 'publication' | 'publicEvidence'>;
 export type CaseProgress = RoleResults & { state: CaseState; reason: string; selected?: Candidate;
@@ -31,6 +32,7 @@ interface StageContext {
   binding: string;
   generation: number;
   assertActive(): void;
+  signal?: AbortSignal;
 }
 
 function setState(progress: CaseProgress, state: CaseState, reason: string = state) {
@@ -55,10 +57,41 @@ function publicationSummary({ state, disposition, reason, pr, prUrl, retryAfterM
     ...(reviewReceipt?.mergeSha ? { mergeRevision: reviewReceipt.mergeSha } : {}) };
 }
 
-export function createCaseStages({ options, ledger, budget, activities, binding, generation, assertActive }: StageContext) {
+export function createCaseStages({ options, ledger, budget, activities, binding, generation, assertActive, signal }: StageContext) {
   const { shiftId, caseId, revision, deadline, dbPath, netBuilders, debtSurgeons, publication, executionMode } = options;
   const identity = { shiftId, caseId, revision };
   const now = options.now ?? Date.now;
+  const recordDiagnostic = (input: Omit<WorkerDiagnosticInput, 'shiftId' | 'caseId' | 'revision' | 'recordedAtMs'>) => {
+    const store = new WorkerDiagnosticsStore(dbPath);
+    try {
+      store.record({ ...identity, recordedAtMs: now(), ...input });
+    } catch { /* Private diagnostic capture must never alter workflow outcomes. */ }
+    finally { store.close(); }
+  };
+  const classifyDiagnosticCode = (rawCode: string, error: unknown, phase: 'net_builder' | 'fixer' = 'net_builder'): WorkerDiagnosticCode | undefined => {
+    if (isLeaseInterruption(error) || rawCode === 'STALE_LEASE_TOKEN') return 'STALE_LEASE_TOKEN';
+    if (rawCode === 'EMPTY_DIFF') return 'EMPTY_DIFF';
+    if (rawCode === 'WORKER_TIMEOUT') return 'WORKER_TIMEOUT';
+    if (rawCode === 'MALFORMED_WORKER_RESULT') return 'MALFORMED_WORKER_RESULT';
+    if (rawCode === 'INVALID_AGENT_OUTPUT') return 'INVALID_AGENT_OUTPUT';
+    if (phase === 'fixer') {
+      if (['SOURCE_EDIT_REJECTED', 'WORKER_EXIT', 'UNAUTHORIZED_DIFF', 'INVALID_SOURCE_SYNTAX', 'ANALYZER_SUPPRESSION',
+        'SOURCE_SCOPE_OR_API_CHANGED', 'NO_SEMANTIC_SOURCE_EDIT', 'UNSUPPORTED_SOURCE_ESCAPE', 'AMBIGUOUS_SOURCE_SCOPE',
+        'UNBOUND_SOURCE_SPAN', 'MISSING_AUTHORIZED_SYMBOL', 'LOCKED_TREE_MISMATCH'].includes(rawCode)) {
+        return 'SOURCE_EDIT_REJECTED';
+      }
+      return undefined;
+    }
+    if (['TESTS_REJECTED', 'WORKER_EXIT', 'UNAUTHORIZED_DIFF', 'NO_ADDITIVE_TEST', 'UNSUPPORTED_ASSERTION',
+      'UNSUPPORTED_TEST', 'EXISTING_TEST_CHANGED', 'INVALID_TEST_SYNTAX', 'ASSERTION_REQUIRED', 'DUPLICATE_TEST',
+      'SELF_COMPARISON', 'SOURCE_READ', 'MUTATION_AWARE', 'UNSUPPORTED_DIRECTIVE', 'DATE_FNS_PROOF_INPUT_MISMATCH'].includes(rawCode)) {
+      return 'TESTS_REJECTED';
+    }
+    return undefined;
+  };
+  const lastWriterMeta = new Map<string, WorkerDiagnosticMeta>();
+  const lastWriterTimings = new Map<string, { wallClockDurationMs: number; monotonicDurationMs: number }>();
+  const writerKey = (role: 'Net Builder' | 'Fixer', attempt: number) => `${role}:${attempt}`;
   const snapshot = () => budget.getSnapshot(shiftId);
   const allowed = () => ledger.listAllowedArtifacts(caseId, revision);
   const receipts = () => ledger.listHandoffs(caseId, revision);
@@ -115,8 +148,11 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
       if (result.status !== 'executed') throw new Error('WRITER_RECONCILIATION_REQUIRED');
       return result.result;
     } : createControllerTirionDriver({ ...config, ...identity, role, attemptId, budgetStore: budget,
-      journal: activities, stateDir: options.writers.stateDir });
+      journal: activities, stateDir: options.writers.stateDir, ...(signal ? { signal } : {}),
+      onDiagnosticMeta: meta => { lastWriterMeta.set(writerKey(role, attempt), meta); } });
     return async invocation => {
+      const wallStart = now();
+      const monoStart = performance.now();
       try {
         const queuedAtMs = now();
         return await compute(() => {
@@ -126,10 +162,70 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
         });
       }
       catch (error) {
+        const timings = {
+          wallClockDurationMs: Math.max(0, Math.round(now() - wallStart)),
+          monotonicDurationMs: Math.max(0, Math.round(performance.now() - monoStart)),
+        };
+        lastWriterTimings.set(writerKey(role, attempt), timings);
+        if (signal?.aborted) {
+          try { assertActive(); }
+          catch (leaseError) {
+            const meta = lastWriterMeta.get(writerKey(role, attempt));
+            const sessionStats = budget.caseSessions(shiftId, caseId).find(s => s.sessionKey === attemptId);
+            recordDiagnostic({
+              phase: role === 'Fixer' ? 'fixer' : 'net_builder',
+              attempt,
+              code: 'STALE_LEASE_TOKEN',
+              modelId: meta?.modelId ?? config.loopback?.model,
+              ...(meta?.toolNames ? { toolNames: meta.toolNames } : {}),
+              ...(meta?.toolCounts ? { toolCounts: meta.toolCounts } : {}),
+              rejectionCodes: ['STALE_LEASE_TOKEN'],
+              ...(meta?.patchAttempted !== undefined ? { patchAttempted: meta.patchAttempted } : {}),
+              ...(meta?.workspaceBytesChanged !== undefined ? { workspaceBytesChanged: meta.workspaceBytesChanged } : {}),
+              wallClockDurationMs: meta?.wallClockDurationMs ?? timings.wallClockDurationMs,
+              monotonicDurationMs: meta?.monotonicDurationMs ?? timings.monotonicDurationMs,
+              requestCount: meta?.requestCount ?? sessionStats?.requests ?? 0,
+              metadataRequestCount: meta?.metadataRequestCount ?? sessionStats?.metadataRequests ?? 0,
+              leaseOwnership: 'expired_or_stale',
+            });
+            throw leaseError;
+          }
+        }
         if (error instanceof BudgetExhaustedError) throw new Error('BUDGET_EXHAUSTED', { cause: error });
         throw error;
+      } finally {
+        if (!lastWriterTimings.has(writerKey(role, attempt))) {
+          lastWriterTimings.set(writerKey(role, attempt), {
+            wallClockDurationMs: Math.max(0, Math.round(now() - wallStart)),
+            monotonicDurationMs: Math.max(0, Math.round(performance.now() - monoStart)),
+          });
+        }
       }
     };
+  }
+
+  /** Reconcile an incomplete NULL writer receipt strictly from durable controller evidence. */
+  async function reconcileIncompleteWriter(role: 'Net Builder' | 'Fixer', attempt: number, permissionId?: string): Promise<'retry_safe' | 'hold'> {
+    const attemptId = job(`${role === 'Fixer' ? 'source' : 'test'}:${attempt}`);
+    const taskId = `tirion:${digestText(attemptId)}`;
+    const [writerRecord, exitRecord, fixtureRecord, diskAttempt] = await Promise.all([
+      activities.getRecord(`${taskId}:writer`),
+      activities.getRecord(`${taskId}:exit`),
+      activities.getRecord(`${attemptId}:fixture-writer`),
+      readTirionAttempt({ stateDir: options.writers.stateDir, attemptId }).catch(() => 'corrupt' as const),
+    ]);
+    if (writerRecord !== undefined || exitRecord !== undefined || fixtureRecord !== undefined || diskAttempt !== undefined) {
+      return 'hold';
+    }
+    if (budget.hasTirionSession(attemptId)) return 'hold';
+    if (role === 'Fixer' && permissionId !== undefined) {
+      const permits = new NetBuildersStore(dbPath);
+      try {
+        const permit = permits.get(permissionId);
+        if (!permit || permit.consumedAtMs !== null || permit.revokedAtMs !== null) return 'hold';
+      } finally { permits.close(); }
+    }
+    return 'retry_safe';
   }
 
   async function scout(progress: CaseProgress) {
@@ -147,9 +243,26 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
     }
     if (now() >= deadline && !await activities.getRecord(job('scout-decision'))) { setState(progress, 'HELD', 'DEADLINE_EXPIRED'); return; }
     const step = 'scout-decision';
+    const scoutWallStart = now();
+    const scoutMonoStart = performance.now();
     const result = await decide<OmegaScoutResult>(step, () => runOmegaScout({ ...model(step), candidates: ranking.candidates, now }),
       { status: 'HOLD', reason: 'INVALID_AGENT_OUTPUT', roleDigest: getRoleDigest('Scout'), attempts: 0 });
-    if (result.status === 'HOLD') { progress.scoutDecision = result; setState(progress, 'HELD', result.reason); return; }
+    if (result.status === 'HOLD') {
+      if (result.reason === 'INVALID_AGENT_OUTPUT') {
+        recordDiagnostic({
+          phase: 'scout',
+          attempt: result.attempts,
+          code: 'INVALID_AGENT_OUTPUT',
+          modelId: options.model.modelId ?? options.model.provider.id,
+          ...(result.validationReasons ? { rejectionCodes: result.validationReasons } : { rejectionCodes: ['INVALID_AGENT_OUTPUT'] }),
+          wallClockDurationMs: Math.max(0, Math.round(now() - scoutWallStart)),
+          monotonicDurationMs: Math.max(0, Math.round(performance.now() - scoutMonoStart)),
+          requestCount: result.attempts,
+          leaseOwnership: signal?.aborted ? 'expired_or_stale' : 'active',
+        });
+      }
+      progress.scoutDecision = result; setState(progress, 'HELD', result.reason); return;
+    }
     const { selected, ...decision } = result;
     progress.publicEvidence = { issue: selected.issueKey, symbol: selected.symbol, rule: selected.rule, filePath: selected.filePath };
     progress.scoutDecision = decision;
@@ -180,22 +293,101 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
     const { allowedGenerators, challenge, files, pinnedSha, history, freeze, verify, workerTimeoutMs } = netBuilders;
     const planStep = 'challenger-plan';
     const planHold = { status: 'HOLD', reason: 'INVALID_AGENT_OUTPUT', roleDigest: getRoleDigest('Challenger'), attempts: 0 } as const;
-    const target = publication?.controller.policy;
-    const net = await runNetBuilders({ ...identity, dbPath, deadline, now, files, pinnedSha,
+    const target = publication?.controller.policy ?? options.publicationTarget;
+    const buildNetWallStart = now();
+    const buildNetMonoStart = performance.now();
+    let net: Awaited<ReturnType<typeof runNetBuilders>>;
+    try {
+      net = await runNetBuilders({ ...identity, dbPath, deadline, now, files, pinnedSha,
       history: candidate => { assertActive(); return history(candidate); },
       freeze: candidate => compute(() => freeze(candidate)), verify: (...args) => compute(() => verify(...args)),
       ...(workerTimeoutMs === undefined ? {} : { workerTimeoutMs }),
       finding: selected, scope: selected.scope, environment: environmentDigest(debtSurgeons.environment),
       ...(target ? { publicationTarget: { repo: target.repo, project: target.project } } : {}), worker: (invocation, attempt) => writer('Net Builder', attempt)(invocation),
-      coordination: { key: binding, recordArtifact: register, handoff: receiveNetEvidence },
+      coordination: {
+        key: binding,
+        recordArtifact: register,
+        handoff: receiveNetEvidence,
+        assertActive,
+        reconcileIncompleteWriter: attempt => reconcileIncompleteWriter('Net Builder', attempt),
+        onWriterFailure: ({ attempt, error, code: rawCode, workspaceBytesChanged }) => {
+          const diagCode = classifyDiagnosticCode(rawCode, error);
+          if (!diagCode) return;
+          const k = writerKey('Net Builder', attempt);
+          const meta = lastWriterMeta.get(k);
+          const timings = lastWriterTimings.get(k);
+          const attemptId = job(`test:${attempt}`);
+          const sessionStats = budget.caseSessions(shiftId, caseId).find(s => s.sessionKey === attemptId);
+          const stale = diagCode === 'STALE_LEASE_TOKEN' || Boolean(signal?.aborted);
+          const syntaxDiags = (() => {
+            if (!(error instanceof Error) || !error.cause || typeof error.cause !== 'object') return [];
+            const raw = (error.cause as { diagnostics?: unknown }).diagnostics;
+            return Array.isArray(raw)
+              ? raw.filter((v): v is string => typeof v === 'string' && /^TS(?:\d+|_ERR)(?:@L\d+:C\d+)?$/u.test(v)).slice(0, 8)
+              : [];
+          })();
+          const rejectionCodes = [...new Set([diagCode, ...(rawCode === diagCode ? [] : [rawCode]), ...syntaxDiags])];
+          recordDiagnostic({
+            phase: 'net_builder',
+            attempt,
+            code: diagCode,
+            modelId: meta?.modelId ?? options.writers.netBuilder.loopback?.model,
+            ...(meta?.toolNames ? { toolNames: meta.toolNames } : {}),
+            ...(meta?.toolCounts ? { toolCounts: meta.toolCounts } : {}),
+            rejectionCodes,
+            ...(meta?.patchAttempted !== undefined ? { patchAttempted: meta.patchAttempted } : {}),
+            ...(workspaceBytesChanged !== undefined ? { workspaceBytesChanged } :
+              meta?.workspaceBytesChanged !== undefined ? { workspaceBytesChanged: meta.workspaceBytesChanged } : {}),
+            ...(meta?.wallClockDurationMs !== undefined ? { wallClockDurationMs: meta.wallClockDurationMs } :
+              timings ? { wallClockDurationMs: timings.wallClockDurationMs } : {}),
+            ...(meta?.monotonicDurationMs !== undefined ? { monotonicDurationMs: meta.monotonicDurationMs } :
+              timings ? { monotonicDurationMs: timings.monotonicDurationMs } : {}),
+            requestCount: meta?.requestCount ?? sessionStats?.requests ?? 0,
+            metadataRequestCount: meta?.metadataRequestCount ?? sessionStats?.metadataRequests ?? 0,
+            leaseOwnership: stale ? 'expired_or_stale' : 'active',
+          });
+        },
+      },
       challenge: async (candidate, observedHistory) => {
+        const planWallStart = now();
+        const planMonoStart = performance.now();
         const plan = await decide<OmegaChallengerPlanResult>(planStep, () => runOmegaChallengerPlan({ ...model(planStep), allowedGenerators,
           symbol: candidate.symbol, rule: candidate.rule, publicContract: debtSurgeons.publicContract,
           historySummary: `${observedHistory.status}; ${observedHistory.publicExamples?.length ?? 0} supported public examples.` }), planHold);
-        if (plan.status === 'HOLD') return undefined;
+        if (plan.status === 'HOLD') {
+          if (plan.reason === 'INVALID_AGENT_OUTPUT') {
+            recordDiagnostic({
+              phase: 'challenger_plan',
+              attempt: plan.attempts,
+              code: 'INVALID_AGENT_OUTPUT',
+              modelId: options.model.modelId ?? options.model.provider.id,
+              ...(plan.validationReasons ? { rejectionCodes: plan.validationReasons } : { rejectionCodes: ['INVALID_AGENT_OUTPUT'] }),
+              wallClockDurationMs: Math.max(0, Math.round(now() - planWallStart)),
+              monotonicDurationMs: Math.max(0, Math.round(performance.now() - planMonoStart)),
+              requestCount: plan.attempts,
+              leaseOwnership: signal?.aborted ? 'expired_or_stale' : 'active',
+            });
+          }
+          return undefined;
+        }
         return challenge(candidate, observedHistory, [...plan.decision.selectedGenerators], caseId);
       },
-    });
+      });
+    } catch (error) {
+      if (isLeaseInterruption(error)) {
+        recordDiagnostic({
+          phase: 'net_builder',
+          attempt: 0,
+          code: 'STALE_LEASE_TOKEN',
+          modelId: options.writers.netBuilder.loopback?.model,
+          rejectionCodes: ['STALE_LEASE_TOKEN'],
+          wallClockDurationMs: Math.max(0, Math.round(now() - buildNetWallStart)),
+          monotonicDurationMs: Math.max(0, Math.round(performance.now() - buildNetMonoStart)),
+          leaseOwnership: 'expired_or_stale',
+        });
+      }
+      throw error;
+    }
     const decision = await activities.getRecord(job(planStep));
     if (decision?.status === 'succeeded' && typeof decision.result === 'string') {
       progress.challengerPlan = JSON.parse(decision.result) as OmegaChallengerPlanResult;
@@ -254,23 +446,75 @@ export function createCaseStages({ options, ledger, budget, activities, binding,
     delete progress.protectedCase;
     const test = lockedTest(permission, testReceiptKey);
     if (test === undefined || !permission.lockedTestPath) { setState(progress, 'HELD', 'PROVER_UNVERIFIED'); return; }
-    const debt = await runDebtSurgeons({ ...debtSurgeons, dbPath, deadline, now, permissionId: permission.permissionId, current: permission,
+    const repairWallStart = now();
+    const repairMonoStart = performance.now();
+    let debt: Awaited<ReturnType<typeof runDebtSurgeons>>;
+    try {
+      debt = await runDebtSurgeons({ ...debtSurgeons, dbPath, deadline, now, permissionId: permission.permissionId, current: permission,
       engineering: candidate => compute(() => debtSurgeons.engineering(candidate)),
       mapped: (...args) => compute(() => debtSurgeons.mapped(...args)),
       files: { ...netBuilders.files, [permission.lockedTestPath]: test },
       worker: (invocation, attempt) => writer('Fixer', attempt)(invocation),
-      coordination: { ...identity, key: binding, handoff(attempt, candidateDigest, repairDiffDigest) {
-        register('Fixer', 'candidate-source', candidateDigest);
-        register('Fixer', 'repair-diff', repairDiffDigest);
-        handoff('REFACTORING', 'Fixer', 'Challenger', 'VERIFY_BEHAVIOR', [candidateDigest, repairDiffDigest], `VERIFY_BEHAVIOR:${attempt}`);
-      } },
+      coordination: {
+        ...identity,
+        key: binding,
+        assertActive,
+        reconcileIncompleteWriter: (attempt, permissionId) => reconcileIncompleteWriter('Fixer', attempt, permissionId),
+        onWriterFailure: ({ attempt, error, code: rawCode, workspaceBytesChanged }) => {
+          const diagCode = classifyDiagnosticCode(rawCode, error, 'fixer');
+          if (!diagCode) return;
+          const attemptId = job(`source:${attempt}`);
+          const meta = lastWriterMeta.get(writerKey('Fixer', attempt));
+          const timings = lastWriterTimings.get(writerKey('Fixer', attempt));
+          const sessionStats = budget.caseSessions(shiftId, caseId).find(s => s.sessionKey === attemptId);
+          recordDiagnostic({
+            phase: 'fixer',
+            attempt,
+            code: diagCode,
+            modelId: meta?.modelId ?? options.writers.fixer.loopback?.model,
+            ...(meta?.toolNames ? { toolNames: meta.toolNames } : {}),
+            ...(meta?.toolCounts ? { toolCounts: meta.toolCounts } : {}),
+            rejectionCodes: [rawCode],
+            ...(meta?.patchAttempted !== undefined ? { patchAttempted: meta.patchAttempted } : {}),
+            ...((meta?.workspaceBytesChanged ?? workspaceBytesChanged) !== undefined
+              ? { workspaceBytesChanged: meta?.workspaceBytesChanged ?? workspaceBytesChanged } : {}),
+            ...(meta?.wallClockDurationMs !== undefined ? { wallClockDurationMs: meta.wallClockDurationMs } :
+              timings?.wallClockDurationMs !== undefined ? { wallClockDurationMs: timings.wallClockDurationMs } : {}),
+            ...(meta?.monotonicDurationMs !== undefined ? { monotonicDurationMs: meta.monotonicDurationMs } :
+              timings?.monotonicDurationMs !== undefined ? { monotonicDurationMs: timings.monotonicDurationMs } : {}),
+            requestCount: meta?.requestCount ?? sessionStats?.requests ?? 0,
+            metadataRequestCount: meta?.metadataRequestCount ?? sessionStats?.metadataRequests ?? 0,
+            leaseOwnership: diagCode === 'STALE_LEASE_TOKEN' || signal?.aborted ? 'expired_or_stale' : 'active',
+          });
+        },
+        handoff(attempt, candidateDigest, repairDiffDigest) {
+          register('Fixer', 'candidate-source', candidateDigest);
+          register('Fixer', 'repair-diff', repairDiffDigest);
+          handoff('REFACTORING', 'Fixer', 'Challenger', 'VERIFY_BEHAVIOR', [candidateDigest, repairDiffDigest], `VERIFY_BEHAVIOR:${attempt}`);
+        },
+      },
       reviewer: ({ candidateDigest, challenge }) => {
         register('Challenger', 'differential-summary', sealedDigest([candidateDigest, challenge]));
         // Scope the review to this exact candidate; no Fixer transcript enters its model context.
         const step = `challenger-review:${candidateDigest}`;
         return decide(step, () => runOmegaChallengerReview({ ...model(step), candidateDigest, challenge }), 'insufficient');
       },
-    });
+      });
+    } catch (error) {
+      if (isLeaseInterruption(error)) {
+        recordDiagnostic({
+          phase: 'fixer',
+          attempt: 0,
+          code: 'STALE_LEASE_TOKEN',
+          modelId: options.writers.fixer.loopback?.model,
+          rejectionCodes: ['STALE_LEASE_TOKEN'],
+          wallClockDurationMs: Math.max(0, Math.round(now() - repairWallStart)),
+          monotonicDurationMs: Math.max(0, Math.round(performance.now() - repairMonoStart)),
+          leaseOwnership: 'expired_or_stale',
+        });
+      }
+      throw error;
+    }
     progress.debtSurgeons = debt;
     const attempt = debt.attempts.at(-1);
     if (attempt?.engineeringChecks) {

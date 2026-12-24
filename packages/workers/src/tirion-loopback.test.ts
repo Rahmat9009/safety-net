@@ -10,7 +10,7 @@ import { startOllamaBridge } from './ollama-bridge.js';
 import { runScopedSourceEdit, validateSourceEdit } from './source-policy.js';
 import { validateTestEdit } from './test-policy.js';
 import { createTirionLoopbackDriver, readTirionAttempt, runDurableTirionEdit, type TirionLoopbackOptions } from './tirion-loopback.js';
-import { runScopedTestEdit, validateProductionWorkerResult, type WorkerDriver, type WorkerInvocation } from './worker.js';
+import { defaultAppendTestPath, defaultReplaceSourcePath, runScopedTestEdit, validateProductionWorkerResult, type WorkerDriver, type WorkerInvocation } from './worker.js';
 import { withTestWorkspace } from './workspace.js';
 import { commitWriteback, recoverWriteback } from './writeback.js';
 
@@ -739,6 +739,126 @@ describe('loopback driver with Node child processes', () => {
     }, { lockedPath: testPath });
   });
 
+  it('splices single-tool scoped replacePath over replaceSpan with num_ctx=8192 and preserves surrounding bytes', async () => {
+    await withTemp(async dir => {
+      const executable = await fakeTirion(dir);
+      const stateDir = join(dir, 'state');
+      const socketPath = join(dir, 'ollama.sock');
+      const replacePath = 'safety-net-replace.ts';
+      const lockedFiles = { ...files, [testPath]: edited };
+      const acceptedTreeDigest = await withTestWorkspace(lockedFiles, testPath, async workspace => workspace.acceptedDigest);
+      const testDiffDigest = sha256(edited);
+      const start = source.indexOf('n <= 5');
+      const scope = { symbol: 'threshold', span: { start, end: start + 'n <= 5'.length } };
+      const sourceLines = source.trimEnd().split('\n');
+      const fixedLines = fixed.trimEnd().split('\n');
+      const targetLineNumber = sourceLines.findIndex(line => line.includes('n <= 5')) + 1;
+      const replacementLine = fixedLines[targetLineNumber - 1]!;
+      const prompt = 'Replace targetLines only.';
+      let seenSettings = '';
+      let seenInstructions = '';
+      let seenArgv: readonly string[] = [];
+      const makeDriver = (script: string) => {
+        const spawn = vi.fn<NonNullable<TirionLoopbackOptions['spawn']>>((_file, argv, opts) => {
+          const staging = dirname(String(opts.cwd));
+          seenSettings = readFileSync(join(staging, 'settings.toml'), 'utf8');
+          seenInstructions = readFileSync(join(staging, 'instructions'), 'utf8');
+          seenArgv = argv;
+          return spawnChild(process.execPath, ['--input-type=commonjs', '-e', script], opts);
+        });
+        return createTirionLoopbackDriver({ executable, model, stateDir, socketPath, spawn });
+      };
+      const result = await runScopedSourceEdit({
+        files: lockedFiles, sourcePath, testPath, replacePath, replaceSpan: { startLine: targetLineNumber, endLine: targetLineNumber },
+        acceptedTreeDigest, testDiffDigest, scope, timeoutMs: testRequest.timeoutMs, prompt,
+      }, checkWriteback(checkUnchanged(makeDriver(nodeEdit(replacePath, `${replacementLine}\n`, prompt)), { [testPath]: edited }), fixed));
+      expect(result.source).toBe(fixed);
+      expect(seenSettings).toContain('num_ctx = 8192');
+      expect(seenSettings).toContain('keep_alive = "5m"');
+      expect(seenInstructions).toContain(`Create ONLY ${replacePath}`);
+      expect(seenInstructions).toContain('NEVER call read_slice');
+      expect(seenArgv.filter((arg, index) => seenArgv[index - 1] === '--allow-tool')).toEqual(['apply_patch']);
+      expect(seenArgv.some((arg, index) => arg === '--ro-bind' && seenArgv[index + 2] === `/work/${sourcePath}`)).toBe(true);
+
+      // Unchanged replacement line fails closed as EMPTY_DIFF.
+      await expect(runScopedSourceEdit({
+        files: lockedFiles, sourcePath, testPath, replacePath, replaceSpan: { startLine: targetLineNumber, endLine: targetLineNumber },
+        acceptedTreeDigest, testDiffDigest, scope, timeoutMs: testRequest.timeoutMs, prompt,
+      }, checkUnchanged(makeDriver(nodeEdit(replacePath, `${sourceLines[targetLineNumber - 1]!}\n`, prompt)), lockedFiles)))
+        .rejects.toThrow('EMPTY_DIFF');
+
+      // Stray file alongside replacePath fails closed as UNAUTHORIZED_DIFF.
+      await expect(runScopedSourceEdit({
+        files: lockedFiles, sourcePath, testPath, replacePath, replaceSpan: { startLine: targetLineNumber, endLine: targetLineNumber },
+        acceptedTreeDigest, testDiffDigest, scope, timeoutMs: testRequest.timeoutMs, prompt,
+      }, checkUnchanged(makeDriver(nodeEdit(replacePath, `${replacementLine}\n`, prompt, "writeFileSync('stray.ts', 'nope');")), lockedFiles)))
+        .rejects.toThrow('UNAUTHORIZED_DIFF');
+
+      // Missing or whitespace-only replacePath fails closed as EMPTY_DIFF.
+      await expect(runScopedSourceEdit({
+        files: lockedFiles, sourcePath, testPath, replacePath, replaceSpan: { startLine: targetLineNumber, endLine: targetLineNumber },
+        acceptedTreeDigest, testDiffDigest, scope, timeoutMs: testRequest.timeoutMs, prompt,
+      }, checkUnchanged(makeDriver(`process.stdout.write(${JSON.stringify(JSON.stringify(production))});`), lockedFiles)))
+        .rejects.toThrow('EMPTY_DIFF');
+      await expect(runScopedSourceEdit({
+        files: lockedFiles, sourcePath, testPath, replacePath, replaceSpan: { startLine: targetLineNumber, endLine: targetLineNumber },
+        acceptedTreeDigest, testDiffDigest, scope, timeoutMs: testRequest.timeoutMs, prompt,
+      }, checkUnchanged(makeDriver(nodeEdit(replacePath, '   \n\n', prompt)), lockedFiles)))
+        .rejects.toThrow('EMPTY_DIFF');
+
+      // Executable replacePath fails closed as UNAUTHORIZED_DIFF.
+      await expect(runScopedSourceEdit({
+        files: lockedFiles, sourcePath, testPath, replacePath, replaceSpan: { startLine: targetLineNumber, endLine: targetLineNumber },
+        acceptedTreeDigest, testDiffDigest, scope, timeoutMs: testRequest.timeoutMs, prompt,
+      }, checkUnchanged(makeDriver(nodeEdit(replacePath, `${replacementLine}\n`, prompt, `chmodSync(${JSON.stringify(replacePath)}, 0o755);`)), lockedFiles)))
+        .rejects.toThrow('UNAUTHORIZED_DIFF');
+
+      // CRLF original preserves CRLF line endings and strips trailing newlines linearly.
+      const crlfSource = source.replace(/\n/g, '\r\n');
+      const crlfFixed = fixed.replace(/\n/g, '\r\n');
+      const crlfFiles = { [sourcePath]: crlfSource, [testPath]: edited };
+      const crlfDigest = await withTestWorkspace(crlfFiles, testPath, async workspace => workspace.acceptedDigest);
+      const crlfStart = crlfSource.indexOf('n <= 5');
+      const crlfResult = await runScopedSourceEdit({
+        files: crlfFiles, sourcePath, testPath, replacePath, replaceSpan: { startLine: targetLineNumber, endLine: targetLineNumber },
+        acceptedTreeDigest: crlfDigest, testDiffDigest,
+        scope: { symbol: 'threshold', span: { start: crlfStart, end: crlfStart + 'n <= 5'.length } },
+        timeoutMs: testRequest.timeoutMs, prompt,
+      }, checkWriteback(checkUnchanged(makeDriver(nodeEdit(replacePath, `${replacementLine}\r\n\n\n`, prompt)), { [testPath]: edited }), crlfFixed));
+      expect(crlfResult.source).toBe(crlfFixed);
+
+      // Invalid replacePath / replaceSpan / appendPath combinations fail closed as UNSAFE_PATH.
+      const baseDriver = makeDriver(nodeEdit(replacePath, `${replacementLine}\n`, prompt));
+      const invalidInvocations: Array<Partial<WorkerInvocation>> = [
+        { appendPath: 'safety-net-append.test.ts', replacePath, replaceSpan: { startLine: 1, endLine: 1 } },
+        { replacePath },
+        { replaceSpan: { startLine: 1, endLine: 1 } },
+        { replacePath: 'nested/safety-net-replace.ts', replaceSpan: { startLine: 1, endLine: 1 } },
+        { replacePath, replaceSpan: { startLine: 0, endLine: 1 } },
+        { replacePath, replaceSpan: { startLine: 99, endLine: 99 } },
+      ];
+      for (const override of invalidInvocations) {
+        await expect(runScopedSourceEdit({
+          files: lockedFiles, sourcePath, testPath,
+          acceptedTreeDigest, testDiffDigest, scope, timeoutMs: testRequest.timeoutMs, prompt,
+        }, inv => baseDriver({ ...inv, ...override }))).rejects.toThrow('UNSAFE_PATH');
+      }
+    });
+  });
+
+  it('generates collision-free default append and replace paths for root and nested targets', () => {
+    expect(defaultAppendTestPath('boundary.test.ts')).toBe('safety-net-append.test.ts');
+    expect(defaultAppendTestPath('src/format/test.ts', {
+      'src/format/safety-net-append.test.ts': '',
+      'src/format/safety-net-append-1.test.ts': '',
+    })).toBe('src/format/safety-net-append-2.test.ts');
+    expect(defaultReplaceSourcePath('boundary.ts')).toBe('safety-net-replace.ts');
+    expect(defaultReplaceSourcePath('src/format/index.ts', {
+      'src/format/safety-net-replace.ts': '',
+      'src/format/safety-net-replace-1.ts': '',
+    })).toBe('src/format/safety-net-replace-2.ts');
+  });
+
   it.each([
     ['a stray staging file', "writeFileSync('stray.ts', 'stray file');"],
     ['a stray staging symlink', `symlinkSync(${JSON.stringify(testPath)}, 'stray.ts');`],
@@ -928,6 +1048,167 @@ describe.runIf(canRunRealBwrap)('real bwrap + Tirion against mock Ollama (no clo
       await assertStopped();
       await expect.poll(() => upstreamClosed.mock.calls.length, { timeout: 500 }).toBe(1);
     }, { signal: controller.signal });
+  }, realTestTimeout);
+
+  it.each([
+    {
+      name: 'production-sized parse/test.ts (2,529 lines)',
+      testFile: 'src/parse/test.ts',
+      sourceFile: 'src/parse/index.ts',
+      appendFile: 'src/parse/safety-net-append.test.ts',
+      symbol: 'parse',
+      blocks: 505,
+      appendedTest: "it('rejects a prefixed numeric offset with X', () => {\n  expect(parse('q+07', \"X'7'\", 0)).toEqual(new Date('Invalid Date'));\n});\n",
+      expectedTestId: 'rejects a prefixed numeric offset with X',
+    },
+    {
+      name: 'production-sized format/test.ts (1,023 lines)',
+      testFile: 'src/format/test.ts',
+      sourceFile: 'src/format/index.ts',
+      appendFile: 'src/format/safety-net-append.test.ts',
+      symbol: 'format',
+      blocks: 204,
+      appendedTest: "it('preserves quoted multi-character long format tokens', () => {\n  expect(format(512994775000, \"'PP'\")).toBe('PP');\n});\n",
+      expectedTestId: 'preserves quoted multi-character long format tokens',
+    },
+  ])('applies scoped append-only create_file edit on $name preserving every original byte', async scenario => {
+    const largeLines = [
+      "import { describe, expect, it } from 'vitest';",
+      `import { ${scenario.symbol} } from './index.js';`,
+      `describe('${scenario.symbol}', () => {`,
+    ];
+    for (let i = 0; i < scenario.blocks; i++) {
+      largeLines.push(`  describe('group ${i}', () => {`);
+      largeLines.push(`    it('case ${i}', () => {`);
+      largeLines.push(`      expect(${i}).toBe(${i});`);
+      largeLines.push('    });');
+      largeLines.push('  });');
+    }
+    largeLines.push('});');
+    const largeOriginal = `${largeLines.join('\n')}\n`;
+    const largeFiles = {
+      [scenario.testFile]: largeOriginal,
+      [scenario.sourceFile]: `export function ${scenario.symbol}(..._args: unknown[]) { return ''; }\n`,
+    };
+    const sent: string[] = [];
+    let advertisedTools: string[] = [];
+    const handler = nativeOllama((body, response) => {
+      if (sent.length === 0) {
+        advertisedTools = body.tools?.map(tool => tool.function.name) ?? [];
+        const call: NativeToolCall = {
+          function: {
+            name: 'apply_patch',
+            arguments: { operations: [{ kind: 'create_file', path: scenario.appendFile, contents: scenario.appendedTest }] },
+          },
+        };
+        sent.push('apply_patch');
+        answerChat(response, body, call);
+      } else {
+        answerChat(response, body);
+      }
+    });
+    await withRealDriver(handler, async ({ driver, assertStopped }) => {
+      const result = await runScopedTestEdit({
+        files: largeFiles,
+        testPath: scenario.testFile,
+        appendPath: scenario.appendFile,
+        publicModule: './index.js',
+        publicSymbol: scenario.symbol,
+        prompt: 'Create append test.',
+        timeoutMs: realTestRequest.timeoutMs,
+      }, async invocation => {
+        const exit = await driver(invocation);
+        expect(JSON.parse(exit.stdout).tools).toMatchObject({ calls: 1, successes: 1, errors: 0, denials: 0 });
+        await expect(lstat(join(invocation.root, scenario.appendFile))).rejects.toMatchObject({ code: 'ENOENT' });
+        return exit;
+      });
+      expect(advertisedTools).toEqual(['apply_patch']);
+      expect(sent).toEqual(['apply_patch']);
+      expect(result.test.startsWith(largeOriginal)).toBe(true);
+      expect(result.test).toBe(largeOriginal + scenario.appendedTest);
+      expect(result.addedTests).toEqual([scenario.expectedTestId]);
+      expect(validateTestEdit(largeOriginal, result.test, './index.js', scenario.symbol)).toEqual([scenario.expectedTestId]);
+      await assertStopped();
+    });
+  }, realTestTimeout);
+
+  it('rejects whitespace-only or missing append-only file as EMPTY_DIFF and keeps testPath read-only in bwrap', async () => {
+    const appendFile = 'safety-net-append.test.ts';
+    const sent: string[] = [];
+    const handler = nativeOllama((body, response) => {
+      if (sent.length === 0) {
+        sent.push('apply_patch');
+        answerChat(response, body, {
+          function: {
+            name: 'apply_patch',
+            arguments: { operations: [{ kind: 'create_file', path: appendFile, contents: '   \n\t\n' }] },
+          },
+        });
+      } else {
+        answerChat(response, body);
+      }
+    });
+    await withRealDriver(handler, async ({ driver, assertStopped }) => {
+      await expect(runScopedTestEdit({ ...realTestRequest, appendPath: appendFile }, checkUnchanged(driver, files)))
+        .rejects.toThrow('EMPTY_DIFF');
+      await assertStopped();
+    });
+  }, realTestTimeout);
+
+  it('rejects a stray file alongside appendPath and keeps canonical files unchanged', async () => {
+    const appendFile = 'safety-net-append.test.ts';
+    const sent: string[] = [];
+    const handler = nativeOllama((body, response) => {
+      if (sent.length === 0) {
+        sent.push('apply_patch');
+        answerChat(response, body, {
+          function: {
+            name: 'apply_patch',
+            arguments: { operations: [{ kind: 'create_file', path: appendFile, contents: "test('boundary', () => expect(threshold(5)).toBe(false));\n" }] },
+          },
+        });
+      } else {
+        answerChat(response, body);
+      }
+    });
+    const onBeforeStagingVerification = vi.fn(async (root: string) => {
+      await writeFile(join(root, 'stray.ts'), 'stray');
+    });
+    await withRealDriver(handler, async ({ driver, assertStopped }) => {
+      await expect(runScopedTestEdit({ ...realTestRequest, appendPath: appendFile }, checkUnchanged(driver, files)))
+        .rejects.toThrow('UNAUTHORIZED_DIFF');
+      expect(onBeforeStagingVerification).toHaveBeenCalledOnce();
+      await assertStopped();
+    }, { onBeforeStagingVerification });
+  }, realTestTimeout);
+
+  it('rejects a policy-violating spread syntax test authored in append-only mode', async () => {
+    const appendFile = 'safety-net-append.test.ts';
+    const sent: string[] = [];
+    const handler = nativeOllama((body, response) => {
+      if (sent.length === 0) {
+        sent.push('apply_patch');
+        answerChat(response, body, {
+          function: {
+            name: 'apply_patch',
+            arguments: {
+              operations: [{
+                kind: 'create_file',
+                path: appendFile,
+                contents: "test('spread bad', () => expect(threshold(...[5])).toBe(false));\n",
+              }],
+            },
+          },
+        });
+      } else {
+        answerChat(response, body);
+      }
+    });
+    await withRealDriver(handler, async ({ driver, assertStopped }) => {
+      await expect(runScopedTestEdit({ ...realTestRequest, appendPath: appendFile }, driver))
+        .rejects.toThrow('UNSUPPORTED_ASSERTION');
+      await assertStopped();
+    });
   }, realTestTimeout);
 });
 

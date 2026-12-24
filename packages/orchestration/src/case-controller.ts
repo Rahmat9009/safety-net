@@ -9,7 +9,7 @@ import { ModelBudgetStore, type ModelBudgetOptions, type ModelBudgetSnapshot } f
 import { createCaseStages, type CaseProgress } from './case-controller-stages.js';
 import type { PublicCaseReceipt } from './case-evidence.js';
 import type { DebtSurgeonsOptions, RepairResult } from './debt-surgeons.js';
-import { DurableToolJournal, HandoffLedgerStore, resolveWorkflowToolJournal, type RecordedHandoff } from './durable-tool-journal.js';
+import { DurableToolJournal, fenceTaskJournalStore, HandoffLedgerStore, resolveWorkflowToolJournal, type RecordedHandoff } from './durable-tool-journal.js';
 import type { NetBuildersOptions } from './net-builders.js';
 import type { InvestigatorReportMode } from './investigator-report.js';
 import type { OmegaChallengerPlanResult, OmegaChallengerVerdict, OmegaScoutResult } from './omega-model-roles.js';
@@ -56,6 +56,8 @@ export interface CaseControllerOptions {
   /** Live writers use the supervised controller adapter and distinct ephemeral sessions. Drivers are fixture-only. */
   writers: { stateDir: string; netBuilder: WriterOptions; fixer: WriterOptions };
   publication?: CasePublication;
+  /** Optional local publication destination metadata for offline PR_PENDING cases published later via reconcile. */
+  publicationTarget?: { repo: string; project: string };
   /** Optional read-only Night Desk capture. The repair workflow never dispatches an Investigator model. */
   investigator?: InvestigatorReportMode;
 }
@@ -89,6 +91,7 @@ const runInput = z.object({ binding: z.string(), generation: z.int().nonnegative
 interface CaseCoordination {
   store: WorkflowRunStore & Required<Pick<WorkflowRunStore, 'listByThread'>>;
   assertActive(): void;
+  signal?: AbortSignal;
 }
 
 export class CaseControllerNotStartedError extends Error {
@@ -114,6 +117,7 @@ function bind(options: CaseControllerOptions) {
     publicContract, callStyle ?? null, entryPath ?? null, historyProbes, requiredHistory, publicProbes, mappedFaults,
     shrinkVersion, batchTimeoutMs, publication ? [publication.request, publication.controller.policy] : null,
     ...(publication?.buildCommits ? ['dynamic-commits/v1'] : []),
+    ...(options.publicationTarget ? [['publication-target/v1', options.publicationTarget]] : []),
     ...(options.investigator ? [['night-desk/v1', options.investigator]] : []),
     ...(netBuilders.challengeBinding === undefined ? [] : [['challenge-binding', netBuilders.challengeBinding]]),
     ...(netBuilders.workerTimeoutMs === undefined && debtSurgeons.workerTimeoutMs === undefined ? [] :
@@ -150,21 +154,22 @@ async function executeCase(options: CaseControllerOptions, resume: boolean, coor
         input = { binding, generation: input.generation + 1, previous: JSON.stringify(report) };
       } else if (head && !resume) throw new Error('CASE_CONTROLLER_RESUME_REQUIRED');
 
-      return await runCaseWorkflow(options, store, ledger, threadId, input, coordination?.assertActive ?? (() => {}));
+      return await runCaseWorkflow(options, store, ledger, threadId, input, coordination?.assertActive ?? (() => {}), coordination?.signal);
     } finally { localStore?.close(); }
   } finally { ledger.close(); }
 }
 
 async function runCaseWorkflow(options: CaseControllerOptions, store: WorkflowRunStore, ledger: HandoffLedgerStore,
-  threadId: string, input: z.infer<typeof runInput>, assertActive: () => void): Promise<CaseOutcomeReport> {
+  threadId: string, input: z.infer<typeof runInput>, assertActive: () => void, signal?: AbortSignal): Promise<CaseOutcomeReport> {
   const budget = new ModelBudgetStore(options.dbPath, options.budget);
   try {
     const activities = await DurableToolJournal.open(options.dbPath);
     try {
-      const journal = await SqliteOmegaDurableTaskJournalStore.open(options.dbPath);
+      const rawJournal = await SqliteOmegaDurableTaskJournalStore.open(options.dbPath);
+      const journal = fenceTaskJournalStore(rawJournal, assertActive);
       try {
         const previous = input.previous === undefined ? undefined : readReport({ report: input.previous });
-        const stages = createCaseStages({ options, ledger, budget, activities, ...input, assertActive });
+        const stages = createCaseStages({ options, ledger, budget, activities, ...input, assertActive, ...(signal ? { signal } : {}) });
         const initial: CaseProgress = previous ? { ...previous, state: previous.finalState, reason: previous.reason } :
           { state: 'DISCOVERED', reason: 'DISCOVERED' };
         const workflow = defineWorkflow({ id: workflowId, name: 'Safety Net 8-role Case Controller', steps: [inputStep('start'),
@@ -188,7 +193,7 @@ async function runCaseWorkflow(options: CaseControllerOptions, store: WorkflowRu
         assertActive();
         if (result.status !== 'succeeded') throw new Error('CASE_CONTROLLER_WORKFLOW_FAILED');
         return readReport(result.output);
-      } finally { journal.close(); }
+      } finally { rawJournal.close(); }
     } finally { activities.close(); }
   } finally { budget.close(); }
 }

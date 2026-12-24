@@ -17,16 +17,63 @@ export function resolveWorkflowToolJournal(workflowStore: WorkflowRunStore | und
   return epochId === undefined ? journal : { ...journal, epochId };
 }
 
+export function isLeaseInterruption(error: unknown, depth = 0): boolean {
+  if (depth > 4 || !error) return false;
+  if (error instanceof AggregateError) return error.errors.some(item => isLeaseInterruption(item, depth + 1));
+  if (error instanceof Error) {
+    if (error.message === 'STALE_LEASE_TOKEN') return true;
+    if ('code' in error && (error as { code?: unknown }).code === 'STALE_LEASE_TOKEN') return true;
+    if ('cause' in error && error.cause !== undefined) return isLeaseInterruption(error.cause, depth + 1);
+  }
+  return false;
+}
+
+export function fenceWorkflowRunStore<T extends WorkflowRunStore>(store: T, assertActive?: () => void): T {
+  if (!assertActive) return store;
+  return new Proxy(store, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (typeof value !== 'function') return value;
+      if (prop === 'save' || prop === 'deleteByThread') {
+        return (...args: unknown[]) => { assertActive(); return value.apply(target, args); };
+      }
+      if (prop === 'saveIf') {
+        return (id: string, build: (current: unknown) => unknown) => {
+          assertActive();
+          return value.call(target, id, (current: unknown) => { assertActive(); return build(current); });
+        };
+      }
+      return value.bind(target);
+    },
+  });
+}
+
+export function fenceTaskJournalStore(journal: SqliteOmegaDurableTaskJournalStore, assertActive?: () => void): SqliteOmegaDurableTaskJournalStore {
+  if (!assertActive) return journal;
+  return new Proxy(journal, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (typeof value !== 'function') return value;
+      if (prop === 'save') {
+        return (...args: unknown[]) => { assertActive(); return value.apply(target, args); };
+      }
+      return value.bind(target);
+    },
+  });
+}
+
 /** Omega 1.4.2 reads the tool journal from the app runtime, not the thread checkpointer. */
 export async function runJournaledWorkflow(dbPath: string, store: WorkflowRunStore, threadId: string,
-  workflow: ReturnType<typeof defineWorkflow>, input: JsonValue) {
-  const journal = await SqliteOmegaDurableTaskJournalStore.open(dbPath);
+  workflow: ReturnType<typeof defineWorkflow>, input: JsonValue, assertActive?: () => void) {
+  const rawJournal = await SqliteOmegaDurableTaskJournalStore.open(dbPath);
+  const journal = fenceTaskJournalStore(rawJournal, assertActive);
+  const fencedStore = fenceWorkflowRunStore(store, assertActive);
   try {
-    const config = resolveWorkflowToolJournal(store, journal, JSON.stringify([workflow.workflow.id, threadId]));
+    const config = resolveWorkflowToolJournal(fencedStore, journal, JSON.stringify([workflow.workflow.id, threadId]));
     // Own and close the SQLite connection instead of using the lazy native adapter's unmanaged connection.
     return await createOmega({ journal: { ...config, store: journal }, contextCapture: 'off' }).runWorkflow(workflow, input,
-      { threadId, checkpointer: createWorkflowCheckpointer({ store, durability: 'sync' }) });
-  } finally { journal.close(); }
+      { threadId, checkpointer: createWorkflowCheckpointer({ store: fencedStore, durability: 'sync' }) });
+  } finally { rawJournal.close(); }
 }
 
 const maxAttempts = 2;

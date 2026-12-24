@@ -428,4 +428,44 @@ describe('controller-side Tirion attempts', () => {
     expect(settled(options.budgetStore, 'metadata')).toEqual(['succeeded']);
     expect(options.budgetStore.getSnapshot('shift').remaining.totalLocalRequests).toBe(0);
   }, 20_000);
+
+  it('propagates lease-cancellation AbortSignal to abort in-flight Ollama proxy and child worker preserving STALE_LEASE_TOKEN', async () => {
+    const budgetStore = store();
+    const { invocation, options } = await controller({ budgetStore });
+    const executable = join(directory, 'tirion');
+    const socketPath = join(directory, 'ollama.sock');
+    await writeFile(executable, 'fixture never run', { mode: 0o700 });
+    await chmod(executable, 0o700);
+    let upstreamHit!: () => void;
+    const hit = new Promise<void>(resolve => { upstreamHit = resolve; });
+    const upstreamClosed = vi.fn();
+    const ollamaUrl = await upstream((_req, res) => {
+      upstreamHit();
+      res.once('close', upstreamClosed);
+      // Hang intentionally until lease cancellation aborts the worker and proxy.
+    });
+    const hangScript = `
+      const { request } = require('node:http');
+      const req = request({ socketPath: process.argv[1], method: 'POST', path: '/api/chat' }, res => { res.resume(); });
+      req.on('error', () => {});
+      req.end(JSON.stringify({ model: process.argv[2] }));
+      setInterval(() => {}, 10_000);
+    `;
+    const spawnDouble: NonNullable<TirionLoopbackOptions['spawn']> = (_file, _argv, spawnOptions) =>
+      spawn(process.execPath, ['-e', hangScript, socketPath, model], { stdio: ['pipe', 'pipe', 'pipe'], cwd: spawnOptions.cwd });
+    const abort = new AbortController();
+    const driver = createControllerTirionDriver({
+      shiftId: options.shiftId, caseId: options.caseId, revision: options.revision,
+      role: options.role, attemptId: options.attemptId, stateDir: options.stateDir, budgetStore,
+      signal: abort.signal,
+      loopback: { executable, model, socketPath, ollamaUrl, spawn: spawnDouble },
+    });
+    const pending = driver(invocation);
+    await hit;
+    const leaseError = new Error('STALE_LEASE_TOKEN');
+    abort.abort(leaseError);
+    await expect(pending).rejects.toBe(leaseError);
+    await expect.poll(() => upstreamClosed.mock.calls.length, { timeout: 2_000 }).toBe(1);
+    expect(settled(budgetStore)).toEqual(['uncertain']);
+  }, 15_000);
 });
