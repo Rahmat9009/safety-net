@@ -417,9 +417,11 @@ as essential parts of autonomous software maintenance.
 
 | Shift Run | Purpose / Status | Verified Notes |
 | --- | --- | --- |
-| `m7-shift-1` | Diagnostic live trial (superseded) | Surfaced an upstream duplicate `parse` test ID defect in `date-fns` test collection plus Net Builder / Fixer context gaps, fixed and regression-tested in merged PR #22 (`129532f`: qualified duplicate test IDs, forbade spread syntax in Net Builder, added Fixer Sonar context and sanitized `validationReasons`). |
-| `m7-shift-2` | **Pending post-shift evidence seal** | Metrics (duration, investigated/ready/held case counts, PR links, and observed local request totals) are intentionally left blank until sealed and populated strictly from `sn report` / `sn status` in Phase 3. |
+| `m7-shift-1` | Sealed diagnostic trial (`43m 55s`, superseded) | Surfaced an upstream duplicate `parse` test ID defect in `date-fns` test collection plus Net Builder / Fixer context gaps, fixed and regression-tested in merged PR #22 (`129532f`: qualified duplicate test IDs, forbade spread syntax in Net Builder, added Fixer Sonar context and sanitized `validationReasons`). Record: [`runs/m7-shift-1-summary.json`](runs/m7-shift-1-summary.json). |
+| `m7-shift-2` | Sealed live shift (`4h 12m 44s`, `$0.00` paid spend) | `7/7` cases investigated, `7/7` `coveredSurvivors`, `0` inconclusive, `7/7` safely held (`6 EMPTY_DIFF`, `1` lease-loss `TESTS_REJECTED`); `73` local Ollama requests across `13` Tirion sessions. Surfaced small-model edit friction, host-sleep lease-loss fencing, and KV-cache pressure fixed before Shift 3. Record: [`runs/m7-shift-2-summary.json`](runs/m7-shift-2-summary.json). |
+| `m7-shift-3` | Sealed offline shift (`2h 33m 41s`, `$0.00` paid spend) | 100% offline (`publication.enabled: false`, `num_ctx: 8192`, controlled `keep_alive: 0` unload); `0` crashes, `0` OOMs, `0` `EMPTY_DIFF`, `7/7` valid Tirion-authored tests reaching Prover `verify()`. Case 7 (`src/format`) passed Net Builder Attempt 1, Prover double mutation kill (`NEWLY_CAUGHT`), and Permission Gate before Fixer's out-of-scope edit (`UNAUTHORIZED_DIFF`) was caught fail-closed with redacted diagnostics. Record: [`runs/m7-shift-3-summary.json`](runs/m7-shift-3-summary.json). |
 
+*Cumulative live local-Ollama shift execution across all three sealed runs: **7h 30m 20s** at **$0.00** paid spend (live P0-2 host-sleep checkpoint recovery also verified in `repair-cal-format-6`).*
 ---
 
 ## License
